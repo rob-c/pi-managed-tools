@@ -1,5 +1,9 @@
 # pi-managed-tools
 
+Published as **`@rob-c/pi-managed-tools`** on npm — install with
+`pi install npm:@rob-c/pi-managed-tools`. The unscoped `pi-managed-tools` name
+was an earlier publish of the same code and is deprecated; do not use it.
+
 Pi ships no `fd` and no `rg` binary. It downloads exactly two static binaries on
 demand, into the directory it searches first, and uses them for two built-in
 tools:
@@ -215,7 +219,7 @@ working.
 ## Install
 
 ```bash
-pi install /path/to/pi-managed-tools
+pi install npm:@rob-c/pi-managed-tools
 pi list                      # shows the package
 ```
 
@@ -268,7 +272,7 @@ will not run, and falls back to the version already on disk when the release
 lookup fails — so it works with a broken network, which is when a repair is most
 likely to be needed.
 
-To remove it: `pi remove /path/to/pi-managed-tools`.
+To remove it: `pi remove npm:@rob-c/pi-managed-tools`.
 
 To use the same binaries in your own shell (pi only adds them to the `PATH` of
 its own `bash` tool):

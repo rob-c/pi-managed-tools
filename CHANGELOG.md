@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.16.0]
+
+- Renamed the npm package to the scoped name **`@rob-c/pi-managed-tools`**; install
+  with `pi install npm:@rob-c/pi-managed-tools`. The unscoped `pi-managed-tools`
+  name had one published version (0.15.1) of identical code and is deprecated in
+  favour of the scope. pi's source spec drops the `@` after `npm:` — the form is
+  `npm:@rob-c/pi-managed-tools`.
+- Internal identifiers deliberately left alone so installed state keeps working:
+  the state file stays `<agent dir>/bin/.pi-managed-tools.json`, the status key
+  stays `pi-managed-tools`, and the `managed_tools` tool / `/managed-tools`
+  command keep their names. Renaming the state file would orphan every installed
+  version record and trigger a needless full re-download on first run.
+- `USER_AGENT` now sends `@rob-c/pi-managed-tools/0.16.0`; it was also stale at
+  0.15.1 while the manifest said 0.15.1, so it is now bumped in the same edit.
+
 ## [0.15.1]
 
 - Detect a zero-length managed binary as damaged. On Linux, executing a file with no

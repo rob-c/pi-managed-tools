@@ -14,14 +14,18 @@ npm publish  ──> registry.npmjs.org ──2-3 min──> pi.dev/packages/<na
                      └── keyword "pi-package" ─────┘   (the only gate)
 ```
 
-## Steps for an unscoped name
+## Steps for the scoped name this package uses
 
 ```sh
-npm login                        # or: npm login --auth-type=web
-npm view pi-managed-tools        # 404 = name is free
-npm publish                      # unscoped: no --access public needed
-pi install npm:pi-managed-tools  # verify the published artifact installs
+npm login                              # or: npm login --auth-type=web
+npm view @rob-c/pi-managed-tools       # 404 = name is free
+yes | npm publish --access public       # scoped: --access public is REQUIRED
+pi install npm:@rob-c/pi-managed-tools # verify the published artifact installs
 ```
+
+A scoped package defaults to **restricted** on first publish, so omitting `--access public` publishes something the gallery and anonymous installs cannot read. pi's source spec keeps the `@` after the prefix: `npm:@rob-c/pi-managed-tools` — `npm@rob-c/pi-managed-tools` (as people write it in chat) is not valid.
+
+The unscoped `pi-managed-tools@0.15.1` was published first, before the scope; `npm deprecate pi-managed-tools@'*' '<message>'` marks it as superseded without burning anything else.
 
 ## What decides whether it is findable
 
