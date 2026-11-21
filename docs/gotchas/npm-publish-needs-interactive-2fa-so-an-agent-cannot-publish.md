@@ -1,36 +1,30 @@
 ---
-title: "npm publish needs interactive 2FA, so an agent cannot publish"
+title: "EOTP does not mean the npm publish failed — check the registry"
 kind: "gotcha"
-summary: "npm publish from this machine fails with EOTP and a browser auth URL; a non-interactive agent run cannot finish it — hand the command to the user, and remember a scoped first publish needs --access public."
-tags: [npm, publish, 2fa, scoped-package, ci]
+summary: "An npm publish that fails with EOTP can still land after the browser auth completes — verify with `npm view <name> --json` and compare the shasum; \"cannot publish over previously published versions\" is the confirmation."
+tags: [npm, publish, eotp, 2fa, scoped-package, ci]
 created: "2026-11-21T13:11:18.239Z"
-updated: "2026-11-21T13:11:18.239Z"
+updated: "2026-11-21T13:30:26.971Z"
 ---
-Publishing this package from a shell cannot be done unattended: the `rob-c` npm account requires a one-time password, so `npm publish` stops with `EOTP` and prints a browser URL instead of uploading. A scoped package also defaults to restricted on its first publish, so `--access public` is mandatory or the gallery and anonymous installs see nothing.
+`npm publish` failing with `EOTP` does **not** mean the upload failed: once the browser auth completes, the publish can land afterwards, and the next attempt then fails with `You cannot publish over the previously published versions`. Treat EOTP as "check the registry" rather than "not published". A scoped package also defaults to restricted on first publish, so `--access public` is mandatory.
 
-## What the failure looks like
+## The sequence that actually happened
 
 ```text
-npm error code EOTP
-npm error This operation requires a one-time password.
-npm error Open this URL in your browser to authenticate:
-npm error   https://www.npmjs.com/auth/cli/...
+npm publish --access public   -> npm error code EOTP + browser URL
+   ...browser auth completed...
+npm view @rob-c/pi-managed-tools -> 0.16.0  (13:26:29Z, shasum 6b2cb7a0... == local tarball)
+npm publish --access public   -> "You cannot publish over the previously published versions: 0.16.0"
 ```
 
-Tarball prep (`npm pack --dry-run`) and the full local preflight (`npm test`, `npm run typecheck`) succeed first and are worth doing before handing over — the only blocked step is the upload itself.
+The second error is the *confirmation*, not a new problem. So after any EOTP, before retrying or bumping the version, run `npm view <name> --json | jq '{versions, time}'` and compare `dist.shasum` against `npm pack --dry-run`.
 
-## Options, in order of durability
+## What makes a publish unattended-safe
 
-1. **User runs it interactively** — `npm publish --access public` (bump the version first if that version was already published under the name). Fastest, no infrastructure.
-2. **GitHub Actions with provenance** — `npm publish --provenance` from a workflow with `permissions: id-token: write`, supplying `NPM_TOKEN` as a secret. Note the chicken-and-egg: npm's trusted-publisher (OIDC) settings live on the *existing* package page, so at least one version must be published by token or by hand before OIDC can be configured.
-3. A granular **automation token** in `~/.npmrc` bypasses OTP, but puts a publishing credential on the workstation.
+- `npm config ls -l | grep auth-type` → `web` plus `otp = null` means writes always need an interactive one-time password; a `~/.npmrc` `_authToken` alone does not bypass it.
+- An npm **automation/granular token** with 2FA-bypass does publish without OTP, but stores a publishing credential on the workstation.
+- CI `npm publish --provenance` needs `permissions: id-token: write` *and* trusted-publisher settings that live on the existing package page — so the first version of a name still goes up by hand or by token.
 
 ## Renaming a package
 
-A published name stays burned forever (unpublish is 72h and the number is not reused). Renaming to a scope is therefore a *new* package, not a move: publish under the new name, then `npm deprecate <old>@'*' 'renamed to <new>'` so anyone landing on the old one is told where to go. Internal identifiers — state files, tool names, status keys — do not have to follow the package name, and here they deliberately did not, because renaming `.pi-managed-tools.json` would orphan every recorded version and force a full re-download.
-
-```text
-package name  ──> @rob-c/pi-managed-tools   (install spec: npm:@rob-c/pi-managed-tools)
-state file    ──> .pi-managed-tools.json    (unchanged, on purpose)
-tool/command  ──> managed_tools / /managed-tools (unchanged, on purpose)
-```
+A published name stays burned (unpublish is 72h and the number is not reused), so a rename is a new package, not a move. Internal identifiers — state file, tool name, status key — do not have to follow the package name, and here they deliberately did not, because renaming `.pi-managed-tools.json` would orphan every recorded version and force a full re-download.
