@@ -70,22 +70,58 @@ export interface WrapSettings {
 	timeoutSeconds: number;
 	/** Silence watchdog, in seconds; 0 means none. Rides with any deadline. */
 	idleSeconds: number;
+	/** Set the variables that switch runtimes' output buffering off (STREAM_ENV and the preludes). */
+	unbuffer: boolean;
+	/** Also preload `stdbuf`'s library on Linux, so C-stdio programs line-buffer there too. */
+	preload: boolean;
 	/** Extra `NAME=VALUE` for the wrapped child, from `PI_MANAGED_TOOLS_EXTRA_ENV`. */
 	extraEnv: Array<[string, string]>;
 }
 
 /**
- * Environment that makes common runtimes emit output as it happens.
+ * Environment that makes a runtime write each line when it prints it.
  *
- * Only Python has a real switch for this. Go writes `os.Stdout` unbuffered (a
- * `bufio.Writer` in the program is not the environment's business), and neither Java's
- * `System.out` nor Ruby's `$stdout` can be un-buffered from outside the process — for
- * those the timeline is what tells you a writer only flushed at exit. What *is*
- * controllable everywhere is the noise around the records: colour, pagers, prompts.
+ * It matters wherever a program's stdout is not the terminal: a stage inside a pipeline
+ * (`cmd | tee log`, `cmd | grep x`), output sent to a file a later call reads
+ * (`server > srv.log &`), or `PI_MANAGED_TOOLS_PTY=off`. There a runtime that
+ * block-buffers holds its lines until 4-64 KB have piled up or it exits, and every
+ * offset the timeline shows is then the flush, not the event.
+ *
+ * Measured with a probe per runtime (print, wait a second, print; stdout a pipe), on
+ * macOS 27 and Debian 12:
+ *
+ *   live with no help   sh builtins, Node, Deno, Bun, PHP, Tcl, R, Java, Elixir, Go,
+ *                       Rust, C++ iostream, Lua 5.4, make
+ *   fixed here          Python, Ruby, Perl, LuaJIT — and on macOS every C-stdio program:
+ *                       compiled C and Swift, grep, sed, awk, cut, tr, jq
+ *   fixed by a preload  the same C-stdio programs on Linux (glibc has no variable for
+ *                       it): `stdbuf`'s library, off unless asked for, see STDBUF_LIBS
+ *   not fixable         Haskell (GHC) on a pipe, OCaml's Printf, mawk's input buffer
+ *
+ * Stderr needed nothing in any of them but OCaml's Printf.
  */
-export const UNBUFFERED_ENV: ReadonlyArray<[string, string]> = [
-	// Python: the one runtime with a documented switch, for stdout and stderr both.
+export const STREAM_ENV: ReadonlyArray<[string, string]> = [
+	// Python: stdout and stderr both, for the whole process tree.
 	["PYTHONUNBUFFERED", "1"],
+	// macOS and FreeBSD libc: line-buffer whatever is on descriptor 1 (setvbuf(3),
+	// ENVIRONMENT). One variable covers every C-stdio program, which is most of a
+	// pipeline. glibc and musl ignore it.
+	["STDBUF1", "L"],
+	// Foundation: unbuffered stdout for a Swift or Objective-C program.
+	["NSUnbufferedIO", "YES"],
+];
+
+/**
+ * `LUA_INIT`, run by the standalone interpreter before the script: line-buffer stdout.
+ *
+ * A long-bracket string, so the snippet carries no quote of either kind and survives the
+ * double-quoted `${LUA_INIT:-…}` it is emitted in. Only used when the person has no
+ * `LUA_INIT` of their own.
+ */
+export const LUA_INIT = "io.stdout:setvbuf[[line]]";
+
+/** The rest of the wrapper's environment: encoding, colour, pagers, prompts. */
+export const QUIET_ENV: ReadonlyArray<[string, string]> = [
 	["PYTHONIOENCODING", "utf-8"],
 	// No __pycache__ writes: they add mtime churn to every run and never help here.
 	["PYTHONDONTWRITEBYTECODE", "1"],
@@ -99,12 +135,40 @@ export const UNBUFFERED_ENV: ReadonlyArray<[string, string]> = [
 	["GIT_PAGER", "cat"],
 	["GIT_TERMINAL_PROMPT", "0"],
 	["CARGO_TERM_COLOR", "never"],
-	// A prompt on a package install would hang until the deadline.
+	// A prompt on a package install cannot be answered: stdin is empty.
 	["DEBIAN_FRONTEND", "noninteractive"],
-	// Build tools that print a progress bar (or a spinner) into a captured stream:
-	// both are unusable in a timeline and unreadable to a model.
+];
+
+/**
+ * Option lists a build tool reads from the environment, added to whatever is there.
+ *
+ * Both tools print a progress bar (or a spinner) into a captured stream, unusable in a
+ * timeline. They are appended, never assigned: a `GRADLE_OPTS=-Xmx4g` the person's build
+ * depends on has to survive the wrapper (it did not, when these were assigned).
+ */
+export const TOOL_OPTIONS_ENV: ReadonlyArray<[string, string]> = [
 	["MAVEN_ARGS", "-B -ntp"],
 	["GRADLE_OPTS", "-Dorg.gradle.console=plain -Dorg.gradle.daemon=false"],
+];
+
+/** Every plain assignment the wrapper makes with buffering switched off, in the order emitted. */
+export const UNBUFFERED_ENV: ReadonlyArray<[string, string]> = [...STREAM_ENV, ...QUIET_ENV];
+
+/**
+ * Where GNU coreutils keeps `stdbuf`'s preload library, by distribution.
+ *
+ * glibc reads no variable for stdio buffering, so on Linux the only way to line-buffer a
+ * C-stdio program from outside is the way `stdbuf -oL` does it: `LD_PRELOAD` this library
+ * and set `_STDBUF_O=L`. It is not on by default, because a preload reaches every dynamic
+ * program the command starts — an AddressSanitizer build refuses to run unless its own
+ * runtime is first in that list.
+ */
+export const STDBUF_LIBS: readonly string[] = [
+	"/usr/libexec/coreutils/libstdbuf.so",
+	"/usr/lib/x86_64-linux-gnu/coreutils/libstdbuf.so",
+	"/usr/lib/aarch64-linux-gnu/coreutils/libstdbuf.so",
+	"/usr/lib/coreutils/libstdbuf.so",
+	"/usr/lib64/coreutils/libstdbuf.so",
 ];
 
 /** `run` flags for each verbosity, on top of the always-present `--timestamps`. */
@@ -112,7 +176,11 @@ const LADDER: Record<Verbosity, { flags: string[]; timestamps: boolean }> = {
 	// A short view: enough to see what happened, not enough to drown the answer.
 	quiet: { flags: ["--max-bytes", "6000"], timestamps: true },
 	normal: { flags: ["--max-bytes", "48000"], timestamps: true },
-	verbose: { flags: ["--max-bytes", "200000"], timestamps: true },
+	// The most pi passes on: its bash tool keeps the LAST 50 KB (or 2000 lines) of
+	// whatever a command printed. At 200 KB the model was handed the tail end of the
+	// view with the `run=` header cut off (measured with pi's own truncateTail), so a
+	// bigger number here was a smaller, headless view in practice.
+	verbose: { flags: ["--max-bytes", "49000"], timestamps: true },
 	// `--brief` reduces repeats, and this build ignores it when `--timestamps` is set
 	// (`run -t` takes the timeline branch first), so this mode drops the timing on
 	// purpose: it is the answer for "this output is 40 000 lines of the same thing".
@@ -126,6 +194,94 @@ const LADDER: Record<Verbosity, { flags: string[]; timestamps: boolean }> = {
 export function readUserWrapEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	const raw = (env.PI_MANAGED_TOOLS_USER_WRAP ?? "").trim().toLowerCase();
 	return !(raw === "0" || raw === "off" || raw === "false" || raw === "no");
+}
+
+/**
+ * `PI_MANAGED_TOOLS_USER_STDIN=off` (or 0/false/no) runs the human's `!` commands the way
+ * they ran before: stdin empty, output shown when the command exits. On by default: a
+ * `!` command's output is shown as it arrives and what the person types reaches it.
+ */
+export function readUserStdinEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	const raw = (env.PI_MANAGED_TOOLS_USER_STDIN ?? "").trim().toLowerCase();
+	return !(raw === "0" || raw === "off" || raw === "false" || raw === "no");
+}
+
+/**
+ * How long a `!` command may wait for the person to type, in seconds, before it is
+ * stopped.
+ *
+ * Longer than the 120s deadline a model's command gets, on purpose: that one bounds a
+ * program, this one bounds a person, who may be reading the question, finding a password
+ * or simply away from the keyboard for a moment. It only runs while the command is taken
+ * to be waiting on its input (the dialog is open), never while it is working.
+ */
+export const DEFAULT_STDIN_TIMEOUT_SECONDS = 300;
+
+/** `PI_MANAGED_TOOLS_STDIN_TIMEOUT=<seconds>` changes it; `0`/`off` waits for as long as it takes. */
+export function readStdinTimeout(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = (env.PI_MANAGED_TOOLS_STDIN_TIMEOUT ?? "").trim().toLowerCase();
+	if (raw === "0" || raw === "off" || raw === "false" || raw === "no" || raw === "none") return 0;
+	const seconds = Number(raw);
+	if (raw === "" || !Number.isFinite(seconds) || seconds < 0) return DEFAULT_STDIN_TIMEOUT_SECONDS;
+	return Math.floor(seconds);
+}
+
+/**
+ * The knobs a `managedTools` block in pi's settings may set, and the variable each one is.
+ *
+ * Every switch of this package was an environment variable only, which is the wrong home
+ * for something a person sets once: it has to be exported before pi starts, in every
+ * shell. pi's settings file (global or project) is where such things live.
+ */
+export const SETTINGS_KEYS: Readonly<Record<string, string>> = {
+	wrap: "PI_MANAGED_TOOLS_WRAP",
+	verbosity: "PI_MANAGED_TOOLS_VERBOSITY",
+	pty: "PI_MANAGED_TOOLS_PTY",
+	timeout: "PI_MANAGED_TOOLS_TIMEOUT",
+	idle: "PI_MANAGED_TOOLS_IDLE",
+	guard: "PI_MANAGED_TOOLS_GUARD",
+	unbuffer: "PI_MANAGED_TOOLS_UNBUFFER",
+	preload: "PI_MANAGED_TOOLS_PRELOAD",
+	extraEnv: "PI_MANAGED_TOOLS_EXTRA_ENV",
+	userWrap: "PI_MANAGED_TOOLS_USER_WRAP",
+	userStdin: "PI_MANAGED_TOOLS_USER_STDIN",
+	stdinTimeout: "PI_MANAGED_TOOLS_STDIN_TIMEOUT",
+	compactStamps: "PI_MANAGED_TOOLS_COMPACT_STAMPS",
+	ageOut: "PI_MANAGED_TOOLS_AGE_OUT",
+	rewrite: "PI_MANAGED_TOOLS_REWRITE",
+};
+
+/**
+ * Take `managedTools` from pi's settings as defaults *under* the environment.
+ *
+ * Written into this process's environment, and only where a variable is not already set:
+ * every reader in the package then sees one source, an exported variable still wins for
+ * one run, and nothing has to be threaded through. `true`/`false` become `on`/`off`.
+ * Returns the names it set.
+ */
+export function applySettings(settings: unknown, env: NodeJS.ProcessEnv = process.env): string[] {
+	const block = (settings as { managedTools?: unknown } | undefined)?.managedTools;
+	if (typeof block !== "object" || block === null) return [];
+	const applied: string[] = [];
+	for (const [key, name] of Object.entries(SETTINGS_KEYS)) {
+		const value = (block as Record<string, unknown>)[key];
+		if (value === undefined || value === null) continue;
+		if ((env[name] ?? "").trim() !== "") continue;
+		if (typeof value === "boolean") env[name] = value ? "on" : "off";
+		else if (typeof value === "number" && Number.isFinite(value)) env[name] = String(value);
+		else if (typeof value === "string" && value.trim() !== "") env[name] = value;
+		else continue;
+		applied.push(name);
+	}
+	return applied;
+}
+
+/** An on/off variable: unset or unrecognised leaves the fallback. */
+export function readSwitch(raw: string | undefined, fallback: boolean): boolean {
+	const value = (raw ?? "").trim().toLowerCase();
+	if (value === "1" || value === "on" || value === "true" || value === "yes") return true;
+	if (value === "0" || value === "off" || value === "false" || value === "no") return false;
+	return fallback;
 }
 
 /** `PI_MANAGED_TOOLS_WRAP=off` (or 0/false/no) turns the wrapper off entirely. */
@@ -142,6 +298,8 @@ export function readWrapSettings(env: NodeJS.ProcessEnv = process.env, override?
 		pty: readPtyMode(env.PI_MANAGED_TOOLS_PTY),
 		timeoutSeconds: readDefaultTimeout(env),
 		idleSeconds: readIdleTimeout(env),
+		unbuffer: readSwitch(env.PI_MANAGED_TOOLS_UNBUFFER, true),
+		preload: readSwitch(env.PI_MANAGED_TOOLS_PRELOAD, false),
 		extraEnv: parseExtraEnv(env.PI_MANAGED_TOOLS_EXTRA_ENV),
 	};
 }
@@ -224,13 +382,26 @@ export function shellValue(value: string): string {
 }
 
 /**
- * True when a command is already the wrapper (or a bare `busybox` call), so a second
- * pass over the same tool call cannot nest two timelines.
+ * Applets that only *start another command*: `busybox sh -c '…'` is the model's own
+ * script in a different shell, not a busybox result to read.
+ *
+ * These used to count as "already wrapped" along with every other `busybox …` call, and
+ * the per-turn guidelines recommend `busybox sh -c` for multi-step logic — so exactly the
+ * longest commands ran with no timeline, no deadline and no silence watchdog (pi has no
+ * default timeout of its own).
+ */
+const RUNNER_APPLETS: readonly string[] = ["sh", "ash", "hush", "env", "timeout", "nice", "nohup", "time"];
+
+/**
+ * True when a command is already the wrapper, or a direct `busybox <applet>` call whose
+ * output is the applet's own record (`run`, `log`, `peek`, `json`, …), so a second pass
+ * over the same tool call cannot nest two timelines or re-tag a capture being read back.
+ *
+ * A direct call to a runner applet is not that: it is wrapped like any other command.
  */
 export function isWrapped(command: string): boolean {
-	const trimmed = command.trimStart();
-	if (/^busybox\s/.test(trimmed)) return true;
-	return /^'?[^'\s]*\/busybox'?\s+run\b/.test(trimmed);
+	const match = /^(?:busybox|'[^']*\/busybox'|[^'\s]*\/busybox)\s+(\S+)/.exec(command.trimStart());
+	return match !== null && !RUNNER_APPLETS.includes(match[1] as string);
 }
 
 /**
@@ -261,6 +432,23 @@ export interface WrapOptions {
 	idleSeconds?: number;
 	/** Path to the Ruby prelude; when it exists, RUBYOPT requires it so $stdout.sync is on. */
 	rubyPrelude?: string;
+	/** Folder holding the Perl prelude; when it exists, PERL5OPT loads it so `$|` is on. */
+	perlPrelude?: string;
+	/** `stdbuf`'s preload library, when one was found and the person asked for it (Linux). */
+	stdbufLib?: string;
+	/** False leaves every runtime's buffering as it is: no STREAM_ENV, no prelude, no preload. */
+	unbuffer?: boolean;
+	/**
+	 * False for a build without `run --stamp-ns` (before 0.6.0): the caller reads the
+	 * binary's own feature list, and an older build is never handed a flag it does not know.
+	 */
+	stampNs?: boolean;
+	/**
+	 * Have the guest shell leave two facts in the run's folder when it exits: its final
+	 * directory and the statuses of its last pipeline. They replace guesses on the result
+	 * ("the command's own status is unknown") with what happened. See REPORT_TRAP.
+	 */
+	reportShell?: boolean;
 	/** Skip the unbuffered environment (used by tests). */
 	noEnv?: boolean;
 	/**
@@ -270,6 +458,18 @@ export interface WrapOptions {
 	 * The capture still happens: artifacts land in the run directory for `busybox log`.
 	 */
 	passthrough?: boolean;
+	/**
+	 * Where the guest's stdin comes from (`run --stdin`): a file, or a named pipe another
+	 * process writes to as a person types. Without it the guest reads end-of-file at once,
+	 * because pi starts every command with its own stdin closed.
+	 */
+	stdinFile?: string;
+	/**
+	 * A private artifact root (`run --dir`) holding this one run, so its capture files
+	 * can be followed while the command runs. The caller removes it afterwards, which is
+	 * why no `--prune` is emitted with it.
+	 */
+	artifactDir?: string;
 }
 
 /**
@@ -283,10 +483,7 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 	if (isWrapped(command) || wantsRaw(command)) return undefined;
 
 	const ladder = LADDER[options.verbosity];
-	const env: Array<[string, string]> = options.noEnv ? [] : [...UNBUFFERED_ENV, ...(options.extraEnv ?? [])];
-	// Only when the prelude is actually on disk: RUBYOPT pointing at a missing file makes
-	// every ruby command fail to start.
-	if (options.rubyPrelude) env.push(["RUBYOPT", `-r${options.rubyPrelude}`]);
+	const env = options.noEnv ? [] : envFlags(options);
 	const parts = [shellQuote(options.busybox), "run"];
 	if (options.passthrough) {
 		// The human's view: header suppressed, no timeline, and the capture is still kept.
@@ -294,16 +491,17 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 	} else {
 		// ns stamps: 0.5.0-era us stamps could not tell two events in the same microsecond
 		// apart, and the clock is ns anyway. Old captures (us) stay parsable everywhere.
-		if (ladder.timestamps) parts.push("--timestamps", "--stamp-ns");
+		if (ladder.timestamps) parts.push("--timestamps", ...(options.stampNs === false ? [] : ["--stamp-ns"]));
 		parts.push(...ladder.flags);
 	}
 	// The terminal goes after the view flags: it changes how the child buffers, not what
 	// the view means.
 	parts.push(...ptyFlags(options.pty ?? "off"));
-	// Every bash call leaves a run directory. `run` does not sweep by default, and a day
-	// of wrapping everything leaves hundreds of them, so the wrapper keeps a short tail:
-	// enough for the retrievals a session actually does, bounded for a long-lived machine.
-	parts.push("--prune", String(RUN_RETENTION));
+	// No `--prune`: the artifact root is shared by every session on the machine, and
+	// "keep the newest 20" let twenty commands in one session delete the capture another
+	// session had just been pointed at. The extension sweeps by age instead.
+	if (options.artifactDir) parts.push("--dir", shellQuote(options.artifactDir));
+	if (options.stdinFile) parts.push("--stdin", shellQuote(options.stdinFile));
 	if (options.timeoutSeconds !== undefined) {
 		// Emitted verbatim: the caller decides the number. The extension pre-empts pi's own
 		// deadline by a second before calling in, so the applet's deadline fires first and
@@ -316,13 +514,89 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 			parts.push("-W", String(options.idleSeconds));
 		}
 	}
-	for (const [name, value] of env) parts.push("--env", shellValue(`${name}=${value}`));
-	parts.push("--", shellQuote(options.shell), "-c", shellQuote(command));
+	for (const flag of env) parts.push("--env", flag);
+	const prelude = options.reportShell && !options.passthrough ? reportTrap(options.shell) : "";
+	parts.push("--", shellQuote(options.shell), "-c", shellQuote(prelude + command));
 	return parts.join(" ");
 }
 
-/** How many run directories a wrapped command keeps around for `busybox log`. */
-export const RUN_RETENTION = 20;
+/** The file, in the run's own folder, where the guest leaves its last pipeline's statuses. */
+export const PIPESTATUS_FILE = "pipestatus";
+/** The file `run` itself names (`$BUSYBOX_RUN_CWD`) for the guest's final directory. */
+export const CWD_FILE = "cwd";
+
+/**
+ * An EXIT trap that leaves two facts in the run's folder: the final directory and, under
+ * bash, the exit status of every stage of the last pipeline.
+ *
+ * `run` hands the guest `$BUSYBOX_RUN_DIR` (its own folder), so nothing has to be passed
+ * in. On the command's own first line, never a line of its own: a prelude line would
+ * shift every line number the shell reports. `PIPESTATUS` is read before anything else in
+ * the trap can overwrite it. A command that sets its own EXIT trap replaces this one, and
+ * a syntax error never reaches it — both simply leave no facts, and the result falls back
+ * to saying what it cannot know.
+ *
+ * Measured cost: about 4 ms a call.
+ */
+export function reportTrap(shell: string): string {
+	const isBash = /(?:^|\/)(?:bash|zsh)$/.test(shell);
+	const status = isBash ? '__pt_ps="${PIPESTATUS[*]}"; ' : "";
+	const write = isBash ? ` printf "%s\\n" "$__pt_ps" >"$BUSYBOX_RUN_DIR/${PIPESTATUS_FILE}";` : "";
+	return `trap '${status}if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/${CWD_FILE}";${write} fi 2>/dev/null' EXIT; `;
+}
+
+/** A value made literal inside a shell's double quotes. */
+function inDoubleQuotes(value: string): string {
+	return value.replace(/[\\"$`]/g, "\\$&");
+}
+
+/**
+ * The `NAME=VALUE` arguments of the wrapper's environment, each quoted for the shell.
+ *
+ * Four ways a variable meets what the person already has, because one rule does not fit:
+ *
+ * - assigned: a switch with one right value here (`PYTHONUNBUFFERED=1`, `TERM=dumb`);
+ * - appended: an option list, where theirs must survive and ours comes last
+ *   (`"RUBYOPT=${RUBYOPT:+$RUBYOPT }-r…"`) — `RUBYOPT`, `PERL5OPT`, `MAVEN_ARGS`,
+ *   `GRADLE_OPTS`;
+ * - only if unset: a snippet that cannot be merged with another (`LUA_INIT`);
+ * - joined with a colon: a path list (`LD_PRELOAD`).
+ *
+ * The merging forms are double-quoted so the shell that runs the wrapper expands them —
+ * pi's own `bash -c`. The person's extra environment comes last, and the last assignment
+ * of a name wins.
+ */
+function envFlags(options: WrapOptions): string[] {
+	const isUnbuffered = options.unbuffer !== false;
+	const assign = ([name, value]: readonly [string, string]) => shellValue(`${name}=${value}`);
+	const append = (name: string, value: string) => `"${name}=\${${name}:+$${name} }${inDoubleQuotes(value)}"`;
+	const flags: string[] = [];
+	if (isUnbuffered) flags.push(...STREAM_ENV.map(assign));
+	flags.push(...QUIET_ENV.map(assign));
+	for (const [name, value] of TOOL_OPTIONS_ENV) flags.push(append(name, value));
+	if (isUnbuffered) {
+		flags.push(`"LUA_INIT=\${LUA_INIT:-${inDoubleQuotes(LUA_INIT)}}"`);
+		// Each only when its file is actually on disk: an option naming a missing file
+		// makes every ruby, or every perl, fail to start.
+		if (options.rubyPrelude) flags.push(append("RUBYOPT", `-r${options.rubyPrelude}`));
+		if (options.perlPrelude) flags.push(append("PERL5OPT", `-I${options.perlPrelude} -M${PERL_PRELUDE_MODULE}`));
+		if (options.stdbufLib) {
+			flags.push(`"LD_PRELOAD=\${LD_PRELOAD:+$LD_PRELOAD:}${inDoubleQuotes(options.stdbufLib)}"`, assign(["_STDBUF_O", "L"]));
+		}
+	}
+	flags.push(...(options.extraEnv ?? []).map(assign));
+	return flags;
+}
+
+/**
+ * How many run directories are always kept for `busybox log`, whatever their age.
+ *
+ * The root is shared by every session on the machine, so the number has to cover all of
+ * them at once; a run beyond it is only removed once it is also older than RUN_MIN_AGE_MS.
+ */
+export const RUN_RETENTION = 200;
+/** A run younger than this is never swept: a session may still be pointed at it. */
+export const RUN_MIN_AGE_MS = 2 * 60 * 60 * 1000;
 
 /**
  * Default deadline for every wrapped command, in seconds.
@@ -375,7 +649,7 @@ export function describeVerbosity(level: Verbosity): string {
 		case "quiet":
 			return "timeline, 6 KB view";
 		case "verbose":
-			return "timeline, 200 KB view";
+			return "timeline, 49 KB view (the most pi passes on)";
 		case "brief":
 			return "repeats collapsed, no timeline";
 		default:
@@ -395,3 +669,15 @@ export const RUBY_PRELUDE = "$stdout.sync = true\n$stderr.sync = true\n";
 
 /** File name of the Ruby prelude, written next to the bin directory. */
 export const RUBY_PRELUDE_NAME = "pi-unbuffer.rb";
+
+/**
+ * Perl has no variable for `$|` either, but `PERL5OPT` may name a module to load, and a
+ * module that sets `$|` at load time sets it on STDOUT, the handle selected then.
+ * Perl's STDERR is unbuffered already. (`perl -T` ignores `PERL5OPT`, and so this.)
+ */
+export const PERL_PRELUDE_MODULE = "PiTimeUnbuffer";
+
+/** The module's file, written next to the bin directory and found through `-I`. */
+export const PERL_PRELUDE_NAME = `${PERL_PRELUDE_MODULE}.pm`;
+
+export const PERL_PRELUDE = `package ${PERL_PRELUDE_MODULE};\n# Loaded through PERL5OPT by pi-managed-tools: STDOUT writes each line as it is printed.\n$| = 1;\n1;\n`;

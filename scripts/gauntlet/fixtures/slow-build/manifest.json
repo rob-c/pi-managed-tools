@@ -1,0 +1,9 @@
+{
+  "name": "app",
+  "version": "1.4.2",
+  "deps": {
+    "fmtlite": "^2.1.0",
+    "argkit": "~0.9.3",
+    "zstream": "1.2.11"
+  }
+}

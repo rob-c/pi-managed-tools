@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""tb -- the team's test runner.
+
+Runs every case in cases/ and prints a verdict per case and a summary. Each case's own
+output is kept in .tb/last.log as well as shown. Exit status 0 means every case passed.
+
+    tools/tb            run every case
+    tools/tb 03 07      run the cases whose name starts with 03 or 07
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOG = ROOT / ".tb" / "last.log"
+
+
+def run_case(path: Path) -> bool:
+    command = f'"{sys.executable}" cases/run_case.py "{path.relative_to(ROOT)}" | tee -a "{LOG}"'
+    finished = subprocess.run(command, shell=True, cwd=ROOT)
+    return finished.returncode == 0
+
+
+def main(argv) -> int:
+    wanted = argv[1:]
+    cases = sorted((ROOT / "cases").glob("*.json"))
+    if wanted:
+        cases = [case for case in cases if any(case.name.startswith(prefix) for prefix in wanted)]
+    LOG.parent.mkdir(exist_ok=True)
+    LOG.write_text("")
+    passed = failed = 0
+    for case in cases:
+        print(f"RUN  {case.stem}")
+        if run_case(case):
+            passed += 1
+            print(f"ok   {case.stem}")
+        else:
+            failed += 1
+            print(f"FAIL {case.stem}")
+    print(f"{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

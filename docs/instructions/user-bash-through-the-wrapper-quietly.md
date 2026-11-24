@@ -6,6 +6,8 @@ tags: [user-bash, wrapper, pi-integration, passthrough, busybox-run]
 created: "2026-11-24T01:06:22.005Z"
 updated: "2026-11-24T01:06:22.005Z"
 ---
+> **Corrected by [user-bash-stdin-and-live-output](user-bash-stdin-and-live-output.md):** "live streamed output" below was never true of `run -q` — it prints when the command exits — and stdin was closed, so a prompt could not be answered. Both are fixed there; this note still describes `PI_MANAGED_TOOLS_USER_STDIN=off`.
+
 The human's `!` commands now run through the busybox wrapper too, via pi's `user_bash` hook — the contract's "option 2": hand back `createLocalBashOperations()` with the command wrapped inside, so pi's own local backend (streaming, signals, cwd) stays in charge and only the command text changes.
 
 ```text

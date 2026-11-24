@@ -47,10 +47,12 @@ mutually exclusive in this build (see the note below).
 microsecond offset from process start and the stream it arrived on:
 
 ```
-[   0.011354 out] ok 1
-[   0.066632 err] FAILED test_x
-[   0.128234 out] done
+[0.011354 out] ok 1
+[0.066632 err] FAILED test_x
+[0.128234 out] done
 ```
+
+(Unpadded since busybox-static 0.6.1; an older build pads the number, `[   0.011354 out]`. With `-n` the fraction is nine digits. A bash result shows `[= out]` for a line at the same offset as the one above.)
 
 Read it as ordering evidence: a warning that lands *before* a failure was printed
 before it, and a burst of lines sharing one timestamp is a writer that flushed at exit

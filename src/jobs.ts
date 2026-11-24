@@ -1,0 +1,1052 @@
+/*
+ * pi-managed-tools — keep a set of developer binaries at their latest upstream release.
+ * Copyright (C) 2026 Robert Currie
+ *
+ * This program is free software; you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation; version 2 of the License only.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ * PARTICULAR PURPOSE. See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with this
+ * program; if not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.
+ */
+/**
+ * Background jobs for the model: a command that has to outlive one tool call.
+ *
+ * pi's bash tool has no background mode. A dev server started with a normal bash call
+ * runs into the deadline and comes back as a TIMEOUT; one started with `&` keeps running
+ * and its output is gone. `busybox_job` starts the command under its own `busybox run`,
+ * detached from the call that started it, and reads the run's capture files — which `run`
+ * appends to as the bytes arrive — whenever the model asks.
+ *
+ * What was measured against the packaged binary, and what this module therefore relies on:
+ *
+ * - `<root>/R1/stdout` and `<root>/R1/stderr` grow live, an unterminated line included;
+ * - `<root>/R1/meta` exists from the first moment as a *placeholder* (`exit_code=0`,
+ *   `duration_ms=0`, `pgid=0`) and is rewritten in place when the run ends. Its presence
+ *   says nothing, and its `exit_code=0` while running is not a result: only a meta with a
+ *   process group in it is final;
+ * - `<root>/R1/timeline` is written once, when the run ends, so it cannot serve a live
+ *   view. The two stream files are read instead, which costs the exact order *between*
+ *   the streams (it is as fine as the polling interval) and nothing else;
+ * - `--pgid` prints at exit too, so the child's process group is not known while it runs;
+ * - SIGTERM to `run` makes it stop the child's process group (TERM, then KILL after its
+ *   two-second grace) and record `cancelled=1`; its own deadline records `timed_out=1`;
+ * - a multi-line command is written into `meta` verbatim after `cmd=`, so a line of the
+ *   command can look like a field. The real fields follow it: the last one wins.
+ *
+ * The pure parts — the unread buffer, the labelled view, the literal watch, the meta
+ * parser and the sentences — are exported so they can be tested without a binary.
+ */
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { busyboxAvailable, busyboxBinaryPath } from "./agenttools.ts";
+import { blockReason, detectTailMerge, guardEnabled, hasOverride } from "./guard.ts";
+import { UNBUFFERED_ENV } from "./wrap.ts";
+
+/** How many jobs may be running at once. */
+export const JOB_LIMIT = 8;
+/** The byte budget of one returned view, unless `max_bytes` says otherwise. */
+export const DEFAULT_VIEW_BYTES = 6000;
+/** The largest `wait_s`: under pi's own two-minute deadline for a tool call. */
+export const MAX_WAIT_SECONDS = 110;
+/** How long `start` waits for a first sign of life, unless told otherwise. */
+export const DEFAULT_START_WAIT_SECONDS = 5;
+/** A job nobody stopped ends after this long. */
+export const DEFAULT_MAX_RUNTIME_SECONDS = 3600;
+/** How long `stop` gives `run` to end the command itself before the fallback. */
+export const STOP_GRACE_MS = 5_000;
+/** Output nobody has asked for yet is kept in memory up to this size; the files keep all of it. */
+export const UNREAD_LIMIT_BYTES = 1024 * 1024;
+/** How often a job's capture files are read, in ms: the granularity of the order between streams. */
+const POLL_MS = 100;
+/** Ended jobs stay listed so a late `status` gets an answer; beyond this the oldest are forgotten. */
+const REMEMBERED_JOBS = 24;
+const MIN_VIEW_BYTES = 200;
+const MAX_VIEW_BYTES = 200_000;
+
+export type StreamName = "out" | "err";
+
+/** A run of output from one stream, in the order it was read. */
+export interface Segment {
+	stream: StreamName;
+	text: string;
+}
+
+/**
+ * The output of a job that has not been returned to the model yet.
+ *
+ * Adjacent pieces of one stream are joined, so a line that arrived in two reads is one
+ * line again. Past the limit the oldest bytes are dropped and counted: a job nobody
+ * polls for an hour must not grow without bound, and the view says how much is missing.
+ */
+export class UnreadOutput {
+	private segments: Segment[] = [];
+	private bytes = 0;
+	private dropped = 0;
+	private readonly limit: number;
+
+	constructor(limit: number = UNREAD_LIMIT_BYTES) {
+		this.limit = limit;
+	}
+
+	push(stream: StreamName, text: string): void {
+		if (text === "") return;
+		const last = this.segments[this.segments.length - 1];
+		if (last && last.stream === stream) last.text += text;
+		else this.segments.push({ stream, text });
+		this.bytes += Buffer.byteLength(text);
+		while (this.bytes > this.limit) {
+			const head = this.segments[0] as Segment;
+			const over = this.bytes - this.limit;
+			const size = Buffer.byteLength(head.text);
+			if (size <= over) {
+				this.segments.shift();
+				this.bytes -= size;
+				this.dropped += size;
+				continue;
+			}
+			// A character is at least a byte, so `over` characters cover the excess; a
+			// surrogate pair is not cut in half.
+			let cut = Math.min(over, head.text.length);
+			const code = head.text.charCodeAt(cut);
+			if (code >= 0xdc00 && code <= 0xdfff) cut += 1;
+			const gone = Buffer.byteLength(head.text.slice(0, cut));
+			head.text = head.text.slice(cut);
+			this.bytes -= gone;
+			this.dropped += gone;
+		}
+	}
+
+	/** What is waiting, without taking it. */
+	peek(): readonly Segment[] {
+		return this.segments;
+	}
+
+	/** Take everything: the next call starts from here. */
+	take(): { segments: Segment[]; droppedBytes: number } {
+		const taken = { segments: this.segments, droppedBytes: this.dropped };
+		this.segments = [];
+		this.bytes = 0;
+		this.dropped = 0;
+		return taken;
+	}
+}
+
+/** One line of the view, with the stream it came from. */
+export interface ViewLine {
+	stream: StreamName;
+	text: string;
+	/** Bytes of the job's output this line stands for, its newline included. */
+	rawBytes: number;
+}
+
+/**
+ * Cut the segments into lines, each belonging to one stream.
+ *
+ * A line left unfinished by one stream and followed by the other stream ends there: the
+ * view is labelled per line, and a line that mixed both streams could carry no label.
+ */
+export function toLines(segments: readonly Segment[]): ViewLine[] {
+	const lines: ViewLine[] = [];
+	let open: ViewLine | undefined;
+	for (const segment of segments) {
+		const parts = segment.text.split("\n");
+		for (let index = 0; index < parts.length; index++) {
+			const part = parts[index] as string;
+			const isTerminated = index < parts.length - 1;
+			if (!open || open.stream !== segment.stream) {
+				// What follows the last newline of a segment is empty: not a line.
+				if (part === "" && !isTerminated) continue;
+				open = { stream: segment.stream, text: "", rawBytes: 0 };
+				lines.push(open);
+			}
+			open.text += part;
+			open.rawBytes += Buffer.byteLength(part) + (isTerminated ? 1 : 0);
+			if (isTerminated) open = undefined;
+		}
+	}
+	return lines;
+}
+
+/** What marks a stderr line in the view. stdout lines carry nothing. */
+export const STDERR_LABEL = "err| ";
+
+export interface View {
+	/** The labelled lines, joined by newlines; empty when there is nothing to show. */
+	text: string;
+	lines: number;
+	/** Bytes of the job's own output that are shown. */
+	shownBytes: number;
+	/** Bytes of the job's own output that are not: the start, when it was over budget. */
+	droppedBytes: number;
+}
+
+/**
+ * Render output for the model: stderr lines labelled, the end kept when over budget.
+ *
+ * The end, because what a server printed last is what says whether it is up. The number
+ * of bytes left out is exact, in the job's own bytes, so the view never passes for whole.
+ */
+export function renderView(segments: readonly Segment[], maxBytes: number = DEFAULT_VIEW_BYTES): View {
+	const lines = toLines(segments);
+	const total = lines.reduce((sum, line) => sum + line.rawBytes, 0);
+	const shown: string[] = [];
+	let used = 0;
+	let shownBytes = 0;
+	for (let index = lines.length - 1; index >= 0; index--) {
+		const line = lines[index] as ViewLine;
+		const label = line.stream === "err" ? STDERR_LABEL : "";
+		const cost = Buffer.byteLength(label) + Buffer.byteLength(line.text) + (shown.length > 0 ? 1 : 0);
+		if (used + cost <= maxBytes) {
+			shown.unshift(label + line.text);
+			used += cost;
+			shownBytes += line.rawBytes;
+			continue;
+		}
+		// Not even the last line fits: its end is shown, cut on a character boundary.
+		if (shown.length === 0) {
+			const room = Math.max(0, maxBytes - Buffer.byteLength(label) - Buffer.byteLength("…"));
+			const bytes = Buffer.from(line.text);
+			let from = Math.max(0, bytes.length - room);
+			while (from < bytes.length && ((bytes[from] as number) & 0xc0) === 0x80) from += 1;
+			const tail = bytes.subarray(from);
+			shown.unshift(`${label}…${tail.toString("utf8")}`);
+			shownBytes += tail.length + (line.rawBytes - bytes.length);
+		}
+		break;
+	}
+	return { text: shown.join("\n"), lines: shown.length, shownBytes, droppedBytes: total - shownBytes };
+}
+
+export interface LiteralWatch {
+	/** Feed the next piece of a stream; true once the literal has been seen. */
+	feed(stream: StreamName, text: string): boolean;
+	readonly seen: boolean;
+}
+
+/**
+ * Watch for a literal string in output that arrives in pieces.
+ *
+ * The files are read in whatever chunks the job wrote, so `listening on` can arrive as
+ * `listen` and `ing on`. Each stream keeps the last few characters it saw — one fewer
+ * than the literal is long — which is exactly enough to find a match across the join,
+ * and the two streams are kept apart: a match is never made of both.
+ */
+export function watchLiteral(literal: string): LiteralWatch {
+	const carry: Record<StreamName, string> = { out: "", err: "" };
+	let isSeen = false;
+	return {
+		feed(stream, text) {
+			if (isSeen || literal === "") return isSeen;
+			const hay = carry[stream] + text;
+			if (hay.includes(literal)) isSeen = true;
+			else carry[stream] = literal.length > 1 ? hay.slice(-(literal.length - 1)) : "";
+			return isSeen;
+		},
+		get seen() {
+			return isSeen;
+		},
+	};
+}
+
+/** What `run` recorded about a run, as far as a job reads it. */
+export interface JobMeta {
+	/** The command's status; -1 when a signal ended it. */
+	exitCode: number;
+	signal: number;
+	timedOut: boolean;
+	cancelled: boolean;
+	durationMs: number;
+	/**
+	 * False for the placeholder `run` writes when it starts (no process group yet): its
+	 * `exit_code=0` is not a result.
+	 */
+	isFinal: boolean;
+}
+
+/**
+ * Read a run's `meta` (key=value lines).
+ *
+ * The last value of a key wins: the command comes first, verbatim, and a line of a
+ * multi-line command may look like a field. Undefined when there is no `exit_code` at all.
+ */
+export function parseMeta(text: string): JobMeta | undefined {
+	const fields = new Map<string, string>();
+	for (const line of text.split("\n")) {
+		const at = line.indexOf("=");
+		if (at > 0) fields.set(line.slice(0, at), line.slice(at + 1));
+	}
+	if (!fields.has("exit_code")) return undefined;
+	const number = (key: string) => {
+		const value = Number.parseInt(fields.get(key) ?? "", 10);
+		return Number.isFinite(value) ? value : 0;
+	};
+	const flag = (key: string) => {
+		const raw = (fields.get(key) ?? "").trim();
+		return raw === "1" || raw === "true";
+	};
+	return {
+		exitCode: number("exit_code"),
+		signal: number("signal"),
+		timedOut: flag("timed_out"),
+		cancelled: flag("cancelled"),
+		durationMs: number("duration_ms"),
+		isFinal: number("pgid") > 0,
+	};
+}
+
+export type EndingKind = "exited" | "signalled" | "runtime-limit" | "stopped" | "cancelled" | "unknown" | "not-started";
+
+/** How a job ended, as a kind for the details and words for the text. */
+export interface Ending {
+	kind: EndingKind;
+	/** Reads after the job id: "exited with code 0". */
+	text: string;
+	/** What else is known, or what the ending must not be mistaken for. */
+	note?: string;
+	/** The command's own status, when it had one. */
+	exitCode?: number;
+}
+
+const SIGNAL_NAMES: Record<number, string> = { 1: "SIGHUP", 2: "SIGINT", 6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV", 13: "SIGPIPE", 15: "SIGTERM" };
+
+const signalName = (signal: number): string => SIGNAL_NAMES[signal] ?? `signal ${signal}`;
+
+/**
+ * Say how a job ended, from what is known and no more.
+ *
+ * The three things a nonzero-looking end can be are kept apart, because the model acts
+ * differently on each: the command failed, the runtime limit stopped it, or `stop` did.
+ * When `run` itself was killed before it could record anything, the status is unknown
+ * and is called that — the placeholder's `exit_code=0` is never repeated as a result.
+ */
+export function describeEnding(options: {
+	meta?: JobMeta;
+	/** Whether a run directory ever appeared. */
+	started: boolean;
+	stopRequested: boolean;
+	maxRuntimeS: number;
+	/** How the `run` process itself ended, as Node reported it. */
+	wrapperCode?: number | null;
+	wrapperSignal?: string | null;
+	spawnError?: string;
+}): Ending {
+	const { meta } = options;
+	if (options.spawnError !== undefined) return { kind: "not-started", text: "could not be started", note: options.spawnError };
+	if (!options.started && !options.stopRequested) {
+		return {
+			kind: "not-started",
+			text: "could not be started",
+			note: `\`busybox run\` exited with code ${options.wrapperCode ?? "unknown"} before running the command`,
+		};
+	}
+	if (!meta || !meta.isFinal) {
+		const how = options.wrapperSignal ? `\`busybox run\` was killed by ${options.wrapperSignal}` : "`busybox run` ended without recording a result";
+		return options.stopRequested
+			? { kind: "stopped", text: "stopped", note: `${how}; the command's exit status is unknown` }
+			: { kind: "unknown", text: "ended with an unknown status", note: how };
+	}
+	if (meta.timedOut) {
+		return {
+			kind: "runtime-limit",
+			text: `killed at the runtime limit (max_runtime_s=${options.maxRuntimeS})`,
+			note: "the limit, not a failure of the command",
+		};
+	}
+	const own =
+		meta.exitCode >= 0
+			? `the command exited with code ${meta.exitCode}`
+			: meta.signal > 0
+				? `the command was ended by ${signalName(meta.signal)}`
+				: "the command's exit status is unknown";
+	if (meta.cancelled) {
+		return options.stopRequested
+			? { kind: "stopped", text: "stopped", note: own, ...(meta.exitCode >= 0 ? { exitCode: meta.exitCode } : {}) }
+			: { kind: "cancelled", text: "cancelled from outside this tool", note: `\`busybox run\` was signalled; ${own}` };
+	}
+	if (meta.exitCode >= 0) return { kind: "exited", text: `exited with code ${meta.exitCode}`, exitCode: meta.exitCode };
+	if (meta.signal > 0) return { kind: "signalled", text: `killed by ${signalName(meta.signal)}` };
+	return { kind: "unknown", text: "ended with an unknown status" };
+}
+
+/** The argv of the `run` that carries a job. */
+export function jobArgs(options: { root: string; shell: string; cwd?: string; maxRuntimeS: number }): string[] {
+	return [
+		"run",
+		"--timestamps",
+		"--stamp-ns",
+		"--pty-split",
+		"--dir",
+		options.root,
+		"--timeout",
+		String(options.maxRuntimeS),
+		...(options.cwd ? ["--cwd", options.cwd] : []),
+		"--",
+		"/bin/bash",
+		"-c",
+		options.shell,
+	];
+}
+
+/** The refusal for one job too many, or undefined when there is room. */
+export function limitRefusal(running: number, limit: number = JOB_LIMIT): string | undefined {
+	if (running < limit) return undefined;
+	return (
+		`Not started: ${running} jobs are already running and the limit is ${limit}. ` +
+		"See them with busybox_job action=list and end one with busybox_job action=stop job=<id> first."
+	);
+}
+
+/**
+ * The refusal for a command ending in a stream merge, the same one bash calls get.
+ *
+ * A job's output is returned by stream; `2>&1` would hand all of it back as stdout.
+ */
+export function mergeRefusal(shell: string, env: NodeJS.ProcessEnv = process.env): { text: string; label: string } | undefined {
+	if (!guardEnabled(env)) return undefined;
+	const merge = detectTailMerge(shell);
+	if (!merge || hasOverride(shell)) return undefined;
+	return { text: blockReason(merge), label: merge.label };
+}
+
+/** `1.2s`, `45s`, `3m 05s`, `1h 02m`: an age short enough for a list. */
+export function describeAge(ms: number): string {
+	const seconds = Math.max(0, ms) / 1000;
+	if (seconds < 10) return `${seconds.toFixed(1)}s`;
+	const whole = Math.round(seconds);
+	if (whole < 60) return `${whole}s`;
+	const minutes = Math.floor(whole / 60);
+	if (minutes < 60) return `${minutes}m ${String(whole % 60).padStart(2, "0")}s`;
+	return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/** A command as one short line. */
+export function oneLine(command: string, limit = 120): string {
+	const flat = command.replace(/\s+/g, " ").trim();
+	return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+}
+
+/** Why a wait ended. */
+export type WaitKind = "matched" | "exited" | "elapsed" | "cancelled";
+
+export interface WaitOutcome {
+	kind: WaitKind;
+	/** How long the call waited, in ms. */
+	ms: number;
+}
+
+/**
+ * The sentence for how a wait ended, or undefined when there is nothing to add.
+ *
+ * With `wait_for` it always says one of four things plainly — appeared, not seen in time,
+ * the job exited first, the call was cancelled — because "no match" alone would leave the
+ * model guessing which.
+ */
+export function describeWaitOutcome(outcome: WaitOutcome, options: { literal?: string; waitS: number }): string | undefined {
+	const took = `${(outcome.ms / 1000).toFixed(1)}s`;
+	if (options.literal === undefined) {
+		if (outcome.kind === "cancelled") return `this call was cancelled after ${took}; the job is still running.`;
+		if (outcome.kind === "elapsed" && options.waitS > 0) return `waited ${options.waitS}s; the job is still running.`;
+		return undefined;
+	}
+	const quoted = `\`${oneLine(options.literal, 80)}\``;
+	switch (outcome.kind) {
+		case "matched":
+			return `wait_for: ${quoted} appeared after ${took}.`;
+		case "exited":
+			return `wait_for: ${quoted} not seen: the job exited before it appeared.`;
+		case "cancelled":
+			return `wait_for: ${quoted} not seen: this call was cancelled after ${took}; the job is still running.`;
+		default:
+			return options.waitS > 0
+				? `wait_for: ${quoted} not seen after ${options.waitS}s; the job is still running.`
+				: `wait_for: ${quoted} is not in the new output, and this call did not wait (wait_s=0); the job is still running.`;
+	}
+}
+
+/**
+ * The output section of a result.
+ *
+ * Says once how the streams are told apart, says "no new output" when there is none, and
+ * says how many bytes were left out and where they still are.
+ */
+export function formatOutput(options: {
+	view: View;
+	maxBytes: number;
+	/** `since the last call` for status, `so far` for start. */
+	since: string;
+	/** Where the whole capture can still be read, when it can. */
+	captureNote?: string;
+}): string {
+	const { view } = options;
+	if (view.shownBytes === 0 && view.droppedBytes === 0) return `no new output ${options.since}.`;
+	const parts = [
+		`--- new output ${options.since}: ${view.lines} line${view.lines === 1 ? "" : "s"}, ${view.shownBytes} bytes ` +
+			`(stdout lines are bare, stderr lines start with \`${STDERR_LABEL}\`; the order between the two streams is approximate) ---`,
+	];
+	if (view.droppedBytes > 0) {
+		parts.push(
+			`[${view.droppedBytes} earlier bytes are not shown: only the end fits max_bytes=${options.maxBytes}.${options.captureNote ? ` ${options.captureNote}` : ""}]`,
+		);
+	}
+	parts.push(view.text, "--- end of new output ---");
+	return parts.join("\n");
+}
+
+interface StreamFollower {
+	poll(): void;
+	started(): boolean;
+	runDir(): string | undefined;
+	close(): void;
+}
+
+/**
+ * Follow the one run under `root`, saying which stream each piece came from.
+ *
+ * `followRun` in userstdin.ts does the same reading for a person watching, where the two
+ * streams go to one screen; its callback does not carry the stream, and a job's view is
+ * labelled by it. So the loop is repeated here with the name passed along.
+ */
+function followStreams(root: string, onData: (stream: StreamName, data: Buffer) => void): StreamFollower {
+	let runDir: string | undefined;
+	const streams = [
+		{ name: "out" as StreamName, file: "stdout", fd: undefined as number | undefined, offset: 0 },
+		{ name: "err" as StreamName, file: "stderr", fd: undefined as number | undefined, offset: 0 },
+	];
+	const chunk = Buffer.allocUnsafe(64 * 1024);
+	return {
+		poll() {
+			if (!runDir) {
+				try {
+					const found = readdirSync(root).find((name) => /^R\d+$/.test(name));
+					if (found) runDir = join(root, found);
+				} catch {
+					// Nothing to read until `run` has made its folder.
+				}
+				if (!runDir) return;
+			}
+			for (const stream of streams) {
+				if (stream.fd === undefined) {
+					try {
+						stream.fd = openSync(join(runDir, stream.file), "r");
+					} catch {
+						continue;
+					}
+				}
+				for (;;) {
+					let read = 0;
+					try {
+						read = readSync(stream.fd, chunk, 0, chunk.length, stream.offset);
+					} catch {
+						break;
+					}
+					if (read <= 0) break;
+					stream.offset += read;
+					// A copy: the buffer is reused for the next read.
+					onData(stream.name, Buffer.from(chunk.subarray(0, read)));
+				}
+			}
+		},
+		started: () => runDir !== undefined,
+		runDir: () => runDir,
+		close() {
+			for (const stream of streams) {
+				if (stream.fd === undefined) continue;
+				try {
+					closeSync(stream.fd);
+				} catch {
+					// Already closed.
+				}
+				stream.fd = undefined;
+			}
+		},
+	};
+}
+
+interface Job {
+	id: string;
+	command: string;
+	/** The private artifact root; undefined once it has been removed. */
+	root: string | undefined;
+	child: ChildProcess;
+	startedAt: number;
+	endedAt?: number;
+	maxRuntimeS: number;
+	follower: StreamFollower;
+	decoders: Record<StreamName, StringDecoder>;
+	unread: UnreadOutput;
+	watchers: Set<LiteralWatch>;
+	timer: ReturnType<typeof setInterval> | undefined;
+	ending?: Ending;
+	isStopRequested: boolean;
+	/** The final output and the ending have been returned once. */
+	isReported: boolean;
+}
+
+/** Every job of this process, by id. Ended ones stay until they are forgotten. */
+const jobs = new Map<string, Job>();
+let lastJobNumber = 0;
+
+const runningJobs = () => [...jobs.values()].filter((job) => job.ending === undefined);
+
+/** How many jobs are running now. */
+export function runningJobCount(): number {
+	return runningJobs().length;
+}
+
+function send(pid: number | undefined, signal: NodeJS.Signals): void {
+	if (pid === undefined || pid === 0) return;
+	try {
+		process.kill(pid, signal);
+	} catch {
+		// Gone already, which is what the signal was for.
+	}
+}
+
+function removeRoot(job: Job): void {
+	job.follower.close();
+	if (job.root === undefined) return;
+	try {
+		// `run` may still be writing its last files when a shutdown removes the folder.
+		rmSync(job.root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+	} catch {
+		// A folder in the temp directory that could not be removed is not worth failing for.
+	}
+	job.root = undefined;
+}
+
+function pollJob(job: Job): void {
+	if (job.root === undefined) return;
+	job.follower.poll();
+}
+
+/** The `run` process has exited (or never started): take the last output and the verdict. */
+function finishJob(job: Job, exit: { code?: number | null; signal?: string | null; spawnError?: string }): void {
+	if (job.ending !== undefined) return;
+	if (job.timer) clearInterval(job.timer);
+	job.timer = undefined;
+	job.endedAt = Date.now();
+	// The files are complete now: one last read, and whatever half a character was held back.
+	pollJob(job);
+	for (const stream of ["out", "err"] as const) {
+		const rest = job.decoders[stream].end();
+		if (rest) deliver(job, stream, rest);
+	}
+	let meta: JobMeta | undefined;
+	const runDir = job.follower.runDir();
+	if (runDir) {
+		try {
+			meta = parseMeta(readFileSync(join(runDir, "meta"), "utf8"));
+		} catch {
+			// No meta: the ending is described as unknown.
+		}
+	}
+	job.follower.close();
+	job.ending = describeEnding({
+		meta,
+		started: job.follower.started(),
+		stopRequested: job.isStopRequested,
+		maxRuntimeS: job.maxRuntimeS,
+		wrapperCode: exit.code,
+		wrapperSignal: exit.signal,
+		spawnError: exit.spawnError,
+	});
+}
+
+function deliver(job: Job, stream: StreamName, text: string): void {
+	if (text === "") return;
+	job.unread.push(stream, text);
+	for (const watch of job.watchers) watch.feed(stream, text);
+}
+
+function startJob(options: { binary: string; shell: string; cwd?: string; maxRuntimeS: number }): Job {
+	const root = mkdtempSync(join(tmpdir(), "pi-job-"));
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	// The same quiet, unbuffered environment a bash call gets: under the pty a dev server
+	// would otherwise colour its log, and the view would be escape codes.
+	for (const [name, value] of UNBUFFERED_ENV) env[name] = value;
+	let child: ChildProcess;
+	try {
+		// Detached: its own process group, so a Ctrl-C in pi's terminal does not reach it and
+		// it does not hold pi open. Nothing is read from its pipes — the files are the output.
+		child = spawn(options.binary, jobArgs({ root, ...options }), { detached: true, stdio: "ignore", env });
+	} catch (error) {
+		rmSync(root, { recursive: true, force: true });
+		throw error;
+	}
+	child.unref();
+	lastJobNumber += 1;
+	const job: Job = {
+		id: `J${lastJobNumber}`,
+		command: options.shell,
+		root,
+		child,
+		startedAt: Date.now(),
+		maxRuntimeS: options.maxRuntimeS,
+		follower: followStreams(root, (stream, data) => deliver(job, stream, job.decoders[stream].write(data))),
+		decoders: { out: new StringDecoder("utf8"), err: new StringDecoder("utf8") },
+		unread: new UnreadOutput(),
+		watchers: new Set(),
+		timer: undefined,
+		isStopRequested: false,
+		isReported: false,
+	};
+	child.once("error", (error) => finishJob(job, { spawnError: error.message }));
+	child.once("exit", (code, signal) => finishJob(job, { code, signal }));
+	// Read between calls too: it keeps the order between the streams as fine as the
+	// interval, and keeps a chatty job's backlog from being read in one go.
+	job.timer = setInterval(() => pollJob(job), POLL_MS);
+	job.timer.unref();
+	jobs.set(job.id, job);
+	forgetOldJobs();
+	return job;
+}
+
+function forgetOldJobs(): void {
+	for (const job of [...jobs.values()]) {
+		if (jobs.size <= REMEMBERED_JOBS) return;
+		if (job.ending === undefined) continue;
+		removeRoot(job);
+		jobs.delete(job.id);
+	}
+}
+
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+	return new Promise((resolve) => {
+		if (signal?.aborted) return resolve();
+		const done = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", done);
+			resolve();
+		};
+		const timer = setTimeout(done, ms);
+		signal?.addEventListener("abort", done, { once: true });
+	});
+}
+
+/**
+ * Wait on a job: for the literal, for its exit, for the time to pass or for the call to
+ * be cancelled — whichever is first, and the answer says which.
+ */
+async function waitOnJob(job: Job, options: { literal?: string; waitMs: number; signal?: AbortSignal }): Promise<WaitOutcome> {
+	const from = Date.now();
+	const watch = options.literal !== undefined ? watchLiteral(options.literal) : undefined;
+	if (watch) {
+		// What has arrived and not been returned yet counts: it is new to the model.
+		for (const segment of job.unread.peek()) watch.feed(segment.stream, segment.text);
+		job.watchers.add(watch);
+	}
+	try {
+		for (;;) {
+			pollJob(job);
+			const ms = Date.now() - from;
+			if (watch?.seen) return { kind: "matched", ms };
+			if (job.ending !== undefined) return { kind: "exited", ms };
+			if (options.signal?.aborted) return { kind: "cancelled", ms };
+			if (ms >= options.waitMs) return { kind: "elapsed", ms };
+			await pause(Math.min(POLL_MS, options.waitMs - ms), options.signal);
+		}
+	} finally {
+		if (watch) job.watchers.delete(watch);
+	}
+}
+
+/** The process groups `run` started: its children lead their own (measured: pgid = pid). */
+function childPids(pid: number): number[] {
+	try {
+		const out = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 1_000, stdio: ["ignore", "pipe", "ignore"] });
+		return out
+			.split("\n")
+			.map((line) => Number.parseInt(line, 10))
+			.filter((child) => Number.isInteger(child) && child > 1);
+	} catch {
+		// No children, or no pgrep: only the wrapper's own group can be reached.
+		return [];
+	}
+}
+
+/**
+ * The fallback when `run` did not end the command itself: SIGKILL, to the command's
+ * process group first (it would outlive a killed wrapper if it ignores the hangup) and
+ * then to the detached wrapper's.
+ */
+function killHard(job: Job): void {
+	const pid = job.child.pid;
+	if (pid === undefined) return;
+	for (const child of childPids(pid)) {
+		send(-child, "SIGKILL");
+		send(child, "SIGKILL");
+	}
+	send(-pid, "SIGKILL");
+	send(pid, "SIGKILL");
+}
+
+async function waitForEnd(job: Job, ms: number, signal?: AbortSignal): Promise<void> {
+	const until = Date.now() + ms;
+	while (job.ending === undefined && Date.now() < until && !signal?.aborted) await pause(25, undefined);
+}
+
+/**
+ * Stop a job: SIGTERM to `run`, which stops the command's process group itself (it owns
+ * that group, and escalates to SIGKILL after its own grace); SIGKILL from here only when
+ * that has not happened in time.
+ */
+async function stopJob(job: Job, options: { graceMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+	if (job.ending !== undefined) return;
+	job.isStopRequested = true;
+	send(job.child.pid, "SIGTERM");
+	await waitForEnd(job, options.graceMs ?? STOP_GRACE_MS, options.signal);
+	if (job.ending !== undefined) return;
+	killHard(job);
+	await waitForEnd(job, 1_000);
+	// Not even SIGKILL was confirmed: say so rather than wait for ever.
+	if (job.ending === undefined) finishJob(job, { signal: "SIGKILL" });
+}
+
+/** Whether `run` has written its final record: the only sign of its exit that can be read without the event loop. */
+function hasFinalRecord(job: Job): boolean {
+	if (job.root === undefined) return true;
+	try {
+		const runDir = join(job.root, "R1");
+		return existsSync(join(runDir, "timeline")) && parseMeta(readFileSync(join(runDir, "meta"), "utf8"))?.isFinal === true;
+	} catch {
+		return false;
+	}
+}
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Stop every job and remove every job folder, for `session_shutdown`.
+ *
+ * Synchronous, so it works from a handler that is not awaited: SIGTERM to each `run`, up
+ * to `graceMs` (a second) for them to finish in total, SIGKILL to whatever is left, then
+ * the folders. Returns how many jobs were still running.
+ */
+export function stopAllJobs(graceMs = 1_000): number {
+	const running = runningJobs();
+	for (const job of running) {
+		job.isStopRequested = true;
+		send(job.child.pid, "SIGTERM");
+	}
+	const until = Date.now() + graceMs;
+	// The exit events cannot arrive while this function runs, so the files are asked.
+	while (Date.now() < until && running.some((job) => !hasFinalRecord(job))) sleepSync(20);
+	for (const job of running) {
+		if (!hasFinalRecord(job)) killHard(job);
+	}
+	for (const job of jobs.values()) {
+		if (job.timer) clearInterval(job.timer);
+		job.timer = undefined;
+		// A late exit event finds the job already ended and does nothing.
+		job.ending ??= { kind: "stopped", text: "stopped at session shutdown" };
+		job.endedAt ??= Date.now();
+		removeRoot(job);
+	}
+	jobs.clear();
+	return running.length;
+}
+
+/** One result shape, as in agenttools.ts. */
+interface ToolOutcome {
+	content: { type: "text"; text: string }[];
+	details: Record<string, unknown> | undefined;
+	isError?: boolean;
+}
+
+const refuse = (text: string, details?: Record<string, unknown>): ToolOutcome => ({ content: [{ type: "text", text }], details, isError: true });
+
+function clamp(value: number | undefined, fallback: number, low: number, high: number): number {
+	if (value === undefined || !Number.isFinite(value)) return fallback;
+	return Math.min(high, Math.max(low, value));
+}
+
+/** One line for a job: its id, how it stands, for how long, and the command. */
+export function headline(job: { id: string; command: string; startedAt: number; endedAt?: number; ending?: Ending }, now: number = Date.now()): string {
+	const command = oneLine(job.command);
+	if (job.ending === undefined) return `${job.id} running for ${describeAge(now - job.startedAt)} — ${command}`;
+	const ran = job.ending.kind === "not-started" ? "" : ` after ${describeAge((job.endedAt ?? now) - job.startedAt)}`;
+	return `${job.id} ${job.ending.text}${ran}${job.ending.note ? ` (${job.ending.note})` : ""} — ${command}`;
+}
+
+/**
+ * Take a job's unread output and build the result around it.
+ *
+ * Once an ended job's last output has been returned its folder is removed — unless that
+ * view was cut, in which case the files are the only place the rest can be read and they
+ * stay until `stop` or the end of the session.
+ */
+function report(job: Job, options: { maxBytes: number; since: string; wait?: string; removing?: boolean; hint?: string }): ToolOutcome {
+	pollJob(job);
+	const wasReported = job.isReported;
+	const taken = job.unread.take();
+	const view = renderView(taken.segments, options.maxBytes);
+	view.droppedBytes += taken.droppedBytes;
+	const hasEnded = job.ending !== undefined;
+	const runDir = job.follower.runDir();
+	const willRemove = options.removing === true || (hasEnded && view.droppedBytes === 0);
+	let captureNote: string | undefined;
+	if (view.droppedBytes > 0 && runDir && job.root !== undefined) {
+		captureNote = willRemove
+			? "The capture was removed with the job."
+			: `The whole capture is in ${join(runDir, "stdout")} and ${join(runDir, "stderr")} until busybox_job action=stop job=${job.id}${hasEnded ? " or the end of the session" : ""}.`;
+	}
+	const lines = [headline(job)];
+	// A second question about an ended job gets the same answer, marked as not news.
+	if (hasEnded && wasReported) lines.push("(this ending and the job's last output were reported before)");
+	if (options.wait) lines.push(options.wait);
+	lines.push(formatOutput({ view, maxBytes: options.maxBytes, since: options.since, captureNote }));
+	if (options.hint) lines.push(options.hint);
+	if (hasEnded) job.isReported = true;
+	if (willRemove) removeRoot(job);
+	return {
+		content: [{ type: "text", text: lines.join("\n") }],
+		details: {
+			job: job.id,
+			state: hasEnded ? "ended" : "running",
+			...(job.ending ? { ending: job.ending.kind } : {}),
+			...(job.ending?.exitCode !== undefined ? { exit_code: job.ending.exitCode } : {}),
+			new_bytes: view.shownBytes,
+			dropped_bytes: view.droppedBytes,
+		},
+		// A job that could not be started is the tool's failure; a job that failed is its own result.
+		isError: job.ending?.kind === "not-started",
+	};
+}
+
+function listJobs(now: number = Date.now()): string {
+	if (jobs.size === 0) return "no jobs. Start one with busybox_job action=start shell=<command>.";
+	const lines = [...jobs.values()].map((job) => headline(job, now));
+	const running = runningJobCount();
+	lines.push(`${jobs.size} job${jobs.size === 1 ? "" : "s"}, ${running} running (at most ${JOB_LIMIT} at once).`);
+	return lines.join("\n");
+}
+
+function unknownJob(id: string | undefined): ToolOutcome {
+	const known = [...jobs.keys()];
+	const asked = id === undefined ? "this action needs 'job' (the id 'start' returned, e.g. J1)" : `no job ${id}`;
+	return refuse(`${asked}; ${known.length > 0 ? `jobs: ${known.join(", ")}` : "there are no jobs"}. busybox_job action=list shows them.`);
+}
+
+export const JOB_TOOL_DESCRIPTION =
+	"Run a command as a background job that outlives this call: a dev server, a watcher, anything a normal bash call would hit its deadline on. " +
+	"'start' runs 'shell' through bash -c under its own `busybox run` and returns a job id (J1) with its first output; " +
+	"'status' returns only the output that is new since the last start/status call for that job, and whether it is still running or how it ended (exit code, runtime limit, stopped); " +
+	"'stop' ends the job and its whole process group and returns the last output; 'list' shows every job. " +
+	"'wait_for' (a literal string) with 'wait_s' returns as soon as that text appears, and the result says whether it appeared, the time ran out, or the job exited first. " +
+	"stdout lines come back bare, stderr lines start with `err| `. The job's stdin is empty. " +
+	`A job is killed at 'max_runtime_s' (default ${DEFAULT_MAX_RUNTIME_SECONDS}); at most ${JOB_LIMIT} run at once. ` +
+	"A command that finishes on its own belongs in a normal bash call.";
+
+export const JOB_TOOL_GUIDELINES: string[] = [
+	"Use busybox_job action=start for a command that must outlive one call (a server, a watcher): a normal bash call would end in a TIMEOUT, and `&` would lose the output. Anything that finishes on its own still belongs in a normal bash call.",
+	"After starting a job, wait for readiness with busybox_job action=status job=<id> wait_for=<literal> wait_s=<seconds> instead of `sleep`: it returns the moment the text appears and says whether it did.",
+	"Call busybox_job action=stop job=<id> when you are done with a job: it keeps running until stopped.",
+];
+
+/** Register `busybox_job`: start, watch, wait on and stop a long-running command. */
+export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
+	pi.registerTool({
+		name: "busybox_job",
+		label: "BusyBox Job",
+		description: JOB_TOOL_DESCRIPTION,
+		promptSnippet: "Start a long-running command in the background, read its new output, wait for a line, stop it",
+		promptGuidelines: JOB_TOOL_GUIDELINES,
+		parameters: Type.Object({
+			action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("stop"), Type.Literal("list")], {
+				description: "start a job, read a job's new output (status), stop a job, or list all jobs.",
+			}),
+			shell: Type.Optional(Type.String({ description: "start: the command line, run through bash -c. Do not background it with & and do not merge its streams." })),
+			cwd: Type.Optional(Type.String({ description: "start: working directory for the command." })),
+			job: Type.Optional(Type.String({ description: "status/stop: the job id that start returned, e.g. J1." })),
+			wait_for: Type.Optional(
+				Type.String({ description: "start/status: a literal string; the call returns as soon as it appears in output not returned before." }),
+			),
+			wait_s: Type.Optional(
+				Type.Number({
+					description: `start/status: how long to wait for wait_for, or for the job to exit, before returning (default ${DEFAULT_START_WAIT_SECONDS} for start, 0 for status; max ${MAX_WAIT_SECONDS}).`,
+				}),
+			),
+			max_runtime_s: Type.Optional(
+				Type.Number({ description: `start: the job is killed after this many seconds (default ${DEFAULT_MAX_RUNTIME_SECONDS}).` }),
+			),
+			max_bytes: Type.Optional(
+				Type.Number({ description: `Byte budget for the returned output; over it, only the end is shown (default ${DEFAULT_VIEW_BYTES}).` }),
+			),
+		}),
+		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			const maxBytes = Math.floor(clamp(params.max_bytes, DEFAULT_VIEW_BYTES, MIN_VIEW_BYTES, MAX_VIEW_BYTES));
+			if (params.wait_for !== undefined && params.wait_for === "") return refuse("wait_for is empty: give the literal text to wait for, or leave it out");
+
+			if (params.action === "list") {
+				for (const job of jobs.values()) pollJob(job);
+				return { content: [{ type: "text", text: listJobs() }], details: { jobs: jobs.size, running: runningJobCount() } };
+			}
+
+			if (params.action === "start") {
+				const shell = params.shell;
+				if (shell === undefined || shell.trim() === "") return refuse("start needs 'shell': the command line to run");
+				// The same view-correctness guard as bash calls and busybox_run: a job's output
+				// comes back by stream, and a merge at the tail would make all of it stdout.
+				const merge = mergeRefusal(shell);
+				if (merge) return refuse(merge.text, { blocked: merge.label });
+				if (!busyboxAvailable(binDir)) {
+					return refuse(`busybox is not installed at ${busyboxBinaryPath(binDir)} (or cannot run) - run managed_tools with action 'update', then start the job again`);
+				}
+				const full = limitRefusal(runningJobCount());
+				if (full) return refuse(full, { running: runningJobCount() });
+				const maxRuntimeS = Math.ceil(clamp(params.max_runtime_s, DEFAULT_MAX_RUNTIME_SECONDS, 1, 7 * 24 * 3600));
+				const waitS = clamp(params.wait_s, DEFAULT_START_WAIT_SECONDS, 0, MAX_WAIT_SECONDS);
+				let job: Job;
+				try {
+					job = startJob({ binary: busyboxBinaryPath(binDir), shell, cwd: params.cwd, maxRuntimeS });
+				} catch (error) {
+					return refuse(`the job could not be started: ${error instanceof Error ? error.message : String(error)}`);
+				}
+				const outcome = await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal });
+				return report(job, {
+					maxBytes,
+					since: "so far",
+					wait: describeWaitOutcome(outcome, { literal: params.wait_for, waitS }),
+					...(job.ending === undefined
+						? { hint: `Next: busybox_job action=status job=${job.id} (with wait_for and wait_s to wait for a line); action=stop job=${job.id} when done.` }
+						: {}),
+				});
+			}
+
+			const job = params.job !== undefined ? jobs.get(params.job.trim().toUpperCase()) : undefined;
+			if (!job) return unknownJob(params.job);
+
+			if (params.action === "stop") {
+				const wasRunning = job.ending === undefined;
+				await stopJob(job, { signal });
+				return report(job, {
+					maxBytes,
+					since: "since the last call",
+					removing: true,
+					...(wasRunning ? {} : { wait: `${job.id} had already ended; its capture was removed.` }),
+				});
+			}
+
+			const waitS = clamp(params.wait_s, 0, 0, MAX_WAIT_SECONDS);
+			const outcome = await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal });
+			return report(job, {
+				maxBytes,
+				since: "since the last call",
+				// On a job that had ended before this call there was nothing to wait for.
+				wait: job.isReported ? undefined : describeWaitOutcome(outcome, { literal: params.wait_for, waitS }),
+			});
+		},
+	});
+}

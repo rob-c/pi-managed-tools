@@ -16,15 +16,21 @@
 /**
  * `bash`, re-registered so the timeline reaches the model but not the screen.
  *
- * pi's built-in `bash` runner is reused unchanged — `createBashToolDefinition` with a
- * `spawnHook` — so command execution, output truncation, temp files, process-tree
- * killing and signal handling stay exactly as they were. Two things are added:
+ * pi's built-in `bash` runner is reused unchanged — `createBashToolDefinition` — so
+ * command execution, output truncation, temp files, process-tree killing and signal
+ * handling stay exactly as they were. Two things are added:
  *
- * 1. the spawn hook hands the command to the timeline wrapper (one place, at execute
- *    time, where pi's `timeout` parameter is known);
+ * 1. `execute` hands the command to the timeline wrapper and passes the *wrapped* text to
+ *    pi's runner. Here, and not in the `tool_call` hook: a hook that rewrites
+ *    `event.input.command` shows every later extension's `tool_call` handler the wrapper
+ *    instead of what the model wrote — a permission or safety extension would be matching
+ *    its rules against `busybox run … -c '…'`. In `execute` the call id, the command and
+ *    pi's `timeout` are all at hand, and nobody else's view of the call changes.
  * 2. `renderResult` draws the command's own lines, with the wrapper's decoration
- *    stripped, for the TUI and for HTML exports. The tool *result* is untouched, so the
- *    model still reads the offsets and the session still stores them.
+ *    stripped, for the TUI and for HTML exports — by handing the stripped text to pi's
+ *    own renderer, so the collapsed preview, the expand key, the truncation warning and
+ *    the timer are pi's. The tool *result* is untouched, so the model still reads the
+ *    offsets and the session still stores them.
  *
  * Reading this file, the split is: `execute`/result = model, `renderResult` = human.
  */
@@ -35,7 +41,20 @@ import { hasTimeline, stripTimeline } from "./display.ts";
 export interface TimelineBashOptions {
 	/** Registration-time cwd; pi overrides it per call with the session cwd. */
 	cwd: string;
+	/**
+	 * The wrapped form of a command, or undefined to run it as written (the wrapper is
+	 * off, the binary is missing, a direct capture call, the `command` escape).
+	 */
+	wrap?: (command: string, timeoutSeconds: unknown) => string | undefined;
 }
+
+/**
+ * The last command handed to pi's runner, as written and as run.
+ *
+ * For the testbench and for status output: with the wrapping done inside `execute`,
+ * nothing outside this module would otherwise see the wrapped text.
+ */
+export const lastRun: { original?: string; wrapped?: string } = {};
 
 /**
  * Register the bash override. Returns false when the host does not expose the bash
@@ -43,27 +62,41 @@ export interface TimelineBashOptions {
  */
 export function registerTimelineBash(pi: ExtensionAPI, options: TimelineBashOptions): boolean {
 	if (typeof createBashToolDefinition !== "function") return false;
-	// No spawnHook: the command is already wrapped by the time the tool runs (the tool_call
-	// hook does it, because that is where pi's per-call timeout is known). This override
-	// exists for the renderer, and reuses pi's runner for everything else.
 	const builtin = createBashToolDefinition(options.cwd);
+	const builtinRender = (builtin as { renderResult?: (...args: unknown[]) => unknown }).renderResult;
 
 	pi.registerTool({
 		...builtin,
-		// Execution is the built-in's; only the result rendering differs.
-		renderResult(result, renderOptions, theme) {
+		// Execution is the built-in's; only the command text it is given differs.
+		execute(toolCallId, params, ...rest) {
+			const input = params as { command: string; timeout?: number };
+			const wrapped = options.wrap?.(input.command, input.timeout);
+			lastRun.original = input.command;
+			lastRun.wrapped = wrapped;
+			return builtin.execute(toolCallId, (wrapped ? { ...input, command: wrapped } : params) as typeof params, ...rest);
+		},
+		renderResult(result, renderOptions, theme, ...rest) {
 			const text = result.content
 				.map((part) => (part.type === "text" ? part.text : ""))
 				.join("\n");
 			const details = result.details as BashToolDetails | undefined;
-			let body = hasTimeline(text) ? stripTimeline(text) : text;
+			const body = hasTimeline(text) ? stripTimeline(text) : text;
+			if (typeof builtinRender === "function" && rest.length > 0) {
+				// pi's renderer, on the command's own lines: its preview, its expand hint, its
+				// "Full output" warning. It needs the render context pi passes as a fourth
+				// argument; without one (an older host, a test) the plain fallback below draws.
+				return builtinRender.call(builtin, { ...result, content: [{ type: "text", text: body }] }, renderOptions, theme, ...rest) as ReturnType<
+					NonNullable<typeof builtin.renderResult>
+				>;
+			}
+			let shown = body;
 			if (details?.fullOutputPath) {
 				// pi keeps the full output in a temp file when it truncates; the human still
 				// needs the way back to it.
-				body += `\n${theme.fg("dim", `(full output: ${details.fullOutputPath})`)}`;
+				shown += `\n${theme.fg("dim", `(full output: ${details.fullOutputPath})`)}`;
 			}
-			if (renderOptions.isPartial) return new Text(theme.fg("dim", body || "(running…)"), 0, 0);
-			return new Text(body, 0, 0);
+			if (renderOptions.isPartial) return new Text(theme.fg("dim", shown || "(running…)"), 0, 0);
+			return new Text(shown, 0, 0);
 		},
 	});
 	return true;

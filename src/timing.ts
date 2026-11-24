@@ -32,8 +32,21 @@ export interface TimelineSample {
 	text: string;
 }
 
-/** `[   0.011354 out] ok 1` (us stamps) or `[00000.005868042 out] ok 1` (ns, `--stamp-ns`). */
-const TIMELINE_LINE = /^\[\s*(\d+)\.(\d{6}|\d{9}) (out|err)\] (.*)$/;
+/**
+ * A timeline line, in every shape a build has printed it:
+ *
+ *     [   0.011354 out] ok 1        padded, six digits                  (to 0.5.x)
+ *     [00000.005868042 out] ok 1    zero-padded, nine with -n           (0.6.0)
+ *     [0.005868042 out] ok 1        unpadded, always nine with -n       (0.6.1 on)
+ *     [1.225 out], [10.23 out]      fewer as the offset grows           (0.6.1 on, no -n)
+ *     [= out] ok 2                  the offset of the line above        (compactStamps)
+ *
+ * So the fraction is one to nine digits and is read as a decimal fraction, never as a
+ * count of a fixed unit. The `s` flag matters: a line from a CRLF file ends in a carriage
+ * return, which `.` does not match without it, and such a line would drop out of the
+ * digest.
+ */
+const TIMELINE_LINE = /^\[(?:\s*(\d+)\.(\d{1,9})|(=)) (out|err)\] (.*)$/s;
 
 /** The wrapper's own summary line: `run=R12 exit_code=0 … duration_ms=328`. */
 const RUN_HEADER = /^run=R\d+ .*duration_ms=(\d+)/;
@@ -41,20 +54,92 @@ const RUN_HEADER = /^run=R\d+ .*duration_ms=(\d+)/;
 /** Parse the text-mode timeline the bash wrapper produces. */
 export function parseTimeline(text: string): TimelineSample[] {
 	const samples: TimelineSample[] = [];
+	let previous = 0;
 	for (const line of text.split("\n")) {
 		const match = TIMELINE_LINE.exec(line);
 		if (!match) continue;
-		// Six fraction digits are us; nine are ns (0.6.0 `--stamp-ns`). Either way the
-		// sample lands in microseconds, so durations stay one unit everywhere.
-		const fraction = match[2] as string;
-		const fractionUs = Number(fraction) / (fraction.length === 9 ? 1000 : 1);
-		samples.push({
-			us: Number(match[1]) * 1_000_000 + fractionUs,
-			stream: match[3] as "out" | "err",
-			text: match[4] as string,
-		});
+		// Every width lands in microseconds, so durations stay one unit everywhere. Padded
+		// to nine first: a shortened `.225` is 225 000 us, not 225.
+		const us = match[3] === "=" ? previous : Number(match[1]) * 1_000_000 + Number((match[2] as string).padEnd(9, "0")) / 1000;
+		previous = us;
+		samples.push({ us, stream: match[4] as "out" | "err", text: match[5] as string });
 	}
 	return samples;
+}
+
+/** A full stamp at the start of a line, and the offset inside it. */
+const FULL_STAMP = /^\[(\s*\d+\.\d{1,9}) (out|err)\] /;
+
+/**
+ * Print an offset once per burst: a line that arrived at the same offset as the line
+ * above it carries `[= out]` instead of the digits again.
+ *
+ * Stamps were measured at a quarter of all bash-result bytes, and most output arrives in
+ * bursts — a listing, a file, a test summary flushed at once — where every line repeats
+ * the same eighteen characters. The stream tag stays on every line; only the repeated
+ * number goes. Lossless: `parseTimeline` reads `=` back as the offset above.
+ *
+ * Only inside the timeline section of a wrapped result; the header, the truncation
+ * marker and anything appended after the timeline are left as they are.
+ */
+export function compactStamps(text: string): string {
+	let last: string | undefined;
+	return text
+		.split("\n")
+		.map((line) => {
+			const match = FULL_STAMP.exec(line);
+			if (!match) {
+				// Anything that is not a timeline line ends the burst: the truncation
+				// marker, the digest, a note.
+				last = undefined;
+				return line;
+			}
+			const offset = (match[1] as string).trim();
+			if (offset === last) return `[= ${match[2]}] ${line.slice(match[0].length)}`;
+			last = offset;
+			return line;
+		})
+		.join("\n");
+}
+
+/** What the run's own two header lines say, field by field. */
+export interface RunHeader {
+	runId: string;
+	exitCode?: number;
+	timedOut: boolean;
+	cancelled: boolean;
+	idle: boolean;
+	durationMs?: number;
+	/** Lines the command printed in all, and how many of them the view shows. */
+	linesTotal?: number;
+	linesShown?: number;
+	truncated: boolean;
+}
+
+/**
+ * Read the header of a wrapped result, or undefined when the text is not one.
+ *
+ * Field by field off the header line and nowhere else: the header gains fields between
+ * builds (`idle=` arrived in 0.6.0), and a command that prints `timed_out=true` in its
+ * own output has not timed out.
+ */
+export function parseHeader(text: string): RunHeader | undefined {
+	const header = /^run=(R\d+) .*$/m.exec(text);
+	if (!header) return undefined;
+	const field = (name: string) => new RegExp(` ${name}=(\\S+)`).exec(header[0])?.[1];
+	const number = (value: string | undefined) => (value !== undefined && /^-?\d+$/.test(value) ? Number(value) : undefined);
+	const counts = /^timeline_lines=(\d+) shown=(\d+) truncated=(true|false)/m.exec(text);
+	return {
+		runId: header[1] as string,
+		exitCode: number(field("exit_code")),
+		timedOut: field("timed_out") === "true",
+		cancelled: field("cancelled") === "true",
+		idle: field("idle") === "true",
+		durationMs: number(field("duration_ms")),
+		linesTotal: counts ? Number(counts[1]) : undefined,
+		linesShown: counts ? Number(counts[2]) : undefined,
+		truncated: counts ? counts[3] === "true" : /^(?:captured_bytes=.*view_truncated=true)/m.test(text),
+	};
 }
 
 /** Total wall time the wrapper reported, in milliseconds. */
@@ -140,19 +225,51 @@ export function parseRunId(text: string): string | undefined {
  * with `truncated=true` and no way to say "get me the middle". The capture is complete on
  * disk, so name the command that reads it.
  */
-export function truncationHint(text: string): string | undefined {
-	if (!/truncated=true/.test(text)) return undefined;
+export function truncationHint(text: string, options: { stderrTotal?: number } = {}): string | undefined {
+	if (!/^timeline_lines=\d+ shown=\d+ truncated=true/m.test(text) && !/truncated=true/.test(text)) return undefined;
 	const runId = parseRunId(text);
 	const shown = text.match(/timeline_lines=(\d+) shown=(\d+)/);
 	const total = shown ? Number(shown[1]) : 0;
 	const count = shown ? Number(shown[2]) : 0;
 	const scale = shown ? `${count} of ${total} lines shown` : "the view was truncated";
 	if (!runId) return `truncated: ${scale} — the full capture is on disk (busybox log needs a run id, which this view did not carry)`;
-	// The wrapper's view keeps the *head* (busybox prints the timeline that way), so the
-	// useful thing to name is the tail: that is where a test suite's verdict lives.
+
+	// Since 0.6.0 the view keeps the head AND the tail and marks the cut in between. What
+	// the model lacks is then the middle, and the lines it should be sent to are exactly
+	// those — not the last forty, which it already has.
+	const lines = text.split("\n");
+	const cut = lines.findIndex((line) => OMISSION_MARKER.test(line));
+	if (cut >= 0) {
+		let head = 0;
+		let errShown = 0;
+		for (const [index, line] of lines.entries()) {
+			const match = TIMELINE_LINE.exec(line);
+			if (!match) continue;
+			if (index < cut) head++;
+			if (match[4] === "err") errShown++;
+		}
+		const omitted = Number(OMISSION_MARKER.exec(lines[cut] as string)?.[1] ?? total - count);
+		const from = head + 1;
+		const to = head + omitted;
+		// The dangerous silence: a view with no [err] line reads as "no errors" when the
+		// errors are in the part that was cut. Say how many there are, when it is known.
+		const hidden = options.stderrTotal !== undefined ? Math.max(0, options.stderrTotal - errShown) : undefined;
+		const errors =
+			hidden === undefined
+				? "it may hold stderr lines this view does not show"
+				: hidden === 0
+					? "none of them on stderr"
+					: `${hidden} of them on stderr (\`busybox log ${runId} --stream stderr\` shows those alone)`;
+		return `truncated: ${scale} — the first ${head} and the last ${count - head}. Lines ${from}-${to} are omitted, ${errors}. The capture is complete: read part of the gap with busybox log ${runId} --stream timeline --lines ${from}:${Math.min(to, from + 39)}, or find a literal anywhere in it with busybox log ${runId} --match STR.`;
+	}
+	// An older build's view keeps the head only, so the useful thing to name is the tail:
+	// that is where a test suite's verdict lives.
 	const from = Math.max(1, total - 40);
 	return `truncated: ${scale}, head only — the capture is complete; read the end with busybox log ${runId} --lines ${from}:${total}, a pattern with --match STR, or the interleaved view with busybox_run run_id=${runId}`;
 }
+
+/** `... [timeline truncated: 183 of 6000 lines shown (5817 omitted); …] ...`, as `run` prints it. */
+const OMISSION_MARKER = /^\.\.\. \[timeline truncated: \d+ of \d+ lines shown \((\d+) omitted\)/;
 
 /**
  * The sentence a timeout needs, and never a euphemism.
@@ -185,7 +302,7 @@ export function describeIdle(options: { seconds?: number; runId?: string } = {})
 	const budget = options.seconds ? `the ${options.seconds}s silence watchdog` : "the silence watchdog";
 	const lines = [
 		`IDLE — not a failure of the command and not a timeout: ${budget} killed it for producing no output at all. This was a hang, not slow work.`,
-		"Most common cause under this harness: a command reading stdin gets no EOF (stdin is a pty) — feed it (`cmd < file`, `printf … | cmd`, a heredoc). Otherwise check what it waited on: a socket, a lock, a prompt.",
+		"It was not waiting on stdin: stdin is empty here and a read returns end-of-file at once. Check what else it waited on: a socket, a lock, a child process that never exits.",
 	];
 	if (options.runId) lines.push(`The partial capture is complete: busybox log ${options.runId} reads it again.`);
 	return lines.join("\n");
@@ -200,23 +317,42 @@ export function describeCancellation(runId?: string): string {
 	return lines.join("\n");
 }
 
-/** Which of the three notices a wrapper result needs, if any. */
+/**
+ * Which notice a wrapper result needs, if any: a deadline, a silence, a cancellation or a
+ * signal.
+ *
+ * Read off the run's own header line and nowhere else — a command that prints
+ * `timed_out=true` in its output has not timed out.
+ */
 export function outcomeNotice(text: string, seconds?: number, idleSeconds?: number): string | undefined {
-	if (/timed_out=true/.test(text)) {
+	const header = parseHeader(text);
+	if (!header) return undefined;
+	if (header.timedOut) {
 		// Cite a budget only when the run's own duration says that budget is the one that
 		// fired. A caller-supplied timeout beats the default, and a notice naming "the 120s
 		// deadline" on a 599s kill would be a lie the model might act on.
 		const budget = parseBudgetFromDuration(text, seconds);
-		return describeTimeout({ seconds: budget, runId: parseRunId(text) });
+		return describeTimeout({ seconds: budget, runId: header.runId });
 	}
-	if (/idle=true/.test(text)) {
+	if (header.idle) {
 		// The hang signature: no output at all until the silence watchdog fired. Same
 		// budget honesty as the deadline notice, against the idle number.
 		const budget = parseBudgetFromDuration(text, idleSeconds);
-		return describeIdle({ seconds: budget, runId: parseRunId(text) });
+		return describeIdle({ seconds: budget, runId: header.runId });
 	}
-	if (/cancelled=true/.test(text)) return describeCancellation(parseRunId(text));
+	if (header.cancelled) return describeCancellation(header.runId);
+	// No deadline, no silence, no request — and still no status: the shell was ended by a
+	// signal. Without this the result reads as an ordinary failure with pi's "code 1".
+	if (header.exitCode === -1) return describeSignal();
 	return undefined;
+}
+
+/** The sentence for a command whose own shell was ended by a signal. */
+export function describeSignal(): string {
+	return [
+		"KILLED — the command's shell was ended by a signal; it did not exit on its own.",
+		'`exit_code=-1` above and pi\'s "Command exited with code 1" are placeholders, not a status the command returned.',
+	].join("\n");
 }
 
 /** True when the run died within ~2s of the claimed budget — i.e. that budget killed it. */

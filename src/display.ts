@@ -41,12 +41,17 @@ const WRAPPER_LINE = new RegExp(
 		"^pgid=", // only with --pgid
 		"^--- (timeline|stdout|stderr) ---$", // section markers
 		"^\\[brief\\] ", // brief's own reduction marker
+		"^pruned=\\d+ keep=\\d+$", // --prune's own report, from a capture made before it was dropped
 		"^timing: ", // the model-facing digest appended by tool_result
 	].join("|"),
 );
 
-/** The per-line prefix: `[   0.011354 out] ` (us) or `[00000.005868042 out] ` (ns). */
-const TIMELINE_PREFIX = /^\[\s*\d+\.(?:\d{6}|\d{9}) (?:out|err)\] /;
+/**
+ * The per-line prefix in every shape it has had: padded (`[   0.011354 out] `,
+ * `[00000.005868042 out] `), unpadded (`[0.005868042 out] `, `[1.225 out] `, 0.6.1 on),
+ * and `[= out] ` for a line at the same offset as the one above (compactStamps).
+ */
+const TIMELINE_PREFIX = /^\[(?:\s*\d+\.\d{1,9}|=) (?:out|err)\] /;
 
 /** Whether this text carries a timeline at all, so callers can skip the work. */
 export function hasTimeline(text: string): boolean {

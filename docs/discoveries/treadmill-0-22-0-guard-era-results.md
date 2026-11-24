@@ -6,6 +6,8 @@ tags: [treadmill, benchmark, guard, assessment, pi-time]
 created: "2026-11-24T02:11:35.105Z"
 updated: "2026-11-24T02:11:35.105Z"
 ---
+> **Correction, 2026-11-24.** The "provider crashes" below were not the provider. The benchmark script buffered each session through a 1 MiB pipe and killed any session whose event stream passed it (`ENOBUFS`, then status 143 or 1, no `agent_end`); every kept transcript over 1,048,576 bytes ended that way. See [the harness was killing its own sessions](the-benchmark-harness-was-killing-sessions-at-1-mib.md). The merge and escape counts stand; the pass rates and the "pi crashed" row do not.
+
 Treadmill assessment of the 0.22.0 plugin (guard + ns stamps + run metadata + taught replacements), 13 fresh pi sessions over the six benchmark tasks. The install is verified-current by construction: live pi loads this repo directly (`~/.pi/agent/settings.json` packages includes `../../src/pi-managed-tools`), and every treadmill session booted the current source — the guard block in the transcript proves which code ran.
 
 ```text

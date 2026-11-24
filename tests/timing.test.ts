@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { outcomeNotice, parseDurationMs, parseTimeline, summarizeTiming, truncationHint } from "../src/timing.ts";
+import { compactStamps, outcomeNotice, parseDurationMs, parseHeader, parseTimeline, summarizeTiming, truncationHint } from "../src/timing.ts";
 
 /** Build timeline text the way `run --timestamps` prints it. */
 function timeline(entries: Array<[number, "out" | "err", string]>): string {
@@ -27,7 +27,62 @@ describe("parsing", () => {
 	});
 
 	test("a command's own bracketed text is not a timeline", () => {
-		assert.deepEqual(parseTimeline("[1, 2, 3] done\n[ 0.1 out] not padded"), []);
+		// Not a stamp: a list, another tag, no fraction, more digits than the clock has.
+		assert.deepEqual(parseTimeline("[1, 2, 3] done\n[0.1 warn] other tag\n[12 out] no fraction\n[0.1234567890 out] ten digits"), []);
+	});
+
+	test("every shape a build has printed is read, as a decimal fraction of a second", () => {
+		// Padded us (to 0.5.x), zero-padded ns (0.6.0), unpadded ns (0.6.1), and the
+		// shortened forms 0.6.1 prints without -n past the first second.
+		const text = ["[   0.011354 out] a", "[00000.005868042 err] b", "[0.005868042 out] c", "[1.225 out] d", "[10.23 err] e"].join("\n");
+		assert.deepEqual(
+			parseTimeline(text).map((sample) => [sample.us, sample.stream]),
+			[
+				[11_354, "out"],
+				[5868.042, "err"],
+				[5868.042, "out"],
+				[1_225_000, "out"],
+				[10_230_000, "err"],
+			],
+		);
+	});
+
+	test("an offset is printed once per burst, and read back as the offset above", () => {
+		const view = [
+			"run=R9 exit_code=0 timed_out=false cancelled=false idle=false duration_ms=1300",
+			"timeline_lines=5 shown=5 truncated=false",
+			"--- timeline ---",
+			"[0.013297000 out] one",
+			"[0.013297000 out] two",
+			"[0.013297000 err] warn",
+			"[1.250000000 out] later",
+			"[1.250000000 out] [0.5 out] the command's own bracket",
+		].join("\n");
+		const compact = compactStamps(view);
+		assert.deepEqual(compact.split("\n").slice(3), [
+			"[0.013297000 out] one",
+			"[= out] two",
+			// The stream tag stays on every line: only the repeated number goes.
+			"[= err] warn",
+			"[1.250000000 out] later",
+			"[= out] [0.5 out] the command's own bracket",
+		]);
+		// Lossless: the same samples either way, so the digest does not change.
+		assert.deepEqual(parseTimeline(compact), parseTimeline(view));
+		assert.equal(summarizeTiming(parseTimeline(compact), 1300), summarizeTiming(parseTimeline(view), 1300));
+		// The header and anything after the timeline are left alone, and it is idempotent.
+		assert.equal(compact.split("\n")[0], view.split("\n")[0]);
+		assert.equal(compactStamps(compact), compact);
+		// A line that is not a timeline line ends the burst.
+		assert.equal(compactStamps("[0.5 out] a\n... [timeline truncated: 2 of 9 lines shown (7 omitted); x] ...\n[0.5 out] b"), "[0.5 out] a\n... [timeline truncated: 2 of 9 lines shown (7 omitted); x] ...\n[0.5 out] b");
+	});
+
+	test("the header is read field by field, off the header line alone", () => {
+		const header = parseHeader("run=R12 exit_code=3 timed_out=false cancelled=false idle=true duration_ms=2025\ntimeline_lines=6000 shown=183 truncated=true stamp=ns res_ns=41\n--- timeline ---\n[0.1 out] status: timed_out=true cancelled=true");
+		assert.deepEqual(header, { runId: "R12", exitCode: 3, timedOut: false, cancelled: false, idle: true, durationMs: 2025, linesTotal: 6000, linesShown: 183, truncated: true });
+		// A header from before 0.6.0 has no idle field.
+		assert.equal(parseHeader("run=R1 exit_code=-1 timed_out=true cancelled=false duration_ms=9")?.idle, false);
+		assert.equal(parseHeader("plain output"), undefined);
 	});
 });
 
@@ -70,6 +125,44 @@ describe("the digest", () => {
 		]);
 		const summary = summarizeTiming(parseTimeline(text), 3_400) ?? "";
 		assert.match(summary, /3 pauses over 1\.00s/);
+	});
+});
+
+describe("the truncation pointer, for a view that keeps the head and the tail", () => {
+	// As `run --timestamps --max-bytes 6000` printed `seq 1 6000` from busybox-static 0.6.x:
+	// the first lines, a marker, the last lines.
+	const view = [
+		"run=R6230 exit_code=0 timed_out=false cancelled=false idle=false duration_ms=22",
+		"timeline_lines=6000 shown=5 truncated=true stamp=ns res_ns=41",
+		"--- timeline ---",
+		"[0.013297000 out] 1",
+		"[0.013297000 err] warn-early",
+		"[0.013297000 out] 2",
+		"... [timeline truncated: 5 of 6000 lines shown (5995 omitted); `log R6230 --stream timeline' has them] ...",
+		"[0.013567625 out] 5999",
+		"[0.013567625 out] 6000",
+	].join("\n");
+
+	test("names the omitted range, not the end the model already has", () => {
+		const hint = truncationHint(view) ?? "";
+		assert.match(hint, /^truncated: 5 of 6000 lines shown — the first 3 and the last 2\. Lines 4-5998 are omitted/);
+		// The pointer goes into the gap, in a size worth reading, with the binary named.
+		assert.match(hint, /busybox log R6230 --stream timeline --lines 4:43/);
+		assert.match(hint, /busybox log R6230 --match STR/);
+		assert.doesNotMatch(hint, /head only|read the end/);
+	});
+
+	test("says how many of the omitted lines are on stderr, when the run can be asked", () => {
+		// One stderr line is in view; the run captured 13: twelve are in the gap.
+		assert.match(truncationHint(view, { stderrTotal: 13 }) ?? "", /Lines 4-5998 are omitted, 12 of them on stderr \(`busybox log R6230 --stream stderr` shows those alone\)/);
+		// All of the run's stderr is in view: the gap holds none, and that is said too.
+		assert.match(truncationHint(view, { stderrTotal: 1 }) ?? "", /are omitted, none of them on stderr\./);
+		// Not known: the view must not read as "no errors".
+		assert.match(truncationHint(view) ?? "", /are omitted, it may hold stderr lines this view does not show\./);
+	});
+
+	test("still reads the offsets after they were printed once per burst", () => {
+		assert.match(truncationHint(compactStamps(view)) ?? "", /the first 3 and the last 2\. Lines 4-5998 are omitted/);
 	});
 });
 
@@ -140,7 +233,9 @@ describe("timeout and cancellation notices", () => {
 		assert.match(notice, /^IDLE/);
 		assert.match(notice, /not a timeout/);
 		assert.match(notice, /hang, not slow work/);
-		assert.match(notice, /stdin gets no EOF/);
+		// stdin is empty under pi (a read is end-of-file at once), so it is ruled out, not blamed.
+		assert.match(notice, /It was not waiting on stdin/);
+		assert.doesNotMatch(notice, /gets no EOF/);
 		assert.match(notice, /2s silence watchdog/, "cites the idle budget that fired");
 		assert.doesNotMatch(notice, /TIMEOUT/);
 		// Budget honesty both ways: a 120s silence run cites 120, not the knob's number.

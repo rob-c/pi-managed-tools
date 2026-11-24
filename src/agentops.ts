@@ -468,7 +468,7 @@ export function formatRun(payload: RunPayload): string {
 		// JSON payload does not report `idle` (the text header does), so this is the tell.
 		sections.push(
 			"IDLE — the silence watchdog killed it: no output for its whole run, so this was a hang, not slow work. " +
-				"Check what it was waiting on — stdin gets no EOF here (feed it: `cmd < file`), then sockets, locks, prompts.",
+				"It was not waiting on stdin (stdin is empty unless `stdin` was given, and a read returns end-of-file at once) — check sockets, locks, a child process that never exits.",
 		);
 	}
 	return sections.join("\n");
@@ -775,9 +775,14 @@ export function resolveVersion(
  * Only directories whose name matches `R<number>` are ever removed, and symlinks are
  * skipped: the artifact root is under $TMPDIR, which anything could write to.
  */
-export function sweepRunArtifacts(options: { root?: string; keep?: number } = {}): { scanned: number; removed: number } {
+export function sweepRunArtifacts(options: { root?: string; keep?: number; minAgeMs?: number; now?: number } = {}): { scanned: number; removed: number } {
 	const root = options.root ?? join(process.env.TMPDIR ?? tmpdir(), "busybox-run");
 	const keep = options.keep ?? 20;
+	// The root is shared by every session on the machine: a run beyond the newest `keep`
+	// is removed only once it is also this old, so one busy session cannot delete the
+	// capture another has just been pointed at.
+	const minAgeMs = options.minAgeMs ?? 0;
+	const now = options.now ?? Date.now();
 	if (!existsSync(root)) return { scanned: 0, removed: 0 };
 
 	const runs: Array<{ path: string; mtimeMs: number }> = [];
@@ -796,6 +801,7 @@ export function sweepRunArtifacts(options: { root?: string; keep?: number } = {}
 	runs.sort((a, b) => b.mtimeMs - a.mtimeMs);
 	let removed = 0;
 	for (const stale of runs.slice(keep)) {
+		if (minAgeMs > 0 && now - stale.mtimeMs < minAgeMs) continue;
 		try {
 			rmSync(stale.path, { recursive: true, force: true });
 			removed++;

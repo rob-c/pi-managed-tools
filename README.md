@@ -259,17 +259,18 @@ Mechanically: pi's `bash` tool is re-registered (the supported override path: pi
 runner with a spawn hook) so each command executes as
 `busybox run --timestamps ... -- /bin/bash -c '<command>'`.
 
-The **model** reads one interleaved line per record, with a microsecond offset and the
+The **model** reads one interleaved line per record, with its offset in seconds and the
 stream it arrived on:
 
 ```
-run=R134 exit_code=0 timed_out=false cancelled=false duration_ms=328
-timeline_lines=3 shown=3 truncated=false
+run=R134 exit_code=0 timed_out=false cancelled=false idle=false duration_ms=8421
+timeline_lines=4 shown=4 truncated=false
 --- timeline ---
-[00000.011354789 out] ok 1
-[   0.066632 err] FAILED test_x
-[   0.128234 out] done
-timing: 8.42s total, 3 lines, output from 0.01s, pause 6.10s (2.32s → 8.42s)
+[0.011354789 out] ok 1
+[= out] ok 2
+[2.320004125 err] FAILED test_x
+[8.421130000 out] done
+timing: 8.42s total, 4 lines, output from 0.01s, stderr from 2.32s, longest pause 6.10s (2.32s → 8.42s)
 ```
 
 The child gets a pseudo-terminal (`busybox run --pty-split`): stdout on the pty, stderr
@@ -288,12 +289,19 @@ result, for the model only: total, line count, where output began, and the longe
 silence (or the silence after the last line). It is a derived line, not a replacement
 for the offsets, and the renderer strips it for the human.
 
+`[= out]` is a line that arrived at the same offset as the one above: within a burst the
+offset is printed once, and the stream tag stays on every line. (Stamps were measured at
+a quarter of all bash-result bytes; `PI_MANAGED_TOOLS_COMPACT_STAMPS=off` prints them in
+full.) The exact shape of a stamp is the build's — padded to 0.6.0, unpadded since — so
+the example the model is shown is cut from a line the installed binary really printed,
+at session start.
+
 That is the ordering a merged stdout/stderr block destroys: the failure came after
 `ok 1` and before `done`, and lines sharing one timestamp are a writer that flushed at
 exit rather than streaming.
 
 The **human** sees the command's own lines: the bash renderer strips the wrapper's
-header, section markers and `[00000.012345789 out]` prefixes, and keeps everything the
+header, section markers and `[0.012345789 out]` prefixes, and keeps everything the
 command printed — indentation, blank lines, a truncated view's `... [N bytes] ...`
 marker — plus pi's usual `(full output: …)` hint when pi truncates. The tool result is
 untouched, so the model's copy and the session transcript keep the timeline; only the
@@ -315,12 +323,42 @@ call (accepted at the start of the command or of any `&&`/`;` segment), which ru
 unwrapped for byte-exact output.
 
 The human's own `!` commands go through the wrapper too (pi's `user_bash` hook hands the
-local backend a wrapped command): pty line-buffering so output streams live, the
-unbuffered environment, and a captured run directory re-readable with `busybox log`.
-What they do **not** get is the timeline — the reader is a person in the TUI, so
-`busybox run -q` passthrough shows the command's own bytes, nothing else. No deadline is
-applied (a `!` command belongs to its owner, Ctrl-C included), the `command` escape falls
-through to pi's plain path, and `PI_MANAGED_TOOLS_USER_WRAP=off` turns it off.
+local backend a wrapped command): the split pseudo-terminal and the unbuffered
+environment, with the command's own bytes shown and nothing else — no timeline, because
+the reader is a person in the TUI. No deadline is applied (a `!` command belongs to its
+owner, Ctrl-C included), the `command` escape falls through to pi's plain path, and
+`PI_MANAGED_TOOLS_USER_WRAP=off` turns it off.
+
+**You can answer a `!` command.** pi starts every command with its stdin closed, so a
+`[y/N]` prompt used to read end-of-file, take its default and exit 0; and `busybox run -q`
+prints only when the command exits, so nothing was shown until then. Now:
+
+- the output is shown as it arrives, an unfinished prompt line included (the run's capture
+  files are followed while it runs);
+- when the command looks like it is waiting — output stopped on an unfinished line, or
+  three seconds of silence — pi's input dialog opens, titled with the command. Enter sends
+  the line to the command, through `busybox run --stdin` and the pty; the dialog reopens
+  for the next question;
+- Esc in the dialog means "no more input": the command reads end-of-file and carries on,
+  and you get the editor back. Esc again stops the command, as before;
+- **you have five minutes to answer** — not the two a model's command gets, because this
+  clock times a person, not a program. The dialog's title counts down, and the clock runs
+  only while the dialog is open: a command that is working is never timed by it. When it
+  runs out the command is **stopped**, with exit status 124 and a line in its output
+  saying it waited and nobody typed. It is not given end-of-file instead, because a
+  `[Y/n]` prompt would read that as *yes*. `PI_MANAGED_TOOLS_STDIN_TIMEOUT=<seconds>`
+  changes the wait; `0` waits for as long as it takes;
+- what you type is **not** added to the output, which is recorded in the session and read
+  by the model — a password stays out of it. It is visible in the dialog while you type.
+
+A command that draws to the whole screen (an editor, `less`, `top`) is still not something
+a `!` command can host. This path keeps no capture afterwards: the run's private folder is
+removed when the command ends. `PI_MANAGED_TOOLS_USER_STDIN=off` restores the old
+behaviour (stdin empty, output at exit, capture kept for `busybox log`).
+
+The model cannot be answered by anyone, and is told so: its commands read end-of-file at
+once, so it puts the answer in the command (`printf 'y\n' | cmd`, a heredoc, `--yes`) or
+in `busybox_run`'s `stdin` parameter.
 
 Every wrapped command gets a 120-second deadline by default, so a hang cannot hold the
 model in silence. A caller's own `timeout` still wins — the wrapper takes it over one
@@ -333,18 +371,110 @@ When the deadline fires, the result opens with `TIMEOUT — not a failure of the
 explains that the `exit_code=-1` / "Command exited with code 3" statuses are the kill, not
 the command's own exit code; the partial capture is retrievable with `busybox log <run>`.
 
-Stamps are nanosecond (`--stamp-ns`): `[00000.005868042 out]`, zero-padded — two events in
-the same microsecond stay distinguishable, and old µs-stamped captures still parse.
+Stamps are nanosecond (`--stamp-ns`) where the build has them — two events in the same
+microsecond stay distinguishable — and every shape a build has printed still parses:
+padded microseconds, zero-padded nanoseconds (0.6.0), unpadded (0.6.1 on).
 
 A 120-second silence watchdog (`run -W`) rides with every deadline: a command producing no
 output at all is killed and reported `idle=true` — a hang, not slow work — even when the
 deadline was raised. The result's notice names it `IDLE`, distinct from `TIMEOUT`, and
-points at the most common cause (a command reading stdin, which gets no EOF under the
-pty). `PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0` disables it. And
+rules stdin out as the cause (stdin is empty under pi, so a read returns end-of-file at
+once) in favour of a socket, a lock or a child that never exits.
+`PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0` disables it. And
 `busybox run --format json` now reports what the command *did*, not just what it printed:
 `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary` (the output is not text), `dropped_bytes`,
 `final_newline`, `cwd_start` and a re-runnable `replay` line — the `busybox_run` tool
 surfaces the interpretation-changing ones on a `meta` line of its result.
+
+### What a result says, and what is refused
+
+A result is only as good as what the model can conclude from it without guessing. Each of
+these was a place where it had to guess, or was told something false.
+
+- **How it ended comes first, when that was not the command's own exit.** `TIMEOUT`,
+  `IDLE`, `CANCELLED` and `KILLED` open the result. A timeout used to start with
+  `exit_code=-1`, then up to 48 KB of output, and only then say nothing had failed.
+- **A truncated view names what it lacks.** `busybox run` keeps the head *and* the tail of
+  a long timeline and marks the cut. The line after the result names the omitted range,
+  gives the command that reads from it, and says how many of the omitted lines are on
+  stderr — a view with no `[err]` line otherwise reads as "no errors".
+- **pi's own cut is repaired.** pi's bash tool keeps the last 2000 lines or 50 KB. When
+  that removes the `run=` header, it is restored from the full output pi kept aside, and
+  the cut is said.
+- **Facts instead of "unknown".** The guest shell leaves its last pipeline's stage
+  statuses and its final directory in the run's folder (an EXIT trap, about 4 ms). So
+  `cmd | head` gets `pipeline stage statuses: 1 141 0` — or no note at all when every
+  stage exited 0 — and a `cd` gets `this command ended in /repo/build; the next bash
+  call starts back in /repo`. A command that sets its own EXIT trap gets the old caveats.
+- **A caveat is given in full once.** After that it comes back in a few words; the same
+  two lines on every `| head` call were being skimmed past.
+- **A command that cannot end is refused before it runs**, with the rewrite: a pager, an
+  editor, `tail -f`, `watch`, `top`, `git rebase -i`, a foreground server. Nobody can
+  press a key here, so it would sit until the deadline and return a `TIMEOUT` with
+  nothing learned. Only the first word of a statement or pipeline stage is judged,
+  heredoc bodies are skipped, and `timeout …`, a trailing `&`, or a pipeline that ends
+  (`tail -f log | grep -m1 ready`) pass. `# pitime-safe` overrides it, as for a merge.
+- **`busybox sh -c '…'` is wrapped.** Every direct `busybox …` call used to count as
+  "already wrapped" — and the guidelines recommend `busybox sh -c` for multi-step logic,
+  so exactly the longest commands ran with no timeline and no deadline. Only the applets
+  whose output is their own record (`run`, `log`, `peek`, `json`, …) are left alone now.
+- **The binary is asked, not assumed.** At session start it is run once with the flags a
+  wrapped command gets. Its feature list decides `--stamp-ns` and the silence watchdog;
+  a refused pseudo-terminal means plain pipes for the session; and a binary that fails
+  turns the wrapper off, with a warning, instead of failing every bash call.
+- **Captures are not deleted from under another session.** The artifact root is shared by
+  every session on the machine, and `--prune 20` let twenty commands in one delete a run
+  another had just been pointed at. Nothing is pruned by count now: the sweep removes a
+  run only when it is beyond the newest 200 *and* more than two hours old.
+- **Other extensions see the model's command.** The wrapper is applied inside the bash
+  tool's own `execute`, not by rewriting the call in the `tool_call` hook, so a permission
+  or safety extension matches its rules against `npm test`, not `busybox run … -c '…'`.
+
+### Buffering
+
+An offset is only the truth if the program wrote the line when it printed it. On the
+terminal most runtimes do. But a stage inside a pipeline (`make | tee build.log`,
+`./server | grep ERROR`) and output sent to a file a later call reads write to a pipe or
+a file, where a runtime that block-buffers holds its lines until 4–64 KB have piled up.
+Measured with a probe per runtime (print, wait a second, print; stdout a pipe), on macOS
+and Debian:
+
+| Runtime | On a pipe, untouched | With the wrapper | How |
+|---|---|---|---|
+| sh builtins, Node, Deno, Bun, PHP, Tcl, R, Java, Elixir, Go, Rust, C++ iostream | live | live | nothing needed |
+| Python | late | live | `PYTHONUNBUFFERED=1` |
+| Ruby, Perl | late | live | a prelude loaded through `RUBYOPT` / `PERL5OPT` |
+| LuaJIT | late | live | `LUA_INIT` |
+| C stdio on macOS: compiled C, Swift, `grep`, `sed`, `awk`, `cut`, `tr`, `jq` | late | live | `STDBUF1=L`, read by the C library itself |
+| C stdio on Linux | late | late — live with `PI_MANAGED_TOOLS_PRELOAD=on` | glibc has no variable; `stdbuf`'s preload library |
+| Haskell (GHC), OCaml `Printf`, `mawk` | late | late | nothing outside the program changes it |
+
+`RUBYOPT`, `PERL5OPT`, `MAVEN_ARGS` and `GRADLE_OPTS` are appended to what you already have
+(a `GRADLE_OPTS=-Xmx4g` used to be replaced). The cost is bulk output: a line at a time is
+a system call at a time — on macOS five million lines into a file took 15.5 s instead of
+0.6 s, about 3 µs a line. `STDBUF1=F cmd` exempts one command, `PI_MANAGED_TOOLS_EXTRA_ENV`
+set to `STDBUF1=F` every command, and `PI_MANAGED_TOOLS_UNBUFFER=off` turns all of it off.
+The Linux preload is off by default because it reaches every program a command starts,
+and an AddressSanitizer build refuses to run under one.
+
+### What the model is sent of what it has already read
+
+- **Old timelines lose their offsets at compaction.** A wrapped result older than the
+  latest compaction is sent with the command's own lines, `err| ` on its stderr lines, its
+  header and its digest — no stamps. Only then, because rewriting an old message changes
+  the prompt's prefix, and compaction is the one moment the prefix is rebuilt anyway.
+  The session file is never touched.
+- **A `!` command reaches the model as a timeline.** You see the command's own bytes; the
+  capture took a timeline anyway, and the recorded message is swapped for it on the way
+  to the model.
+
+### `busybox_job`: a command that outlives the call
+
+pi has no background mode: a dev server in a bash call ends in a `TIMEOUT`, and `&` loses
+the output. `busybox_job` starts a command under its own `busybox run`, returns a job id,
+and then: `status` gives only the output that is new (stderr lines marked `err| `),
+`wait_for` returns the moment a literal appears and says whether it did, `stop` ends the
+whole process group. Jobs are stopped when the session ends; at most eight run at once.
 
 ### Agent-facing applets and the three tools
 
@@ -539,11 +669,30 @@ linux-arm64 musl asset.
 | `PI_MANAGED_TOOLS_ALLOW_UNVERIFIED` | unset | `1`/`true`/`yes` installs an archive whose digest cannot be confirmed |
 | `PI_MANAGED_TOOLS_REWRITE` | on | `off`/`0`/`false` disables rewriting absolute tool paths in bash tool calls |
 | `PI_MANAGED_TOOLS_WRAP` | on | `off`/`0`/`false` stops wrapping bash commands (no timeline, no unbuffered environment) |
-| `PI_MANAGED_TOOLS_VERBOSITY` | `normal` | `quiet` (6 KB view), `normal` (48 KB), `verbose` (200 KB) or `brief` (repeats collapsed, no timeline); `/managed-tools verbosity` overrides it for one session |
-| `PI_MANAGED_TOOLS_EXTRA_ENV` | unset | Extra `NAME=VALUE,NAME2=VALUE2` pairs for wrapped commands, on top of the unbuffered defaults |
+| `PI_MANAGED_TOOLS_VERBOSITY` | `normal` | `quiet` (6 KB view), `normal` (48 KB), `verbose` (49 KB, the most pi passes on) or `brief` (repeats collapsed, no timeline); `/managed-tools verbosity` overrides it for one session |
+| `PI_MANAGED_TOOLS_EXTRA_ENV` | unset | Extra `NAME=VALUE,NAME2=VALUE2` pairs for wrapped commands, after the wrapper's own, so a pair here wins (`STDBUF1=F`) |
+| `PI_MANAGED_TOOLS_UNBUFFER` | on | `off` leaves every program's output buffering as it is (see Buffering) |
+| `PI_MANAGED_TOOLS_PRELOAD` | off | `on` preloads GNU coreutils' `libstdbuf.so` on Linux so C-stdio programs line-buffer too |
+| `PI_MANAGED_TOOLS_GUARD` | on | `off` disables both refusals: a stream merge at a command's tail, and a command that cannot end |
+| `PI_MANAGED_TOOLS_COMPACT_STAMPS` | on | `off` prints the full offset on every line instead of `[= out]` within a burst |
+| `PI_MANAGED_TOOLS_AGE_OUT` | on | `off` keeps the offsets of results older than the latest compaction |
+| `PI_MANAGED_TOOLS_USER_STDIN` | on | `off` runs `!` commands as before: stdin empty, output at exit |
+| `PI_MANAGED_TOOLS_STDIN_TIMEOUT` | `300` | Seconds a `!` command may wait for you to answer before it is stopped; `0` waits for ever |
 | `PI_MANAGED_TOOLS_APPLETS` | `core` | BusyBox applet names to link into `<agent dir>/busybox-applets`: `core` (curated), `all` (every applet except the never-list), `off` (none) |
 | `GITHUB_TOKEN` / `GH_TOKEN` | unset | Optional. Raises the 60/hour anonymous quota used to read release digests |
 | `PI_OFFLINE` | unset | Same `1`/`true`/`yes` values pi itself honours; disables startup checks |
+
+Every one of these can also be set once, in pi's own settings file (global or project),
+under a `managedTools` block — an exported variable still wins for one run:
+
+```json
+{ "managedTools": { "verbosity": "quiet", "timeout": 300, "preload": true, "extraEnv": "STDBUF1=F" } }
+```
+
+The keys are `wrap`, `verbosity`, `pty`, `timeout`, `idle`, `guard`, `unbuffer`, `preload`,
+`extraEnv`, `userWrap`, `userStdin`, `stdinTimeout`, `compactStamps`, `ageOut` and `rewrite`.
+A `/managed-tools verbosity` or `pty` switch is recorded in the session, so a resumed
+session keeps it.
 
 ## Platform support
 

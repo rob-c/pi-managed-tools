@@ -666,7 +666,7 @@ busybox replace --request edits.json --format json  # {"edits":[{"path","old","n
 
 `run`/`log` — argv is exec'd verbatim, or `--shell` for a shell line; stdout and
 stderr are separate 0600 artifacts and the view is a bounded head+tail. `-t` is the
-timeline (`[00000.011354789 out] line`, ns stamps, interleaved by arrival), `-q` drops the summary,
+timeline (`[0.011354789 out] line`, ns stamps with `-n`, interleaved by arrival; a truncated view keeps the head and the tail and marks the cut between them), `-q` drops the summary,
 `-b WHICH` reduces a stream through `brief`, `-e NAME=VALUE` sets one variable for the
 child, `-P` prints the child's process group, `-i FILE` feeds stdin, `-r N` prunes old runs, `-W SECS` is an idle timeout (kill after silence; the wrapper always applies 120s), `-C N` bounds capture bytes per stream, `-d DIR` sets the child's cwd, `-x/--effects` reports files created/changed/removed under the run's cwd (**JSON output only** — text mode does not print it in this build), and `--format json` reports what the command *did*: `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary`, `dropped_bytes`, `final_newline`, `cwd_start`, `argv`, `effects` and a re-runnable `replay` line
 runs. `--timestamps` overrides `--brief` in this build. **Do not use `2>&1` in any command

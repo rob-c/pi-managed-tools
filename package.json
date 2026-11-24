@@ -1,6 +1,6 @@
 {
 	"name": "@rob-c/pi-managed-tools",
-	"version": "0.22.0",
+	"version": "0.23.0",
 	"description": "Keeps pi's managed binaries, and a few PATH-only extras, at the latest upstream release",
 	"keywords": [
 		"pi-package",
@@ -50,7 +50,7 @@
 		"CHANGELOG.md"
 	],
 	"scripts": {
-		"test": "node --test tests/tools.test.ts tests/agentops.test.ts tests/wrap.test.ts tests/display.test.ts tests/timing.test.ts tests/extension.test.ts tests/skills.test.ts",
+		"test": "node --test tests/tools.test.ts tests/agentops.test.ts tests/wrap.test.ts tests/display.test.ts tests/timing.test.ts tests/extension.test.ts tests/skills.test.ts tests/userstdin.test.ts tests/guard.test.ts tests/hardening.test.ts tests/jobs.test.ts tests/benchmark-probes.test.ts tests/benchmark-runner.test.ts tests/gauntlet.test.ts",
 		"typecheck": "tsc -p .",
 		"verify": "./scripts/verify.sh",
 		"testbench": "node scripts/testbench.mjs",

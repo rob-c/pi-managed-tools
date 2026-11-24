@@ -1,0 +1,4 @@
+2.3  Record::value returns a view instead of a copy (40% fewer allocations in import).
+2.2  parse_header shares the splitter with Record.
+2.1  Field is a view over the caller's line.
+2.0  First vendored release. 1,400 unit tests upstream.

@@ -233,6 +233,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			"'view_truncated' means the view was cut while the capture is complete, so busybox_run run_id=... lines=\"200:280\" or match=<literal> retrieves the rest. " +
 			"Exit codes: the command's own status when it finished, 3 when this wrapper timed out or was cancelled, 1 when it could not start - check timed_out/cancelled in the text rather than the number alone. " +
 			"Give 'argv' to exec directly, or 'shell' for pipelines and shell syntax, never both. " +
+			"A command that asks a question gets its answer from 'stdin'; nobody can type one. " +
 			"bash calls are already wrapped in a timestamped `busybox run`, so use this tool when you need the structured record instead of the timeline. The child gets the same split pseudo-terminal (stdout line-buffered, stderr piped), so a program that buffers on a pipe still reports when each line happened.",
 		promptSnippet: "Run a command with captured artifacts, or retrieve part of an earlier run's output (busybox run/log)",
 		promptGuidelines: [
@@ -242,6 +243,12 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			argv: Type.Optional(Type.Array(Type.String(), { description: "Program and arguments, exec'd verbatim." })),
 			shell: Type.Optional(Type.String({ description: "Command line run through sh -c, for pipelines and redirection." })),
 			cwd: Type.Optional(Type.String({ description: "Working directory for the child." })),
+			stdin: Type.Optional(
+				Type.String({
+					description:
+						"Text fed to the command's standard input, followed by end-of-file: the answers to its prompts, one per line (\"y\\n\"). Without it stdin is empty and a read returns end-of-file at once.",
+				}),
+			),
 			timeout_s: Type.Optional(Type.Number({ description: "Kill the process group after this many seconds." })),
 			max_bytes: Type.Optional(Type.Number({ description: "Byte budget for the returned view (default 12000)." })),
 			run_id: Type.Optional(Type.String({ description: "Retrieve part of this earlier run instead of executing anything." })),
@@ -325,6 +332,9 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				binDir,
 				applet: "run",
 				args: runArgs({ ...params, timeout_s: budget, idle_s: idle }),
+				// `run` passes its own stdin on to the child, through the pty or not, and ends
+				// it with end-of-file; with nothing given the child reads end-of-file at once.
+				...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
 				signal,
 				// The applet owns the real deadline; this one is only a backstop so a wedged
 				// wrapper cannot hold the tool open forever.

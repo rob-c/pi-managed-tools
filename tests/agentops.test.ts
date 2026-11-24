@@ -514,6 +514,25 @@ describe("run artifact housekeeping", () => {
 		assert.deepEqual(left, ["R26", "R27", "R28", "R29", "R30"]);
 	});
 
+	test("a run beyond the newest is kept until it is also old enough", () => {
+		// The root is shared by every session on the machine: twenty commands in one
+		// session must not delete the capture another was just pointed at.
+		const root = join(workDir, "busybox-run-aged");
+		mkdirSync(root, { recursive: true });
+		const now = Date.now();
+		for (let i = 1; i <= 10; i++) {
+			const dir = join(root, `R${i}`);
+			mkdirSync(dir, { recursive: true });
+			// R1 is ten hours old, R10 one hour old.
+			const stamp = new Date(now - (11 - i) * 3_600_000);
+			utimesSync(dir, stamp, stamp);
+		}
+		const result = sweepRunArtifacts({ root, keep: 2, minAgeMs: 4.5 * 3_600_000, now });
+		// Beyond the newest two are R1..R8; of those only R1..R6 are older than 4.5 hours.
+		assert.equal(result.removed, 6);
+		assert.deepEqual(readdirSync(root).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))), ["R7", "R8", "R9", "R10"]);
+	});
+
 	test("never touches a symlink or a directory that is not a run", () => {
 		const root = join(workDir, "busybox-run-mixed");
 		mkdirSync(join(root, "R1"), { recursive: true });
@@ -599,7 +618,8 @@ describe("the idle kill's tool-path signature", () => {
 			duration_ms: 2031,
 		});
 		assert.match(text, /IDLE — the silence watchdog killed it/);
-		assert.match(text, /stdin gets no EOF/);
+		assert.match(text, /It was not waiting on stdin/);
+		assert.doesNotMatch(text, /gets no EOF/);
 		// A normal exit must not read as an idle kill.
 		const fine = formatRun({ schema: 1, run: "R8", exit_code: 0, duration_ms: 10 });
 		assert.ok(!/IDLE/.test(fine), fine);

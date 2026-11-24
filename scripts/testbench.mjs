@@ -96,25 +96,37 @@ async function boot(agentDir, workDir) {
 }
 
 /**
- * Run one bash call exactly as pi would: the `tool_call` hook first (that is where the
- * wrapper is applied), then the tool's own execute.
+ * Run one bash call exactly as pi would: the `tool_call` hook first (the guards, and the
+ * path rewrite), then the tool's own execute — which is where the wrapper is applied —
+ * then the `tool_result` hook, with the call's own input as pi passes it.
+ *
+ * `wrapped` is what pi's runner was actually handed; `hookSaw` is what the hook (and so
+ * any later extension's hook) saw: the model's command, never the wrapper.
  */
 async function bash(pi, ctx, command, extra = {}, options = {}) {
+	const { lastRun } = await import(new URL("../src/bashtool.ts", import.meta.url).href);
 	const event = { toolName: "bash", toolCallId: `call-${Math.random().toString(36).slice(2, 8)}`, input: { command, ...extra } };
-	await pi.handlers.tool_call[0](event, ctx);
-	const result = await pi.tools.bash.execute(
-		event.toolCallId,
-		{ command: event.input.command, timeout: event.input.timeout },
-		options.signal,
-		undefined,
+	const verdict = await pi.handlers.tool_call[0](event, ctx);
+	if (verdict?.block) {
+		return { wrapped: "", hookSaw: event.input.command, text: verdict.reason ?? "", modelText: verdict.reason ?? "", rendered: "", result: { isError: true, content: [] }, blocked: verdict };
+	}
+	let result;
+	try {
+		result = await pi.tools.bash.execute(event.toolCallId, { ...event.input }, options.signal, undefined, ctx);
+	} catch (error) {
+		// pi turns a thrown tool error (an abort, its own timeout) into an error result.
+		result = { content: [{ type: "text", text: String(error?.message ?? error) }], details: undefined, isError: true };
+	}
+	const wrapped = lastRun.wrapped ?? event.input.command;
+	const text = result.content.map((part) => part.text ?? "").join("\n");
+	// The model-facing additions come from the tool_result hook.
+	const patched = await pi.handlers.tool_result[0]?.(
+		{ toolName: "bash", toolCallId: event.toolCallId, input: event.input, content: result.content, details: result.details, structuredContent: result.structuredContent, isError: result.isError },
 		ctx,
 	);
-	const text = result.content.map((part) => part.text ?? "").join("\n");
-	// The model-facing digest is appended by the tool_result hook.
-	const patched = await pi.handlers.tool_result[0]?.({ toolName: "bash", content: result.content, details: result.details });
 	const withDigest = (patched?.content ?? result.content).map((part) => part.text ?? "").join("\n");
-	const rendered = pi.tools.bash.renderResult?.({ content: patched?.content ?? result.content, details: result.details }, { isPartial: false }, theme, {});
-	return { wrapped: event.input.command, text, modelText: withDigest, rendered: rendered?.text ?? "", result };
+	const rendered = pi.tools.bash.renderResult?.({ content: patched?.content ?? result.content, details: result.details }, { isPartial: false }, theme);
+	return { wrapped, hookSaw: event.input.command, text, modelText: withDigest, rendered: rendered?.text ?? "", result, patched };
 }
 
 /**
@@ -130,7 +142,10 @@ function survivors(needle = SLEEP_MARKER, waitMs = 4_000) {
 	do {
 		const result = spawnSync("pgrep", ["-fl", needle], { encoding: "utf-8" });
 		found = (result.stdout ?? "").trim();
-		if (found) return found;
+		// Gone: that is the answer. (This used to return on the first poll that still
+		// found the process — the opposite of the comment above, and the reason the
+		// orphan checks failed whenever a kill took longer than one poll under load.)
+		if (!found) return "";
 		spawnSync("sleep", ["0.2"]);
 	} while (Date.now() < deadline);
 	return found;
@@ -171,13 +186,16 @@ const SCENARIOS = {
 		const perl = `perl -e 'print "first\\n"; sleep 1.1; print "second\\n"'`;
 
 		const split = await bash(pi, ctx, perl);
-		const stamps = [...split.modelText.matchAll(/\[\s*(\d+)\.(\d{6}|\d{9}) out\] (first|second)/g)].map((m) => Number(m[1]) + Number(m[2]) / (m[2].length === 9 ? 1e9 : 1e6));
+		// The raw result: in the model's copy a line at the same offset as the one above reads `[= out]`.
+		const stamps = [...split.text.matchAll(/\[\s*(\d+)\.(\d{6}|\d{9}) out\] (first|second)/g)].map((m) => Number(m[1]) + Number(m[2]) / (m[2].length === 9 ? 1e9 : 1e6));
 		check.ok("pty streams perl line by line", stamps.length === 2 && stamps[1] - stamps[0] > 0.5, JSON.stringify(stamps));
 
 		await pi.tools.managed_tools.execute("c", { action: "pty", pty: "off" }, undefined, undefined, ctx);
 		const piped = await bash(pi, ctx, perl);
-		const sameStamps = [...piped.modelText.matchAll(/\[\s*(\d+)\.(\d{6}|\d{9}) out\] (first|second)/g)].map((m) => Number(m[1]) + Number(m[2]) / (m[2].length === 9 ? 1e9 : 1e6));
+		const sameStamps = [...piped.text.matchAll(/\[\s*(\d+)\.(\d{6}|\d{9}) out\] (first|second)/g)].map((m) => Number(m[1]) + Number(m[2]) / (m[2].length === 9 ? 1e9 : 1e6));
 		check.ok("pty off restores block buffering", sameStamps.length === 2 && Math.abs(sameStamps[1] - sameStamps[0]) < 0.2, JSON.stringify(sameStamps));
+		// And the model's copy says so in its own way: one offset, printed once.
+		check.match("a burst flushed at exit shares one printed offset", piped.modelText, /out\] first\n\[= out\] second/);
 		check.noMatch("pty off emits no --pty flag", piped.wrapped, /--pty/);
 	},
 
@@ -249,7 +267,9 @@ const SCENARIOS = {
 		check.match("truncation is stated, not silent", result.modelText, /timeline_lines=20000 shown=\d+ truncated=true/);
 		check.match("the head is what the view keeps", result.modelText, /line-0\b/);
 		// The important part: a truncated view must say how to read the rest.
-		check.match("a concrete retrieval command is named", result.modelText, /busybox log R\d+ --lines \d+:20000/);
+		check.match("and the tail", result.modelText, /line-19999\b/);
+		check.match("what is missing is named: the middle, and whether it holds errors", result.modelText, /Lines \d+-\d+ are omitted, none of them on stderr/);
+		check.match("a concrete retrieval command is named", result.modelText, /busybox log R\d+ --stream timeline --lines \d+:\d+/);
 		check.match("the run id is visible", result.modelText, /run=R\d+/);
 		check.match("the renderer shows the command's lines, not the header", result.rendered, /^line-0/);
 
@@ -283,7 +303,7 @@ const SCENARIOS = {
 		const elapsed = Date.now() - started;
 		check.ok("an aborted call settles quickly", elapsed < 15_000, `${elapsed}ms`);
 		check.ok("no orphan after abort", survivors() === "", survivors());
-		check.ok("the abort is visible somewhere", /cancelled=true|threw:|exit_code=3/.test(result.modelText ?? ""), result.modelText?.slice(0, 200));
+		check.ok("the abort is visible somewhere", /cancelled=true|threw:|exit_code=3|Command aborted/.test(result.modelText ?? ""), result.modelText?.slice(0, 200));
 	},
 
 	// ---------------------------------------------------------------- timeout
@@ -347,7 +367,7 @@ const SCENARIOS = {
 			check.match("the header reports the hang signature", run.modelText, /idle=true/);
 			check.ok("and not a timeout", !/timed_out=true/.test(run.modelText), run.modelText.slice(0, 100));
 			check.match("the notice names it IDLE", run.modelText, /^IDLE/m);
-			check.match("and points at the stdin trap", run.modelText, /stdin gets no EOF/);
+			check.match("and rules stdin out rather than blaming it", run.modelText, /It was not waiting on stdin/);
 			check.match("citing the budget that fired", run.modelText, /2s silence watchdog/);
 			check.ok("no orphan after the watchdog", survivors() === "", survivors());
 			// The env knob turns it off entirely.
@@ -426,6 +446,121 @@ const SCENARIOS = {
 		check.match("the human sees the command's own bytes", streamed, /user-hello/);
 		check.ok("no timeline prefixes reach the human", !/\[\s*\d+\.\d+ (out|err)\]/.test(streamed), streamed.slice(0, 80));
 		check.ok("no run header reaches the human", !/run=R\d+ exit_code=/.test(streamed), streamed.slice(0, 80));
+		check.ok("nor the applet's housekeeping", !/pruned=\d+/.test(streamed), streamed.slice(0, 80));
+
+		// Live: the first line is on screen while the command is still running. `run -q`
+		// prints only at exit, so this is the capture files being followed.
+		const arrivals = [];
+		const startedAt = Date.now();
+		const slow = "echo first; sleep 1; echo second";
+		await handler({ command: slow, cwd: workDir }, ctx).operations.exec(slow, workDir, {
+			onData: (data) => arrivals.push([Date.now() - startedAt, data.toString("utf-8")]),
+			env: {},
+		});
+		check.ok("output is shown while the command runs", arrivals.length >= 2 && arrivals[0][0] < 700 && /first/.test(arrivals[0][1]), JSON.stringify(arrivals));
+
+		// A person can answer: what is typed into pi's input dialog reaches the guest,
+		// through `run --stdin` and the pty, and the question was on screen first.
+		const asked = [];
+		const shown = [];
+		const person = {
+			...ctx,
+			hasUI: true,
+			ui: {
+				...ctx.ui,
+				input: async (title) => {
+					asked.push({ title, onScreen: Buffer.concat(shown).toString("utf-8") });
+					return asked.length === 1 ? "y" : undefined;
+				},
+			},
+		};
+		const prompting = "printf 'Proceed? [y/N] '; read -r a; echo \"answer=[$a]\"; [ -t 0 ] && echo stdin-is-a-tty; exit 3";
+		const answered = await handler({ command: prompting, cwd: workDir }, person).operations.exec(prompting, workDir, {
+			onData: (data) => shown.push(data),
+			env: {},
+		});
+		const transcript = Buffer.concat(shown).toString("utf-8");
+		check.match("a typed answer reaches the guest", transcript, /Proceed\? \[y\/N\] \nanswer=\[y\]\n/);
+		check.match("whose stdin is still the terminal", transcript, /stdin-is-a-tty/);
+		check.ok("the command's own status comes back", answered.exitCode === 3, JSON.stringify(answered));
+		check.ok("the dialog names the command and opened once", asked.length === 1 && /^Input for: printf/.test(asked[0].title), JSON.stringify(asked).slice(0, 160));
+		check.match("the question was on screen before the dialog", asked[0]?.onScreen ?? "", /Proceed\? \[y\/N\] $/);
+
+		// Esc in the dialog is end of input: the guest reads end-of-file and carries on.
+		const escShown = [];
+		const dismissing = { ...person, ui: { ...ctx.ui, input: async () => undefined } };
+		const really = "printf 'really? '; read -r r; echo \"r=[$r] read=$?\"";
+		await handler({ command: really, cwd: workDir }, dismissing).operations.exec(really, workDir, { onData: (data) => escShown.push(data), env: {} });
+		check.match("Esc gives the guest end-of-file", Buffer.concat(escShown).toString("utf-8"), /really\? r=\[\] read=1/);
+
+		// A question nobody answers: after the wait the command is stopped — not answered
+		// for. End-of-file here would have been read as "yes" by this very prompt.
+		const previousWait = process.env.PI_MANAGED_TOOLS_STDIN_TIMEOUT;
+		process.env.PI_MANAGED_TOOLS_STDIN_TIMEOUT = "2";
+		try {
+			const timeouts = [];
+			const away = {
+				...person,
+				ui: {
+					...ctx.ui,
+					// Nobody at the keyboard: the dialog stays open until it is dismissed for them.
+					input: (_title, _placeholder, options) => {
+						timeouts.push(options?.timeout);
+						return new Promise((resolve) => options?.signal?.addEventListener("abort", () => resolve(undefined), { once: true }));
+					},
+				},
+			};
+			const unanswered =
+				": PT_STDIN_WAIT_PROBE; printf 'Do you want to continue? [Y/n] '; read -r a; echo \"continued with [$a]\"; sleep 30";
+			const waitShown = [];
+			const waitStarted = Date.now();
+			const stopped = await handler({ command: unanswered, cwd: workDir }, away).operations.exec(unanswered, workDir, {
+				onData: (data) => waitShown.push(data),
+				env: {},
+			});
+			const waited = Date.now() - waitStarted;
+			const waitText = Buffer.concat(waitShown).toString("utf-8");
+			check.ok("an unanswered question stops the command after the wait", stopped.exitCode === 124 && waited >= 2_000 && waited < 9_000, JSON.stringify({ stopped, waited }));
+			check.match("its output says why, after the question", waitText, /Do you want to continue\? \[Y\/n\] \n\[stopped: the command waited 2s for input and none was typed\./);
+			check.ok("it was never answered for", !/continued with/.test(waitText), waitText.slice(0, 200));
+			check.ok("pi was given the same wait, for its countdown", timeouts[0] === 2_000, JSON.stringify(timeouts));
+			spawnSync("sleep", ["1.5"]);
+			const left = (spawnSync("pgrep", ["-fl", "PT_STDIN_WAIT_PROBE"], { encoding: "utf-8" }).stdout ?? "").trim();
+			check.ok("and nothing of it is left running", left === "", left);
+		} finally {
+			if (previousWait === undefined) delete process.env.PI_MANAGED_TOOLS_STDIN_TIMEOUT;
+			else process.env.PI_MANAGED_TOOLS_STDIN_TIMEOUT = previousWait;
+		}
+
+		// Without a UI nobody can type: stdin is empty, as it always was.
+		const headless = [];
+		await handler({ command: really, cwd: workDir }, ctx).operations.exec(really, workDir, { onData: (data) => headless.push(data), env: {} });
+		check.match("with no UI a read is end-of-file at once", Buffer.concat(headless).toString("utf-8"), /really\? r=\[\] read=1/);
+
+		// The switch back to the old path: output at exit, stdin empty.
+		const previousStdin = process.env.PI_MANAGED_TOOLS_USER_STDIN;
+		process.env.PI_MANAGED_TOOLS_USER_STDIN = "off";
+		try {
+			const late = [];
+			const offStarted = Date.now();
+			await handler({ command: slow, cwd: workDir }, person).operations.exec(slow, workDir, {
+				onData: (data) => late.push([Date.now() - offStarted, data.toString("utf-8")]),
+				env: {},
+			});
+			check.ok("PI_MANAGED_TOOLS_USER_STDIN=off restores the old path", late.length > 0 && late[0][0] >= 900, JSON.stringify(late).slice(0, 160));
+		} finally {
+			if (previousStdin === undefined) delete process.env.PI_MANAGED_TOOLS_USER_STDIN;
+			else process.env.PI_MANAGED_TOOLS_USER_STDIN = previousStdin;
+		}
+
+		// The model's side of the same fact: its bash calls read end-of-file at once, and
+		// busybox_run can supply the answer.
+		const modelRead = await bash(pi, ctx, "printf 'Proceed? [y/N] '; read -r a; echo \"answer=[$a] read=$?\"");
+		check.match("a model's bash call reads end-of-file at once", modelRead.modelText, /Proceed\? \[y\/N\] answer=\[\] read=1/);
+		const supplied = await pi.tools.busybox_run.execute("c", { shell: "read -r a; read -r b; echo \"a=[$a] b=[$b]\"", stdin: "y\nalice\n" }, undefined, undefined, ctx);
+		check.match("busybox_run's stdin answers the prompts", supplied.content[0]?.text ?? "", /a=\[y\] b=\[alice\]/);
+		const empty = await pi.tools.busybox_run.execute("c", { shell: "read -r a; echo \"a=[$a] read=$?\"" }, undefined, undefined, ctx);
+		check.match("and without it stdin is empty", empty.content[0]?.text ?? "", /a=\[\] read=1/);
 
 		// The escape: an unwrappable command falls through to pi's normal path.
 		const escaped = handler({ command: "command git log --oneline", cwd: workDir }, ctx);
@@ -453,7 +588,8 @@ const SCENARIOS = {
 		check.match("quiet budget", (await bash(pi, ctx, "true")).wrapped, /--max-bytes 6000/);
 
 		await pi.tools.managed_tools.execute("c", { action: "verbosity", verbosity: "verbose" }, undefined, undefined, ctx);
-		check.match("verbose budget", (await bash(pi, ctx, "true")).wrapped, /--max-bytes 200000/);
+		// Under pi's own 50 KB limit: at 200 KB pi cut the view to a headless tail.
+		check.match("verbose budget", (await bash(pi, ctx, "true")).wrapped, /--max-bytes 49000/);
 
 		await pi.tools.managed_tools.execute("c", { action: "verbosity", verbosity: "brief" }, undefined, undefined, ctx);
 		const brief = await bash(pi, ctx, "i=0; while [ $i -lt 5 ]; do echo same; i=$((i+1)); done");
@@ -625,30 +761,177 @@ const SCENARIOS = {
 		check.ok("the extracted binary is in place", existsSync(join(binDir, "ast-grep")), readdirSync(binDir).join(","));
 	},
 
+	// ---------------------------------------------------------------- hardening
+	// What the model is told must be what the binary does: every claim here is checked
+	// against a real run, so a busybox release cannot quietly falsify the prompt again.
+	async hardening(agentDir, workDir, check) {
+		const { pi, ctx } = await boot(agentDir, workDir);
+		const { stampShape } = await import(new URL("../src/build.ts", import.meta.url).href);
+
+		// The binary was asked what it is, by running it.
+		const status = await pi.tools.managed_tools.execute("c", { action: "status", check_latest: false }, undefined, undefined, ctx);
+		check.match("status reports what the build said about itself", status.content[0]?.text ?? "", /this build: ns stamps, silence watchdog, log queries/);
+
+		// The prompt's example line has the shape a real line has.
+		const options = {};
+		await pi.handlers.before_agent_start[0]({ messageType: "user", systemPromptOptions: options }, ctx);
+		const promised = /"(\[[^"\]]+ out\])"/.exec(options.promptGuidelines.join("\n"))?.[1] ?? "";
+		const plain = await bash(pi, ctx, "printf 'one\\ntwo\\nthree\\n'; echo warn >&2");
+		const real = plain.text.split("\n").find((line) => line.endsWith(" one")) ?? "";
+		check.ok("the prompt's example stamp has the shape of a real one", promised !== "" && JSON.stringify(stampShape(`${promised} x`)) === JSON.stringify(stampShape(real)), `${promised} vs ${real}`);
+		check.match("the section says the same", options.sections.managed_tools_environment, new RegExp(promised.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+		// What other extensions' hooks see is the model's command, not the wrapper.
+		check.eq("the tool_call hook leaves the command as the model wrote it", plain.hookSaw, "printf 'one\\ntwo\\nthree\\n'; echo warn >&2");
+		check.match("and pi's runner is handed the wrapper", plain.wrapped, /busybox' run --timestamps --stamp-ns /);
+
+		// An offset is printed once per burst; the stream tag stays on every line.
+		// (Whether `three` shares the offset too is the machine's business: it often arrives
+		// a few microseconds later, and then it rightly keeps its own stamp.)
+		check.match("a line at the same offset carries [= out]", plain.modelText, /\] one\n\[= out\] two\n\[[^\]]* out\] three/);
+		check.match("stderr keeps its tag", plain.modelText, /\[[^\]]* err\] warn/);
+		check.eq("the human still sees the command's own lines", plain.rendered, "one\ntwo\nthree\nwarn");
+		check.ok("the header travels as data too", plain.patched?.details?.piTime?.exit_code === 0 && /^R\d+$/.test(plain.patched?.details?.piTime?.run ?? ""), JSON.stringify(plain.patched?.details?.piTime ?? null));
+
+		// `busybox sh -c` is the model's own script: wrapped, with a deadline.
+		const inner = await bash(pi, ctx, "busybox sh -c 'echo inner; echo inner-err >&2'");
+		check.match("busybox sh -c is wrapped like any command", inner.wrapped, /run --timestamps .* --timeout 120 .*busybox sh -c/);
+		check.match("and comes back as a timeline", inner.modelText, /^run=R\d+ exit_code=0[\s\S]*\] inner\n[\s\S]* err\] inner-err/);
+		const direct = await bash(pi, ctx, "busybox log --help");
+		check.ok("a direct capture applet is still left alone", !/busybox' run --timestamps/.test(direct.wrapped), direct.wrapped.slice(0, 80));
+		check.noMatch("and is not called an escape it did not use", direct.modelText, /`command` prefix/);
+
+		// Facts where there used to be "unknown".
+		const piped = await bash(pi, ctx, "false | seq 1 100000 | head -1");
+		check.match("each pipeline stage's status is stated", piped.modelText, /pipeline stage statuses: 1 141 0 — the exit_code shown is the last stage's; 141 is a stage ended by SIGPIPE/);
+		check.noMatch("in place of the guess", piped.modelText, /status is unknown/);
+		const fine = await bash(pi, ctx, "ls / | head -2");
+		check.noMatch("a pipeline whose stages all exited 0 gets no note", fine.modelText, /pipeline|exit_code shown|unknown/);
+		const moved = await bash(pi, ctx, "cd /tmp && true");
+		check.match("the directory it ended in is named", moved.modelText, /this command ended in \S*\/tmp; the next bash call starts back in /);
+		const stayed = await bash(pi, ctx, "(cd /tmp && true)");
+		check.noMatch("and nothing is said when it ended where it began", stayed.modelText, /ended in|does not carry|affects this call/);
+
+		// A truncated view keeps the head and the tail: the pointer must go into the gap.
+		const long = await bash(pi, ctx, "seq 1 3000; echo mid-warning >&2; seq 3001 6000");
+		const lines = long.modelText.split("\n");
+		const cut = lines.findIndex((line) => line.startsWith("... [timeline truncated:"));
+		const value = (line) => Number(/\] (\d+)$/.exec(line ?? "")?.[1]);
+		const range = /Lines (\d+)-(\d+) are omitted, (\d+) of them on stderr/.exec(long.modelText);
+		check.ok("the view has a head, a marker and a tail", cut > 3 && value(lines[cut - 1]) > 0 && value(lines[cut + 1]) > value(lines[cut - 1]), lines.slice(Math.max(0, cut - 1), cut + 2).join(" | "));
+		// seq prints its own line number, shifted by one after the stderr line: so the range
+		// the hint names can be checked against the lines on either side of the marker.
+		check.ok(
+			"the hint names exactly the omitted lines",
+			range !== null && Number(range[1]) === value(lines[cut - 1]) + 1 && Number(range[2]) === value(lines[cut + 1]),
+			`${range?.[0]} around ${lines[cut - 1]} / ${lines[cut + 1]}`,
+		);
+		check.ok("and counts the stderr line hidden in them", range?.[3] === "1", String(range?.[0]));
+		check.match("with a command that reads from the gap", long.modelText, /busybox log R\d+ --stream timeline --lines \d+:\d+/);
+		const gap = await bash(pi, ctx, `busybox log ${/^run=(R\d+) /m.exec(long.modelText)?.[1]} --stream stderr`);
+		check.match("which does find it", gap.modelText, /mid-warning/);
+
+		// How it ended comes first when that was not the command's own exit.
+		const slow = await bash(pi, ctx, "echo started; sleep 30", { timeout: 3 });
+		check.match("a timeout opens with the notice, before the header", slow.modelText, /^TIMEOUT — not a failure of the command[\s\S]*\nrun=R\d+ exit_code=-1 timed_out=true/);
+
+		// A command that cannot end is refused, with the rewrite; one that can is not.
+		const follow = await bash(pi, ctx, "tail -f /dev/null");
+		check.ok("tail -f is refused before it runs", follow.blocked?.block === true, JSON.stringify(follow.blocked ?? "ran"));
+		check.match("with what to write instead", follow.modelText, /does not end on its own here[\s\S]*Instead: read what is there now/);
+		const bounded = await bash(pi, ctx, "tail -n 1 /dev/null; echo ok");
+		check.ok("a bounded tail runs", !bounded.blocked && /\] ok/.test(bounded.modelText), bounded.modelText.slice(0, 120));
+		const server = await bash(pi, ctx, "python3 -m http.server 8765");
+		check.match("a foreground server is sent to the job tool", server.modelText, /busybox_job/);
+
+		// The person's own option lists survive; C stdio is line-buffered on macOS.
+		process.env.GRADLE_OPTS = "-Xmx4g";
+		try {
+			const env = await bash(pi, ctx, 'echo "G=$GRADLE_OPTS"; echo "S=$STDBUF1 P=$PYTHONUNBUFFERED"');
+			check.match("GRADLE_OPTS is added to, not replaced", env.modelText, /G=-Xmx4g -Dorg\.gradle\.console=plain/);
+			check.match("the buffering switches reach the command", env.modelText, /S=L P=1/);
+		} finally {
+			delete process.env.GRADLE_OPTS;
+		}
+		if (process.platform === "darwin") {
+			const staged = await bash(pi, ctx, "(echo g1; sleep 1; echo g2) | grep g | cat");
+			const at = (word) => Number(new RegExp(`\\[\\s*(\\d+\\.\\d+) out\\] ${word}`).exec(staged.text)?.[1]);
+			check.ok("a grep inside a pipeline passes lines on as they arrive", at("g2") - at("g1") > 0.7, staged.text.slice(0, 300));
+		}
+
+		// pi keeps only the end of a long output: the header it cut is put back.
+		const fullPath = join(workDir, "pi-full-output.log");
+		writeFileSync(fullPath, "run=R77 exit_code=0 timed_out=false cancelled=false idle=false duration_ms=40\ntimeline_lines=2400 shown=2400 truncated=false\n--- timeline ---\n[0.001 out] first\n");
+		const cutByPi = await pi.handlers.tool_result[0](
+			{
+				toolName: "bash",
+				toolCallId: "cut",
+				input: { command: "seq 1 2400" },
+				content: [{ type: "text", text: "[0.002 out] 401\n[0.002 out] 402\n\n[Showing lines 401-2400 of 2403. Full output: /x]" }],
+				details: { truncation: { truncated: true }, fullOutputPath: fullPath },
+			},
+			ctx,
+		);
+		const restored = (cutByPi?.content ?? []).map((part) => part.text).join("\n");
+		check.match("the run header pi cut off is restored", restored, /^run=R77 exit_code=0 [\s\S]*\ntimeline_lines=2400 shown=2400/);
+		check.match("and the cut is said, with the way back to the start", restored, /pi kept only the end of this view[\s\S]*busybox log R77 --stream timeline --lines 1:40/);
+
+		// After a compaction, older results are sent without their offsets; newer ones keep them.
+		const context = pi.handlers.context[0];
+		const old = { role: "toolResult", toolName: "bash", timestamp: 1_000, content: [{ type: "text", text: plain.modelText }] };
+		const recent = { role: "toolResult", toolName: "bash", timestamp: 9_000, content: [{ type: "text", text: plain.modelText }] };
+		check.ok("before any compaction nothing is rewritten", (await context({ messages: [old, recent] }, ctx)) === undefined);
+		const aged = await context({ messages: [{ role: "compactionSummary", timestamp: 5_000, content: "summary" }, old, recent] }, ctx);
+		const agedText = aged?.messages?.[1]?.content?.[0]?.text ?? "";
+		check.match("an old result loses its offsets and keeps stderr's identity", agedText, /offsets aged out[\s\S]*\none\ntwo\nthree\nerr\| warn/);
+		check.ok("a result newer than the compaction is untouched", aged?.messages?.[2] === recent);
+
+		// A `!` command reaches the model as a timeline, though the person saw plain bytes.
+		const user = pi.handlers.user_bash[0]({ command: "echo user-out; echo user-err >&2", cwd: workDir }, ctx);
+		const seen = [];
+		await user.operations.exec("echo user-out; echo user-err >&2", workDir, { onData: (data) => seen.push(data), env: {} });
+		const screen = Buffer.concat(seen).toString("utf-8");
+		check.ok("the person sees the command's own bytes", /user-out/.test(screen) && !/run=R/.test(screen), screen.slice(0, 120));
+		const recorded = { role: "bashExecution", command: "echo user-out; echo user-err >&2", output: screen, timestamp: Date.now() };
+		const sent = await context({ messages: [recorded] }, ctx);
+		check.match("the model is sent the timeline of the same run", sent?.messages?.[0]?.output ?? "", /^run=R\d+ exit_code=0[\s\S]* out\] user-out\n[\s\S]* err\] user-err/);
+
+		// A job that outlives the call: start, wait for a line, read, stop.
+		const job = pi.tools.busybox_job;
+		const started = await job.execute("j", { action: "start", shell: ": PT_BENCH_JOB; echo booting; sleep 1; echo listening on 8765; sleep 60", wait_for: "listening on", wait_s: 10 }, undefined, undefined, ctx);
+		const startedText = started.content[0]?.text ?? "";
+		const jobId = /^(J\d+) /.exec(startedText)?.[1];
+		check.match("a job returns as soon as its readiness line appears, still running", startedText, /^J\d+ running[\s\S]*`listening on` appeared[\s\S]*booting\nlistening on 8765/);
+		const stopped = await job.execute("j", { action: "stop", job: jobId }, undefined, undefined, ctx);
+		check.match("and stops when told", stopped.content[0]?.text ?? "", /^J\d+ stopped/);
+		spawnSync("sleep", ["1"]);
+		const left = (spawnSync("pgrep", ["-fl", "PT_BENCH_JOB"], { encoding: "utf-8" }).stdout ?? "").trim();
+		check.ok("leaving nothing running", left === "", left);
+	},
+
 	// ---------------------------------------------------------------- retention
 	async retention(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
 		const first = await bash(pi, ctx, "printf 'one\n'");
-		check.match("the wrapper bounds its own artifacts", first.wrapped, /--prune \d+/);
+		// The artifact root is shared by every session on the machine, so the wrapper must
+		// not prune it by count: twenty commands here would delete another session's capture.
+		check.ok("the wrapper does not prune the shared root by count", !/--prune/.test(first.wrapped), first.wrapped.slice(0, 160));
+		const firstId = /^run=(R\d+) /m.exec(first.modelText)?.[1];
 
-		// `run --prune` is ignored when `--timestamps` is set, so the extension sweeps the
-		// artifact root itself: once at session start and every 25 wrapped commands.
-		const { RUN_RETENTION } = await import(new URL("../src/wrap.ts", import.meta.url).href);
 		const { sweepRunArtifacts } = await import(new URL("../src/agentops.ts", import.meta.url).href);
 		const dir = join(process.env.TMPDIR ?? "/tmp", "busybox-run");
-		for (let i = 0; i < RUN_RETENTION + 15; i++) await bash(pi, ctx, `printf 'run-${i}\\n'`);
-		const beforeSweep = existsSync(dir) ? readdirSync(dir).length : 0;
-		check.ok("busybox's --prune bounds the root under -t (fixed in 0.6.0)", beforeSweep <= RUN_RETENTION, `${beforeSweep} directories`);
+		for (let i = 0; i < 40; i++) await bash(pi, ctx, `printf 'run-${i}\\n'`);
+		const afterMany = existsSync(dir) ? readdirSync(dir).filter((name) => /^R\d+$/.test(name)).length : 0;
+		check.ok("forty more commands leave every capture readable", afterMany >= 41 && firstId !== undefined && existsSync(join(dir, firstId)), `${afterMany} directories, first run ${firstId}`);
+		const reread = await bash(pi, ctx, `busybox log ${firstId}`);
+		check.match("and the first run can still be read back", reread.modelText, /\| one$/m);
 
-		const swept = sweepRunArtifacts({ keep: RUN_RETENTION });
-		const afterSweep = existsSync(dir) ? readdirSync(dir).length : 0;
-		check.ok("the extension's sweep bounds the root", afterSweep <= RUN_RETENTION, `${afterSweep} after removing ${swept.removed}`);
-
-		// A fresh session sweeps without being asked.
-		const { pi: pi2, ctx: ctx2 } = await boot(agentDir, workDir);
-		await bash(pi2, ctx2, "printf 'after-restart\\n'");
-		const afterStart = existsSync(dir) ? readdirSync(dir).length : 0;
-		check.ok("session start sweeps too", afterStart <= RUN_RETENTION + 2, `${afterStart} directories`);
+		// What is removed is what is BOTH beyond the newest N and hours old.
+		const young = sweepRunArtifacts({ root: dir, keep: 5, minAgeMs: 60 * 60 * 1000 });
+		check.ok("a young run beyond the newest is kept", young.removed === 0, JSON.stringify(young));
+		const old = sweepRunArtifacts({ root: dir, keep: 5, minAgeMs: 60 * 60 * 1000, now: Date.now() + 2 * 60 * 60 * 1000 });
+		const afterOld = readdirSync(dir).filter((name) => /^R\d+$/.test(name)).length;
+		check.ok("an old one is not", old.removed >= 36 && afterOld === 5, `${JSON.stringify(old)}, ${afterOld} left`);
 	},
 
 	// ---------------------------------------------------------------- applets + PATH

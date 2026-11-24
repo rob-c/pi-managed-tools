@@ -125,14 +125,19 @@ every execution, because a plain capture cannot say which stream a line came fro
 arrived, or how long is too long.
 
 pi's `bash` tool is re-registered so each command runs through
-`busybox run --timestamps`: one interleaved line per record, with a microsecond offset and
+`busybox run --timestamps`: one interleaved line per record, with its offset in seconds and
 the stream it arrived on.
 
 ```
-[00000.011354789 out] ok 1
-[   0.066632 err] FAILED test_x
-[   0.128234 out] done
+[0.011354789 out] ok 1
+[= out] ok 2
+[2.320004125 err] FAILED test_x
+[8.421130000 out] done
 ```
+
+`[= out]` is a line that arrived at the same offset as the one above it: within a burst
+the offset is printed once, and the stream tag stays on every line. (An older build pads
+the number — `[   0.011354 out]` — and it is the same field.)
 
 That is the ordering information a merged stdout/stderr block throws away: the failure
 came *after* `ok 1` and *before* `done`, and a burst of lines sharing one timestamp means
@@ -181,13 +186,16 @@ anything about causality.
   A pipeline ending in `grep`, `head`/`tail`, or a `|| true` mask gets a line saying whose
   exit code the header shows (grep's 1 = "no match"; `head` SIGPIPEs the command).
 - **Two facts about the shell, worth knowing before they bite**: each bash call starts
-  fresh in the session's cwd — `cd` does not persist between calls; and a command that
-  reads stdin gets no EOF here (its stdin is a pty): feed it (`cmd < file`,
-  `printf … | cmd`, a heredoc) or it will sit until the deadline.
+  fresh in the session's cwd — `cd` does not persist between calls; and a command's stdin
+  is empty: a read returns end-of-file at once, so a prompt (`[y/N]`, a password) takes
+  its default or fails instead of waiting, and nobody can answer it. Put the answer in the
+  command (`printf 'y\n' | cmd`, `cmd < file`, a heredoc, a `--yes` flag) or in
+  `busybox_run`'s `stdin`.
 - Every command has a **120s default deadline**, plus a **120s silence watchdog**: a
   command that produces *no output* for 120s is killed even under a raised deadline, and
   its result says `IDLE — not a failure of the command and not a timeout … this was a
-  hang, not slow work` — most often a command reading stdin, which gets no EOF here.
+  hang, not slow work` — never stdin (it is empty; a read ends at once), so look at a
+  socket, a lock, or a child process that never exits.
   When the deadline fires the result says `TIMEOUT — not a failure of the command`: the
   command was killed for overrunning, it did not error. Genuinely long work? Raise
   `timeout` (seconds) on the bash call, narrow the command, or background it and poll
@@ -196,8 +204,31 @@ anything about causality.
 
 Verbosity is per session: `managed_tools` with action `verbosity` (or
 `/managed-tools verbosity`) takes `quiet` (6 KB view), `normal` (48 KB, the default),
-`verbose` (200 KB) or `brief` (repeats collapsed, no timeline). `PI_MANAGED_TOOLS_WRAP=off`
+`verbose` (49 KB, the most pi passes on) or `brief` (repeats collapsed, no timeline). `PI_MANAGED_TOOLS_WRAP=off`
 turns the wrapper off entirely.
+
+Reading a result, in the order it is laid out:
+
+- **A first line in capitals is how it ended, when that was not the command's own exit**:
+  `TIMEOUT`, `IDLE`, `CANCELLED`, `KILLED`. Nothing failed; the notice says what to do.
+- **`truncated=true` means the middle is missing.** The view keeps the head and the tail
+  with a `... [timeline truncated: …] ...` line between them. The line after the result
+  names the omitted lines, the `busybox log <R> --stream timeline --lines A:B` that reads
+  from them, and how many of them are on stderr — do not conclude "no errors" from a view
+  whose omitted part holds stderr lines.
+- **`pipeline stage statuses: 1 141 0`** is each stage's own exit status, in order; the
+  header's `exit_code` is the last one. 141 is a stage cut off because the next one stopped
+  reading (`head`), not a failure. No such line means every stage exited 0.
+- **`this command ended in <dir>`** is where a `cd` left it; the next call starts back in
+  the session's directory.
+
+Three things cannot work in a bash call, because nobody can press a key: answering a
+prompt (stdin is empty — put the answer in the command), a pager or an editor, and anything
+that never ends (`tail -f`, `watch`, a foreground server). The last two are refused before
+they run, with what to write instead. For a command that must keep running, use
+**`busybox_job`**: `action: "start"` with `shell` and a `wait_for` readiness line, then
+`action: "status"` for the output that is new (stderr lines start `err| `), and
+`action: "stop"` when done.
 
 ## Guarded reads, edits and runs
 

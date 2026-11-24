@@ -11,15 +11,22 @@ import { describe, test } from "node:test";
 import {
 	describeVerbosity,
 	isWrapped,
+	LUA_INIT,
 	parseExtraEnv,
+	PERL_PRELUDE,
+	PERL_PRELUDE_NAME,
 	PTY_MODES,
 	RAW_ESCAPE,
+	reportTrap,
 	RUBY_PRELUDE,
+	RUN_MIN_AGE_MS,
 	RUN_RETENTION,
 	shellValue,
 	readPtyMode,
 	readWrapSettings,
 	shellQuote,
+	STDBUF_LIBS,
+	TOOL_OPTIONS_ENV,
 	UNBUFFERED_ENV,
 	VERBOSITIES,
 	wantsRaw,
@@ -61,15 +68,41 @@ describe("when it declines to wrap", () => {
 	test("isWrapped recognises both spellings the extension can produce", () => {
 		assert.equal(isWrapped(`'/agent/bin/busybox' run --timestamps -- ls`), true);
 		assert.equal(isWrapped("busybox peek f.ts"), true);
+		assert.equal(isWrapped("/agent/bin/busybox log R12 --stream timeline"), true);
 		assert.equal(isWrapped("ls -la"), false);
+	});
+
+	test("a busybox shell is the model's own script, and is wrapped like any other command", () => {
+		// The per-turn guidelines recommend `busybox sh -c` for multi-step logic. Counted as
+		// "already wrapped", exactly those commands ran with no timeline and no deadline.
+		for (const command of ["busybox sh -c 'for f in *; do echo $f; done'", "busybox ash script.sh", "/agent/bin/busybox sh -c 'x'", "busybox timeout 5 make", "busybox env A=1 make"]) {
+			assert.equal(isWrapped(command), false, command);
+			assert.match(wrapCommand(command, { ...BASE, noEnv: true, timeoutSeconds: 120 }) ?? "", /run --timestamps .* --timeout 120 -- '\/bin\/bash' -c 'busybox|run --timestamps .* -c '\/agent/);
+		}
 	});
 });
 
 describe("the wrapper itself", () => {
 	test("timestamps, the view budget, the shell pi would have used, and the command", () => {
 		const out = wrapCommand("ls -la", { ...BASE, noEnv: true });
-		// --prune bounds the run directories every bash call would otherwise leave behind.
-		assert.equal(out, `'/agent/bin/busybox' run --timestamps --stamp-ns --max-bytes 48000 --prune ${RUN_RETENTION} -- '/bin/bash' -c 'ls -la'`);
+		// No --prune: the artifact root is shared by every session, and "keep the newest
+		// 20" let one session delete the capture another had just been pointed at.
+		assert.equal(out, `'/agent/bin/busybox' run --timestamps --stamp-ns --max-bytes 48000 -- '/bin/bash' -c 'ls -la'`);
+		assert.ok(RUN_RETENTION >= 100 && RUN_MIN_AGE_MS >= 3_600_000, "the sweep keeps many runs, and none younger than an hour");
+	});
+
+	test("a build without nanosecond stamps is not handed the flag", () => {
+		assert.equal(wrapCommand("ls", { ...BASE, noEnv: true, stampNs: false }), `'/agent/bin/busybox' run --timestamps --max-bytes 48000 -- '/bin/bash' -c 'ls'`);
+	});
+
+	test("the guest shell is asked to leave its final directory and pipeline statuses in the run folder", () => {
+		const out = wrapCommand("cd build && make | tail -3", { ...BASE, noEnv: true, reportShell: true }) ?? "";
+		// On the command's own first line, so the shell's line numbers stay the command's.
+		assert.ok(out.endsWith(` -- '/bin/bash' -c 'trap '\\''__pt_ps="\${PIPESTATUS[*]}"; if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/cwd"; printf "%s\\n" "$__pt_ps" >"$BUSYBOX_RUN_DIR/pipestatus"; fi 2>/dev/null'\\'' EXIT; cd build && make | tail -3'`), out);
+		// PIPESTATUS is bash's: another shell reports the directory alone.
+		assert.equal(reportTrap("/bin/sh"), `trap 'if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/cwd"; fi 2>/dev/null' EXIT; `);
+		// The human's view takes no facts: nobody reads them there.
+		assert.ok(!(wrapCommand("ls", { ...BASE, noEnv: true, reportShell: true, passthrough: true }) ?? "").includes("trap"));
 	});
 
 	test("the child keeps bash, so [[ ]] and arrays still work", () => {
@@ -80,7 +113,8 @@ describe("the wrapper itself", () => {
 
 	test("verbosity changes the view budget, and brief trades timing for volume", () => {
 		assert.match(wrapCommand("x", { ...BASE, verbosity: "quiet", noEnv: true }) ?? "", /--max-bytes 6000/);
-		assert.match(wrapCommand("x", { ...BASE, verbosity: "verbose", noEnv: true }) ?? "", /--max-bytes 200000/);
+		// Under pi's own 50 KB limit: at 200 KB pi kept the tail end and cut the header off.
+		assert.match(wrapCommand("x", { ...BASE, verbosity: "verbose", noEnv: true }) ?? "", /--max-bytes 49000/);
 		const brief = wrapCommand("x", { ...BASE, verbosity: "brief", noEnv: true }) ?? "";
 		assert.match(brief, /--brief both/);
 		// This build takes the timeline branch first and silently ignores --brief, so the
@@ -107,12 +141,13 @@ describe("the wrapper itself", () => {
 		assert.equal(readIdleTimeout({ PI_MANAGED_TOOLS_IDLE: "banana" }), 120);
 	});
 
-	test("passthrough mode is the human's view: quiet, no timeline, still pruned", () => {
+	test("passthrough mode is the human's view: quiet, no timeline", () => {
 		const wrapped = wrapCommand("ls -la", { ...BASE, passthrough: true, noEnv: true }) ?? "";
 		assert.ok(wrapped.includes(" -q "), "the run header and sections are suppressed");
 		assert.ok(!wrapped.includes("--timestamps"), "no timeline for a human reader");
 		assert.ok(!wrapped.includes("--max-bytes"), "no view budget to argue with the TUI stream");
-		assert.ok(wrapped.includes("--prune"), "the capture is still kept for busybox log");
+		// `run -q --prune` printed `pruned=N keep=20` into the person's output.
+		assert.ok(!wrapped.includes("--prune"), "no housekeeping line in the person's output");
 		// The `command` escape must fall through for user commands too.
 		assert.equal(wrapCommand("command jq -r .a f.json", { ...BASE, passthrough: true, noEnv: true }), undefined);
 	});
@@ -182,17 +217,63 @@ describe("runtime buffering", () => {
 		const without = wrapCommand("ruby app.rb", { ...BASE }) ?? "";
 		assert.ok(!without.includes("RUBYOPT"), "no prelude path, no RUBYOPT");
 		const withPrelude = wrapCommand("ruby app.rb", { ...BASE, rubyPrelude: "/agent/pi-unbuffer.rb" }) ?? "";
-		assert.match(withPrelude, /--env RUBYOPT=-r\/agent\/pi-unbuffer\.rb/);
+		// Added to a RUBYOPT the person already has, never in place of it.
+		assert.ok(withPrelude.includes(' --env "RUBYOPT=${RUBYOPT:+$RUBYOPT }-r/agent/pi-unbuffer.rb" '), withPrelude);
 		// The prelude itself must be valid Ruby and touch both streams.
 		assert.match(RUBY_PRELUDE, /\$stdout\.sync = true/);
 		assert.match(RUBY_PRELUDE, /\$stderr\.sync = true/);
 	});
 
-	test("build tools that draw progress bars are told not to", () => {
+	test("the Perl prelude is a module PERL5OPT loads, wired in only when its folder is given", () => {
+		assert.ok(!(wrapCommand("perl x.pl", BASE) ?? "").includes("PERL5OPT"));
+		const out = wrapCommand("perl x.pl", { ...BASE, perlPrelude: "/agent" }) ?? "";
+		assert.ok(out.includes(' --env "PERL5OPT=${PERL5OPT:+$PERL5OPT }-I/agent -MPiTimeUnbuffer" '), out);
+		assert.equal(PERL_PRELUDE_NAME, "PiTimeUnbuffer.pm");
+		// `$|` set at load time is set on STDOUT; a module must end true.
+		assert.match(PERL_PRELUDE, /^package PiTimeUnbuffer;\n[^\n]*\n\$\| = 1;\n1;\n$/);
+	});
+
+	test("C stdio, Foundation and Lua are switched by the environment alone", () => {
+		const out = wrapCommand("make | tee build.log", BASE) ?? "";
+		// macOS and FreeBSD libc read this for descriptor 1; glibc ignores it.
+		assert.match(out, / --env PYTHONUNBUFFERED=1 --env STDBUF1=L --env NSUnbufferedIO=YES /);
+		// Lua's snippet carries no quote, and stands down for a LUA_INIT the person has.
+		assert.equal(LUA_INIT, "io.stdout:setvbuf[[line]]");
+		assert.ok(out.includes(' --env "LUA_INIT=${LUA_INIT:-io.stdout:setvbuf[[line]]}" '), out);
+		assert.doesNotMatch(out, /STDBUF2|STDBUF=/, "stderr is unbuffered already and is left alone");
+	});
+
+	test("the stdbuf preload is added to an LD_PRELOAD already there, and only when given", () => {
+		assert.ok(!(wrapCommand("grep x f", BASE) ?? "").includes("LD_PRELOAD"));
+		const out = wrapCommand("grep x f", { ...BASE, stdbufLib: "/usr/libexec/coreutils/libstdbuf.so" }) ?? "";
+		assert.ok(out.includes(' --env "LD_PRELOAD=${LD_PRELOAD:+$LD_PRELOAD:}/usr/libexec/coreutils/libstdbuf.so" --env _STDBUF_O=L '), out);
+		assert.ok(STDBUF_LIBS.every((path) => path.startsWith("/usr/") && path.endsWith("/coreutils/libstdbuf.so")));
+	});
+
+	test("switched off, no runtime's buffering is touched and the rest of the environment stays", () => {
+		const out = wrapCommand("python3 app.py", { ...BASE, unbuffer: false, rubyPrelude: "/agent/pi-unbuffer.rb", perlPrelude: "/agent", stdbufLib: "/x/libstdbuf.so" }) ?? "";
+		assert.doesNotMatch(out, /PYTHONUNBUFFERED|STDBUF|NSUnbufferedIO|LUA_INIT|RUBYOPT|PERL5OPT|LD_PRELOAD/);
+		assert.match(out, / --env PYTHONIOENCODING=utf-8 .* --env TERM=dumb /);
+		const settings = readWrapSettings({});
+		assert.equal(settings.unbuffer, true);
+		assert.equal(settings.preload, false);
+		assert.equal(readWrapSettings({ PI_MANAGED_TOOLS_UNBUFFER: "off" }).unbuffer, false);
+		assert.equal(readWrapSettings({ PI_MANAGED_TOOLS_PRELOAD: "on" }).preload, true);
+	});
+
+	test("the person's extra environment comes last, so it wins over every default", () => {
+		const out = wrapCommand("sort big > out", { ...BASE, rubyPrelude: "/agent/pi-unbuffer.rb", extraEnv: [["STDBUF1", "F"]] }) ?? "";
+		assert.ok(out.lastIndexOf("--env STDBUF1=F") > out.indexOf("--env STDBUF1=L"));
+		assert.ok(out.lastIndexOf("--env STDBUF1=F") > out.indexOf("RUBYOPT"));
+	});
+
+	test("build tools that draw progress bars are told not to, on top of the person's own options", () => {
 		const out = wrapCommand("mvn test", BASE) ?? "";
-		// A value with a space must be quoted: unquoted, busybox would see -ntp as an option.
-		assert.match(out, /--env 'MAVEN_ARGS=-B -ntp'/);
-		assert.match(out, /--env 'GRADLE_OPTS=-Dorg\.gradle\.console=plain/);
+		// In quotes: unquoted, the space would split it and busybox would see -ntp as an option.
+		assert.ok(out.includes(' --env "MAVEN_ARGS=${MAVEN_ARGS:+$MAVEN_ARGS }-B -ntp" '), out);
+		// Appended, so a GRADLE_OPTS=-Xmx4g the build depends on survives the wrapper.
+		assert.ok(out.includes(' --env "GRADLE_OPTS=${GRADLE_OPTS:+$GRADLE_OPTS }-Dorg.gradle.console=plain -Dorg.gradle.daemon=false" '), out);
+		assert.deepEqual(TOOL_OPTIONS_ENV.map(([name]) => name), ["MAVEN_ARGS", "GRADLE_OPTS"]);
 	});
 });
 

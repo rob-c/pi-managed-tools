@@ -28,7 +28,8 @@
  * installed for `bash` only, and are reported that way rather than implied to
  * be part of pi's own tool surface.
  */
-import { existsSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type BashOperations,
@@ -41,11 +42,14 @@ import {
 	isToolCallEventType,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type LogPayload, type PeekPayload, formatLog, formatPeek, formatReplace, formatRun, runAppletJson } from "./agentops.ts";
+import { type LogPayload, type PeekPayload, formatLog, formatPeek, formatReplace, formatRun, runApplet, runAppletJson } from "./agentops.ts";
 import { busyboxAvailable, busyboxBinaryPath, registerAgentTools } from "./agenttools.ts";
 import { sweepRunArtifacts } from "./agentops.ts";
 import { registerTimelineBash } from "./bashtool.ts";
-import { blockReason, detectTailMerge, guardEnabled, hasOverride, resultNotes } from "./guard.ts";
+import { type BuildProbe, DEFAULT_STAMP, exampleStamp, probeBuild } from "./build.ts";
+import { ageOutMessages, type ContextMessage, swapUserBash, type UserView } from "./context.ts";
+import { registerJobTool, stopAllJobs } from "./jobs.ts";
+import { blockReason, detectEndless, detectTailMerge, endlessReason, guardEnabled, hasOverride, type RunFacts, resultNotes } from "./guard.ts";
 import {
 	APPLET_DIRNAME,
 	compareVersions,
@@ -67,12 +71,26 @@ import {
 	type ToolReport,
 	updateTools,
 } from "./tools.ts";
-import { outcomeNotice, parseDurationMs, parseTimeline, summarizeTiming, truncationHint } from "./timing.ts";
+import { compactStamps, outcomeNotice, parseDurationMs, parseHeader, parseTimeline, summarizeTiming, truncationHint } from "./timing.ts";
+import { interactiveExec, type LiveTarget } from "./userstdin.ts";
 import {
+	CWD_FILE,
+	applySettings,
 	describeVerbosity,
+	isWrapped,
+	PERL_PRELUDE,
+	PERL_PRELUDE_NAME,
+	PIPESTATUS_FILE,
 	RAW_ESCAPE,
 	PTY_MODES,
 	readPtyMode,
+	readSwitch,
+	RUN_MIN_AGE_MS,
+	RUN_RETENTION,
+	STDBUF_LIBS,
+	wantsRaw,
+	readStdinTimeout,
+	readUserStdinEnabled,
 	readUserWrapEnabled,
 	readWrapSettings,
 	RUBY_PRELUDE,
@@ -94,7 +112,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.22.0 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.23.0 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**
@@ -104,14 +122,31 @@ const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", "
  * it does not do for one-liners; these were measured to fire inconsistently from skill
  * text alone.
  */
-const ENV_GUIDELINES = [
-	"Invoke the packaged binaries by bare name (rg, fd, bat, jq, scc, busybox); never an absolute path such as /usr/bin/jq or /opt/homebrew/bin/gh.",
-	"Wrap multi-step shell logic as busybox sh -c '...' — loops, pipelines, several statements — and use plain bash only for arrays, ${v^^} or mapfile.",
-	`Every bash call comes back as a timeline: "[00000.123456789 out]" or "[00000.123489789 err]" per line (nanosecond stamps), so ordering is real. ${RAW_ESCAPE}`,
-	"Each bash call starts fresh in the session's cwd: `cd` does not persist between calls — `cd` within the call, or use absolute paths.",
-	"A command that reads stdin gets no EOF here (its stdin is a pty): feed it (`cmd < file`, `printf … | cmd`, a `<<'EOF'` heredoc) or it will sit until the deadline.",
-];
+function envGuidelines(): string[] {
+	// The example is cut from a line this build really printed (the session-start probe),
+	// so the prompt cannot quote a shape the results do not have.
+	const shape = build?.stamp ?? DEFAULT_STAMP;
+	const ditto = compactStampsEnabled() ? ' A line that arrived at the same offset as the one above carries "[= out]" instead of the digits again.' : "";
+	return [
+		"Invoke the packaged binaries by bare name (rg, fd, bat, jq, scc, busybox); never an absolute path such as /usr/bin/jq or /opt/homebrew/bin/gh.",
+		"Wrap multi-step shell logic as busybox sh -c '...' — loops, pipelines, several statements — and use plain bash only for arrays, ${v^^} or mapfile.",
+		`Every bash call comes back as a timeline: "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" per line (seconds since the command started), so ordering is real.${ditto} ${RAW_ESCAPE}`,
+		"Each bash call starts fresh in the session's cwd: `cd` does not persist between calls — `cd` within the call, or use absolute paths.",
+		"A command's stdin is empty here: a read returns end-of-file at once, so a prompt (`[y/N]`, a password) takes its default or fails instead of waiting — nobody can answer it. Give the answer in the command: `printf 'y\\n' | cmd`, `cmd < file`, a `<<'EOF'` heredoc, a `--yes` flag, or busybox_run's `stdin`.",
+		"Nobody can press a key or Ctrl-C either: a pager, an editor, `tail -f`, `watch` or a foreground server never ends here and is refused before it runs. Start anything that must keep running with busybox_job, and stop it when done.",
+	];
+}
 const GUIDELINE_MARK = "Wrap multi-step shell logic as busybox sh";
+
+/** `PI_MANAGED_TOOLS_COMPACT_STAMPS=off` prints the full offset on every line again. */
+function compactStampsEnabled(): boolean {
+	return readSwitch(process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS, true);
+}
+
+/** `PI_MANAGED_TOOLS_AGE_OUT=off` keeps every old result's offsets after a compaction. */
+function ageOutEnabled(): boolean {
+	return readSwitch(process.env.PI_MANAGED_TOOLS_AGE_OUT, true);
+}
 
 /** Absolute host paths replaced in this process, reported by /managed-tools status. */
 let rewrittenPaths = 0;
@@ -131,6 +166,20 @@ let wrappedCommands = 0;
 let verbosityOverride: Verbosity | undefined;
 /** Session override for the terminal mode, from `/managed-tools pty`. */
 let ptyOverride: PtyMode | undefined;
+/**
+ * What the installed binary said about itself when it was run at session start; undefined
+ * until then (and in tests that never start a session), in which case the wrapper acts as
+ * it did before there was a probe.
+ */
+let build: BuildProbe | undefined;
+/** Result notes already given in full this session; a repeat comes back in a few words. */
+const seenNotes = new Set<string>();
+/** Timelines of the human's `!` commands, kept so the model can be sent them. */
+const userViews: UserView[] = [];
+/** Where `busybox run` keeps its captures: one root for every session on the machine. */
+const RUN_ROOT = join(process.env.TMPDIR ?? tmpdir(), "busybox-run");
+/** The custom session entry that carries this session's `/managed-tools` switches. */
+const STATE_ENTRY = "managed-tools-state";
 
 const ENV_SECTION_KEY = "managed_tools_environment";
 /** Models worth naming in the environment line, in the order they are used. */
@@ -161,6 +210,9 @@ function piShell(): string {
  */
 function ensureRubyPrelude(): string | undefined {
 	const path = join(getAgentDir(), RUBY_PRELUDE_NAME);
+	// RUBYOPT is split on whitespace: a path with a space in it would be read as two
+	// options, and every ruby command in the session would fail to start.
+	if (/\s/.test(path)) return undefined;
 	try {
 		if (!existsSync(path)) writeFileSync(path, RUBY_PRELUDE);
 		return existsSync(path) ? path : undefined;
@@ -176,28 +228,137 @@ function ensureRubyPrelude(): string | undefined {
  * binary is missing, the command is already wrapped, or the caller asked for
  * byte-exact output with the `command` prefix.
  */
+/** The Perl prelude, written like the Ruby one and only named when it is on disk. */
+function ensurePerlPrelude(): string | undefined {
+	const dir = getAgentDir();
+	// PERL5OPT is split on whitespace: a folder with a space in it cannot be named there.
+	if (/\s/.test(dir)) return undefined;
+	const path = join(dir, PERL_PRELUDE_NAME);
+	try {
+		if (!existsSync(path)) writeFileSync(path, PERL_PRELUDE);
+		return existsSync(path) ? dir : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+let cachedStdbufLib: string | null | undefined;
+/** `stdbuf`'s preload library, looked for once; only used when the person asked for it. */
+function findStdbufLib(): string | undefined {
+	if (cachedStdbufLib === undefined) cachedStdbufLib = STDBUF_LIBS.find((path) => existsSync(path)) ?? null;
+	return cachedStdbufLib ?? undefined;
+}
+
+/** What switches output buffering off for a wrapped command: the preludes on disk, and the preload if asked for. */
+function streamOptions(wrap: ReturnType<typeof readWrapSettings>): {
+	unbuffer: boolean;
+	rubyPrelude?: string;
+	perlPrelude?: string;
+	stdbufLib?: string;
+} {
+	if (!wrap.unbuffer) return { unbuffer: false };
+	return {
+		unbuffer: true,
+		rubyPrelude: ensureRubyPrelude(),
+		perlPrelude: ensurePerlPrelude(),
+		stdbufLib: wrap.preload ? findStdbufLib() : undefined,
+	};
+}
+
 function wrapBashCommand(command: string, timeoutSeconds: unknown): string | undefined {
 	const wrap = readWrapSettings(process.env, verbosityOverride);
 	if (ptyOverride) wrap.pty = ptyOverride;
 	if (!wrap.enabled) return undefined;
 	if (!busyboxAvailable(BIN_DIR)) return undefined;
+	// The binary failed its own self-test: running commands as written beats failing them all.
+	if (build && !build.ok) return undefined;
+	// A terminal was wanted and refused when the session started: plain pipes from then on.
+	if (build && !build.pty && wrap.pty !== "off") wrap.pty = "off";
 	// A caller's deadline wins and is taken over one second earlier, so the applet owns it
 	// and still prints the timeline. With no caller deadline the configured default applies
 	// (120s unless PI_MANAGED_TOOLS_TIMEOUT says otherwise), which is what stops a hang from
 	// costing the model minutes of silence.
 	const asked = typeof timeoutSeconds === "number" && timeoutSeconds > 0 ? timeoutSeconds : undefined;
 	const budget = asked ? Math.max(0, asked - 1) : wrap.timeoutSeconds > 0 ? wrap.timeoutSeconds : undefined;
-	return wrapCommand(command, {
+	const wrapped = wrapCommand(command, {
 		busybox: busyboxBinaryPath(BIN_DIR),
 		shell: piShell(),
 		verbosity: wrap.verbosity,
 		pty: wrap.pty,
 		extraEnv: wrap.extraEnv,
-		rubyPrelude: ensureRubyPrelude(),
+		...streamOptions(wrap),
 		timeoutSeconds: budget,
 		// The silence watchdog rides with any deadline: idle=true is the hang signature.
-		idleSeconds: budget !== undefined ? wrap.idleSeconds : undefined,
+		// Only for a build that has it (asked at session start; assumed before that).
+		idleSeconds: budget !== undefined && build?.idleTimeout !== false ? wrap.idleSeconds : undefined,
+		stampNs: build ? build.stampNs : true,
+		reportShell: true,
 	});
+	if (wrapped) {
+		wrappedCommands++;
+		// A long session runs hundreds of commands; sweeping only at startup would let
+		// the artifact root grow for as long as the session lives.
+		if (wrappedCommands % 25 === 0) sweepRuns();
+	}
+	return wrapped;
+}
+
+/**
+ * Remove old captures: beyond the newest RUN_RETENTION, and only once they are hours old.
+ *
+ * The root is shared by every pi session on the machine (and anything else that uses the
+ * same binary), so "keep the newest 20" let one session delete the capture another had
+ * just been told to read.
+ */
+function sweepRuns(): void {
+	sweepRunArtifacts({ root: RUN_ROOT, keep: RUN_RETENTION, minAgeMs: RUN_MIN_AGE_MS });
+}
+
+/** What the guest shell left in its run folder about how it ended, if anything. */
+function readRunFacts(runId: string, cwdStart: string | undefined): RunFacts {
+	const facts: RunFacts = {};
+	const read = (name: string) => {
+		try {
+			return readFileSync(join(RUN_ROOT, runId, name), "utf-8").trim();
+		} catch {
+			return undefined;
+		}
+	};
+	const statuses = read(PIPESTATUS_FILE);
+	if (statuses && /^\d+(?: \d+)*$/.test(statuses)) facts.pipestatus = statuses.split(" ").map(Number);
+	const final = read(CWD_FILE);
+	if (final && cwdStart) {
+		facts.cwdFinal = final;
+		try {
+			// The guest wrote `pwd -P`; compare like with like.
+			facts.cwdStart = realpathSync(cwdStart);
+		} catch {
+			facts.cwdStart = cwdStart;
+		}
+	}
+	return facts;
+}
+
+/** The first bytes of a file: enough for the two header lines `run` prints. */
+function readHead(path: string, bytes = 512): string {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buffer = Buffer.alloc(bytes);
+		return buffer.subarray(0, readSync(fd, buffer, 0, bytes, 0)).toString("utf-8");
+	} catch {
+		return "";
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/** How many stderr lines a run captured in all, from `log --summary`; undefined when it cannot be asked. */
+async function stderrLineCount(runId: string, signal?: AbortSignal): Promise<number | undefined> {
+	if (build && !build.logQuery) return undefined;
+	const result = await runApplet({ binDir: BIN_DIR, applet: "log", args: [runId, "--summary"], timeoutMs: 5_000, signal });
+	const match = / stderr=(\d+)\b/.exec(result.stdout);
+	return match ? Number(match[1]) : undefined;
 }
 
 /**
@@ -263,9 +424,20 @@ function appletLine(): string {
 /** One line for status output: how bash commands are being wrapped right now. */
 function wrapLine(): string {
 	const wrap = readWrapSettings(process.env, verbosityOverride);
+	if (ptyOverride) wrap.pty = ptyOverride;
 	if (!wrap.enabled) return "bash wrapper: off";
 	if (!busyboxAvailable(BIN_DIR)) return "bash wrapper: on, but busybox is not installed";
-	return `bash wrapper: on, verbosity ${wrap.verbosity}, pty ${wrap.pty}, ${wrappedCommands} command(s) wrapped this session`;
+	if (build && !build.ok) {
+		return `bash wrapper: NOT wrapping — the installed busybox failed its self-test (${build.reason ?? "no reason given"}); bash runs unwrapped until it is updated or reinstalled`;
+	}
+	const pty = build && !build.pty && wrap.pty !== "off" ? `${wrap.pty} wanted but refused here, so plain pipes` : wrap.pty;
+	const flags = build
+		? `; this build: ${build.stampNs ? "ns stamps" : "us stamps"}, ${build.idleTimeout ? "silence watchdog" : "no silence watchdog"}, ${build.logQuery ? "log queries" : "basic log"}`
+		: "";
+	const buffering = wrap.unbuffer
+		? `; buffering switched off for Python, Ruby, Perl, Lua and (macOS) C stdio${wrap.preload ? (findStdbufLib() ? ", and by preload for C stdio on Linux" : "; preload asked for but no libstdbuf.so found") : ""}`
+		: "; buffering left to each program";
+	return `bash wrapper: on, verbosity ${wrap.verbosity}, pty ${pty}, ${wrappedCommands} command(s) wrapped this session${flags}${buffering}`;
 }
 
 /** What each pty mode means, in words. */
@@ -311,15 +483,26 @@ function environmentSection(): string {
 		.map((id) => `${MANAGED_TOOLS[id].binaryName} ${String(installed[id]).replace(/-.*$/, "")}`)
 		.join(", ");
 	const wrap = readWrapSettings(process.env, verbosityOverride);
-	const wrapped = wrap.enabled
-		? busyboxAvailable(BIN_DIR)
-			? ` Every bash command runs inside a timestamped capture (\`busybox run --timestamps\`, ${describeVerbosity(wrap.verbosity)}),`
-				+ " so each line comes back as \"[00000.012345789 out]\" or \"[00000.012349789 err]\" (nanosecond stamps) in true arrival order:"
-				+ " read the offsets to tell a warning printed before a failure from one printed in a block at the end,"
-				+ " and a burst sharing one timestamp is a writer that flushed at exit. The child runs under a split pseudo-terminal (stdout a tty, stderr a pipe), so `isatty()` is true and line-buffered programs report real intervals."
-				+ " The `command` prefix runs one segment unwrapped for exact bytes (a checksum, a parser's input) — rarely worth it: it returns no timeline, no stream tags, no timing."
-			: ""
+	if (ptyOverride) wrap.pty = ptyOverride;
+	// Every claim below is checked against the binary at session start: the example line
+	// is this build's own shape, and the terminal is only described if one was granted.
+	const shape = build?.stamp ?? DEFAULT_STAMP;
+	const hasPty = wrap.pty !== "off" && build?.pty !== false;
+	const terminal = hasPty
+		? " The child runs under a split pseudo-terminal (stdout a tty, stderr a pipe), so `isatty()` is true and line-buffered programs report real intervals."
+		: " The child's streams are plain pipes here (`isatty()` is false).";
+	const buffering = wrap.unbuffer
+		? " Where a program's stdout is not the terminal — a stage inside a pipeline, output sent to a file — buffering is switched off through the environment for Python, Ruby, Perl and Lua (and for C-stdio programs on macOS); elsewhere such a stage may hold its lines until it flushes, so use `grep --line-buffered`, `sed -u` or `stdbuf -oL` when its timing matters."
 		: "";
+	const wrapped =
+		wrap.enabled && busyboxAvailable(BIN_DIR) && build?.ok !== false
+			? ` Every bash command runs inside a timestamped capture (\`busybox run --timestamps\`, ${describeVerbosity(wrap.verbosity)}),`
+				+ ` so each line comes back as "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" (seconds since the command started) in true arrival order:`
+				+ " read the offsets to tell a warning printed before a failure from one printed in a block at the end,"
+				+ ` and a burst sharing one offset is a writer that flushed at once.${compactStampsEnabled() ? ' Within such a burst the offset is printed once: "[= out]" means "the same offset as the line above".' : ""}${terminal}${buffering}`
+				+ " A result opens with what happened only when that is not the command's own exit (`TIMEOUT`, `IDLE`, `CANCELLED`, `KILLED`); a view marked `truncated=true` shows the head and the tail, and the line after it names the omitted range and how to read it."
+				+ " The `command` prefix runs one segment unwrapped for exact bytes (a checksum, a parser's input) — rarely worth it: it returns no timeline, no stream tags, no timing."
+			: "";
 	// The applet directory is stated only when it exists: a claim that does not match
 	// the PATH is worse than no claim, and the model is told not to probe.
 	const applets =
@@ -469,7 +652,11 @@ export default function (pi: ExtensionAPI) {
 				// updateTools already persisted the result, including the per-tool
 				// failure memory that keeps a broken tool from retrying on every
 				// start. Writing again here would undo the all-failed guard.
-				if (installedSomething(report)) integrateBusybox();
+				if (installedSomething(report)) {
+					integrateBusybox();
+					// A different binary may have different flags, or pass a self-test the old one failed.
+					await probe().catch(() => {});
+				}
 				const notice = updateNotice(report);
 				if (ctx.hasUI) {
 					if (notice) ctx.ui.notify(notice, "info");
@@ -493,13 +680,71 @@ export default function (pi: ExtensionAPI) {
 		})();
 	};
 
-	pi.on("session_start", (_event, ctx) => {
+	/**
+	 * Run the installed binary once, with the flags a wrapped command gets, and keep what
+	 * it says: its feature list, whether a terminal can be had, and what a timeline line
+	 * looks like. A binary that fails turns the wrapper off for the session, loudly —
+	 * bash then runs as written instead of every call failing.
+	 */
+	const probe = async (ctx?: ExtensionContext) => {
+		const wrap = readWrapSettings(process.env, verbosityOverride);
+		if (!wrap.enabled || !busyboxAvailable(BIN_DIR)) {
+			build = undefined;
+			return;
+		}
+		const previous = build;
+		build = await probeBuild({ binDir: BIN_DIR, wantPty: (ptyOverride ?? wrap.pty) !== "off" });
+		cachedEnvSection = undefined;
+		if (!ctx?.hasUI) return;
+		if (!build.ok && previous?.ok !== false) {
+			ctx.ui.notify(
+				`managed tools: the installed busybox failed its self-test (${build.reason ?? "no reason given"}), so bash commands run unwrapped this session. /managed-tools reinstall busybox replaces it.`,
+				"warning",
+			);
+		} else if (build.ok && !build.pty && (ptyOverride ?? wrap.pty) !== "off" && previous?.pty !== false) {
+			ctx.ui.notify("managed tools: no pseudo-terminal can be allocated here, so wrapped commands run on plain pipes.", "info");
+		}
+	};
+
+	/** Put this session's `/managed-tools` switches back, from the entry the last change wrote. */
+	const restoreSwitches = (ctx: ExtensionContext) => {
+		try {
+			const entries = (ctx.sessionManager as { getEntries?: () => Array<{ type: string; customType?: string; data?: unknown }> } | undefined)?.getEntries?.() ?? [];
+			for (const entry of entries) {
+				if (entry.type !== "custom" || entry.customType !== STATE_ENTRY) continue;
+				const data = (entry.data ?? {}) as { verbosity?: string; pty?: string };
+				verbosityOverride = (VERBOSITIES as readonly string[]).includes(data.verbosity ?? "") ? (data.verbosity as Verbosity) : undefined;
+				ptyOverride = (PTY_MODES as readonly string[]).includes(data.pty ?? "") ? (data.pty as PtyMode) : undefined;
+			}
+		} catch {
+			// A session that cannot be read starts from the environment, as before.
+		}
+	};
+
+	/** Record the switches, so a resumed or reloaded session keeps them. Never in the model's context. */
+	const rememberSwitches = () => {
+		try {
+			pi.appendEntry?.(STATE_ENTRY, { verbosity: verbosityOverride, pty: ptyOverride });
+		} catch {
+			// Not every host can append: the switch still holds for this process.
+		}
+		cachedEnvSection = undefined;
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		// Settings from pi's own settings file, under the environment: `managedTools` there
+		// holds the same knobs the PI_MANAGED_TOOLS_* variables do.
+		applySettings((pi as { getSettings?: () => unknown }).getSettings?.());
+		seenNotes.clear();
+		userViews.length = 0;
+		restoreSwitches(ctx);
 		// Before the update check: PATH must be right even when nothing is downloaded.
 		integrateBusybox();
-		// Housekeeping: the wrapper writes a run directory per bash call. `run --prune`
-		// composes with `--timestamps` again (fixed in 0.6.0), but the sweep is cheap and
-		// also covers the paths and older builds where it does not.
-		sweepRunArtifacts();
+		// Housekeeping: every wrapped call leaves a run directory in a root all sessions share.
+		sweepRuns();
+		await probe(ctx).catch(() => {
+			build = undefined;
+		});
 		refreshInBackground(ctx);
 	});
 
@@ -514,7 +759,7 @@ export default function (pi: ExtensionAPI) {
 		if (!options) return;
 		const current = options.promptGuidelines ?? [];
 		if (!current.some((line) => line.includes(GUIDELINE_MARK))) {
-			options.promptGuidelines = [...current, ...ENV_GUIDELINES];
+			options.promptGuidelines = [...current, ...envGuidelines()];
 		}
 		// State the environment instead of leaving it to be explored.
 		const sections = options.sections ?? {};
@@ -531,9 +776,6 @@ export default function (pi: ExtensionAPI) {
 	 * has already decided to write one will not be talked out of it every time.
 	 * `PI_MANAGED_TOOLS_REWRITE=off` disables it.
 	 */
-	/** Per-call notes for the tool_result hook, keyed by the call id both events carry. */
-	const callNotes = new Map<string, string[]>();
-
 	pi.on("tool_call", (event) => {
 		if (!isToolCallEventType("bash", event)) return;
 		if (settings.rewritePaths) {
@@ -553,33 +795,21 @@ export default function (pi: ExtensionAPI) {
 		// to rewrite. Only the tail is checked (last two lines, ~24 chars each): a merge
 		// deep inside a script the model authored is left alone, and the honest tail
 		// case can declare itself with `# pitime-safe`.
-		if (guardEnabled()) {
+		if (guardEnabled() && !hasOverride(event.input.command)) {
 			const merge = detectTailMerge(event.input.command);
-			if (merge && !hasOverride(event.input.command)) {
-				callNotes.delete(event.toolCallId);
-				return { block: true, reason: blockReason(merge) };
+			if (merge) return { block: true, reason: blockReason(merge) };
+			// The other thing that cannot work here: a command that only ends when somebody
+			// presses a key. It would sit until the deadline and come back as a TIMEOUT.
+			// Not for a direct `busybox …` call or the `command` escape: those are not ours.
+			if (!isWrapped(event.input.command) && !wantsRaw(event.input.command)) {
+				const endless = detectEndless(event.input.command);
+				if (endless) return { block: true, reason: endlessReason(endless) };
 			}
 		}
-		// Then the timeline wrapper, on the rewritten text: here, because pi's per-call
-		// timeout is in this event and the wrapper takes the deadline over one second
-		// earlier. The result keeps the timeline (the model reads it); the bash renderer
-		// strips it for the human.
-		const wrapped = wrapBashCommand(event.input.command, event.input.timeout);
-		// What this command hides from its own result: a discarded stream, a backgrounded
-		// process, a declared merge, or the `command` escape. Stated on the result, the
-		// model knows which parts of its picture are holes rather than facts.
-		const notes = resultNotes(event.input.command, { escaped: !wrapped });
-		if (notes.length > 0) {
-			if (callNotes.size > 100) callNotes.clear();
-			callNotes.set(event.toolCallId, notes);
-		}
-		if (wrapped) {
-			event.input.command = wrapped;
-			wrappedCommands++;
-			// A long session runs hundreds of commands; sweeping only at startup would let
-			// the artifact root grow for as long as the session lives.
-			if (wrappedCommands % 25 === 0) sweepRunArtifacts();
-		}
+		// The timeline wrapper is NOT applied here. It used to be, by rewriting
+		// `event.input.command` — which showed every later extension's `tool_call` handler
+		// the wrapper instead of what the model wrote. The bash override's `execute` does
+		// it now (see bashtool.ts), where pi's per-call timeout is just as available.
 	});
 
 	/**
@@ -591,34 +821,108 @@ export default function (pi: ExtensionAPI) {
 	 * the session keep it; the bash renderer strips it for the human, who has the duration
 	 * in the footer already.
 	 */
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", async (event, ctx) => {
 		if (!isBashToolResult(event)) return;
 		const wrap = readWrapSettings(process.env, verbosityOverride);
-		const text = event.content
+		const command = String((event as { input?: { command?: unknown } }).input?.command ?? "");
+		let text = event.content
 			.map((part) => (part.type === "text" ? part.text : ""))
 			.join("\n");
-		const samples = parseTimeline(text);
+		const before: string[] = [];
+		const extra: string[] = [];
+
+		// pi keeps the LAST 2000 lines / 50 KB of what a command printed. When that cut a
+		// wrapped view, its first lines — the `run=` header among them — are gone, and
+		// with them the run id, the exit status and every notice below. They are still in
+		// what pi kept aside, so they are put back, and the cut is said.
+		let header = parseHeader(text);
+		const details = (event.details ?? undefined) as { truncation?: { truncated?: boolean }; fullOutputPath?: string } | undefined;
+		const structured = (event as { structuredContent?: { output?: unknown } }).structuredContent;
+		if (!header && details?.truncation?.truncated && parseTimeline(text).length > 0) {
+			const full = typeof structured?.output === "string" ? structured.output.slice(0, 512) : details.fullOutputPath ? readHead(details.fullOutputPath) : "";
+			const lost = full.split("\n").filter((line) => /^(?:run=R\d+ |timeline_lines=)/.test(line));
+			if (lost.length > 0 && /^run=R\d+ /.test(lost[0] as string)) {
+				const runId = /^run=(R\d+) /.exec(lost[0] as string)?.[1];
+				text = `${lost.join("\n")}\n--- timeline ---\n${text}`;
+				header = parseHeader(text);
+				extra.push(
+					`pi kept only the end of this view (its own 50 KB / 2000-line limit), so the lines above start partway through; the header was restored from the full output. The capture is complete: busybox log ${runId} --stream timeline --lines 1:40 reads the start, --match STR finds a literal.`,
+				);
+			}
+		}
+
 		// A one-liner is not a timing problem: only a run long enough to have shape earns
 		// the extra line.
-		const extra: string[] = [];
-		const summary = summarizeTiming(samples, parseDurationMs(text));
+		const summary = summarizeTiming(parseTimeline(text), parseDurationMs(text));
 		if (summary) extra.push(summary);
-		// A truncated view is only useful if the model can say what it wants next.
-		const hint = truncationHint(text);
-		if (hint) extra.push(hint);
-		// A timeout must not be mistaken for a failure: say what happened and what to do.
-		const notice = outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined);
-		if (notice) extra.push(notice);
-		// What the command hid from its own result: stated, so the model knows its
-		// picture's holes instead of trusting a view that lost a stream.
-		const callId = (event as { toolCallId?: string }).toolCallId;
-		const notes = callId ? callNotes.get(callId) : undefined;
-		if (notes) {
-			callNotes.delete(callId as string);
-			extra.push(...notes);
+		// A truncated view is only useful if the model can say what it wants next — and
+		// only honest if it says whether the part it lacks holds errors.
+		if (header?.truncated) {
+			const stderrTotal = await stderrLineCount(header.runId, ctx?.signal).catch(() => undefined);
+			const hint = truncationHint(text, { stderrTotal });
+			if (hint) extra.push(hint);
 		}
-		if (extra.length === 0) return;
-		return { content: [...event.content, { type: "text", text: extra.join("\n") }] };
+		// How it ended, when that was not the command's own exit, goes FIRST: a timeout
+		// used to open with `exit_code=-1`, then up to 48 KB of output, and only then say
+		// that nothing had failed.
+		const notice = outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined);
+		if (notice) before.push(notice);
+		// What the command hid from its own result — or, where the run reported it, what
+		// actually happened: each pipeline stage's status, the directory it ended in.
+		const facts = header ? readRunFacts(header.runId, ctx?.cwd) : undefined;
+		extra.push(
+			...resultNotes(command, {
+				escaped: !header && wantsRaw(command),
+				seen: seenNotes,
+				facts,
+				exitCode: header?.exitCode,
+			}),
+		);
+
+		const body = header && compactStampsEnabled() ? compactStamps(text) : text;
+		if (before.length === 0 && extra.length === 0 && body === text && !header) return;
+		// What the header says, as data: a renderer or another extension need not parse text.
+		const piTime = header
+			? {
+					run: header.runId,
+					exit_code: header.exitCode,
+					timed_out: header.timedOut,
+					idle: header.idle,
+					cancelled: header.cancelled,
+					duration_ms: header.durationMs,
+					lines_total: header.linesTotal,
+					lines_shown: header.linesShown,
+					truncated: header.truncated,
+					...(facts?.pipestatus ? { pipestatus: facts.pipestatus } : {}),
+					...(facts?.cwdFinal ? { cwd_final: facts.cwdFinal } : {}),
+				}
+			: undefined;
+		const content = [
+			...(before.length > 0 ? [{ type: "text" as const, text: before.join("\n") }] : []),
+			{ type: "text" as const, text: body },
+			...(extra.length > 0 ? [{ type: "text" as const, text: extra.join("\n") }] : []),
+		];
+		// pi types a patch per tool; this one adds a field beside pi's own, hence the cast.
+		return {
+			content,
+			...(piTime ? { details: { ...(event.details ?? {}), piTime } } : {}),
+			// Replacing `content` alone would drop pi's structured result; keep it, with ours beside it.
+			...(structured ? { structuredContent: { ...structured, ...(piTime ? { pi_time: piTime } : {}) } } : {}),
+		} as never;
+	});
+
+	/**
+	 * What the model is sent of results it has already read (see context.ts): old
+	 * timelines lose their offsets once a compaction has rebuilt the prompt anyway, and a
+	 * `!` command's plain bytes are swapped for the timeline its capture took.
+	 */
+	pi.on("context", (event) => {
+		const original = (event as { messages: ContextMessage[] }).messages;
+		let messages = original;
+		if (ageOutEnabled()) messages = ageOutMessages(messages);
+		messages = swapUserBash(messages, userViews);
+		if (messages === original) return;
+		return { messages } as never;
 	});
 
 	/**
@@ -631,32 +935,68 @@ export default function (pi: ExtensionAPI) {
 	 * bytes, because the reader is a person, not a model reading tags. No deadline is
 	 * applied: a `!` command belongs to its owner, Ctrl-C included. The `command`
 	 * escape works here too — an unwrappable call falls through to pi's normal path.
+	 *
+	 * And the human can answer it. pi starts every command with stdin closed, and
+	 * `run -q` prints only at exit, so a `!` command used to show nothing until it ended
+	 * and read end-of-file for every question (measured: `Proceed? [y/N]` took its default
+	 * and exited 0). `interactiveExec` shows the output as it arrives and feeds what is
+	 * typed into pi's input dialog to the guest, through `run --stdin`; see userstdin.ts.
+	 * `PI_MANAGED_TOOLS_USER_STDIN=off` restores the old path.
 	 */
-	pi.on("user_bash", (event) => {
+	pi.on("user_bash", (event, ctx) => {
 		if (!readUserWrapEnabled()) return;
 		const wrap = readWrapSettings(process.env, verbosityOverride);
 		if (!wrap.enabled || !busyboxAvailable(BIN_DIR)) return;
-		const wrapUser = (command: string) =>
+		if (build && !build.ok) return;
+		const wrapUser = (command: string, live?: LiveTarget) =>
 			wrapCommand(command, {
 				busybox: busyboxBinaryPath(BIN_DIR),
 				shell: piShell(),
 				verbosity: wrap.verbosity,
-				pty: "split",
-				passthrough: true,
+				pty: build && !build.pty ? "off" : "split",
+				// On the live path the person's screen is fed from the capture files, and what
+				// `run` prints at exit is kept for the model instead — so it can be the
+				// timeline. Without a live target `run -q` is the only output there is.
+				passthrough: live === undefined,
+				stampNs: build ? build.stampNs : true,
 				extraEnv: wrap.extraEnv,
-				rubyPrelude: ensureRubyPrelude(),
+				...streamOptions(wrap),
+				...(live ?? {}),
 			});
 		if (!wrapUser(event.command)) return;
 		const local = createLocalBashOperations();
+		const plain: BashOperations["exec"] = (command, cwd, options) => local.exec(wrapUser(command) ?? command, cwd, options);
+		if (!readUserStdinEnabled()) return { operations: { exec: plain } };
 		return {
 			operations: {
-				exec: (command: string, cwd: string, options: Parameters<BashOperations["exec"]>[2]) =>
-					local.exec(wrapUser(command) ?? command, cwd, options),
+				exec: interactiveExec({
+					local,
+					fallback: plain,
+					busybox: busyboxBinaryPath(BIN_DIR),
+					wrap: wrapUser,
+					// The model reads this command as it reads its own: a timeline, with the
+					// digest. Kept here and swapped in by the `context` hook; the session file
+					// and the screen keep the plain bytes.
+					onView: ({ command, view, notice }) => {
+						if (event.excludeFromContext || !parseHeader(view)) return;
+						const digest = summarizeTiming(parseTimeline(view), parseDurationMs(view));
+						const shown = compactStampsEnabled() ? compactStamps(view) : view;
+						userViews.push({ command, endedAt: Date.now(), view: [shown.trimEnd(), ...(digest ? [digest] : []), ...(notice ? [notice] : [])].join("\n") });
+						if (userViews.length > 40) userViews.shift();
+					},
+					// Without a UI nobody can type: stdin stays empty, the output is still live.
+					ui: ctx?.hasUI && typeof ctx.ui?.input === "function" ? ctx.ui : undefined,
+					// A person gets longer than a program: five minutes to answer a question
+					// before the command is stopped, counted only while it waits on them.
+					inputTimeoutMs: readStdinTimeout() * 1000,
+				}) as BashOperations["exec"],
 			},
 		};
 	});
 
 	pi.on("session_shutdown", () => {
+		// Nothing this session started is left running after it.
+		stopAllJobs();
 		autoUpdate?.abort();
 		autoUpdate = undefined;
 	});
@@ -723,6 +1063,9 @@ export default function (pi: ExtensionAPI) {
 			};
 			if (params.action === "pty") {
 				const message = setPty(params.pty ?? "");
+				rememberSwitches();
+				// A terminal that was refused may be granted now, or the other way round.
+				await probe().catch(() => {});
 				return {
 					content: [{ type: "text", text: message }],
 					details: undefined,
@@ -731,8 +1074,9 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (params.action === "verbosity") {
 				const message = setVerbosity(params.verbosity ?? "");
-				// The section quotes the verbosity, so it has to be rebuilt next turn.
-				cachedEnvSection = undefined;
+				// The section quotes the verbosity, so it has to be rebuilt next turn; and
+				// the switch is recorded, so a resumed session keeps it.
+				rememberSwitches();
 				return {
 					content: [{ type: "text", text: message }],
 					details: undefined,
@@ -767,7 +1111,11 @@ export default function (pi: ExtensionAPI) {
 					...options,
 					reinstall: requested ? [requested] : "damaged",
 				});
-				if (installedSomething(report)) integrateBusybox();
+				if (installedSomething(report)) {
+					integrateBusybox();
+					// A different binary may have different flags, or pass a self-test the old one failed.
+					await probe().catch(() => {});
+				}
 				return {
 					content: [{ type: "text", text: formatUpdate(report, "reinstall") }],
 					details: undefined,
@@ -780,7 +1128,11 @@ export default function (pi: ExtensionAPI) {
 					details: undefined,
 				});
 				const report = await updateTools(options);
-				if (installedSomething(report)) integrateBusybox();
+				if (installedSomething(report)) {
+					integrateBusybox();
+					// A different binary may have different flags, or pass a self-test the old one failed.
+					await probe().catch(() => {});
+				}
 				return {
 					content: [{ type: "text", text: formatUpdate(report) }],
 					details: undefined,
@@ -798,9 +1150,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	registerAgentTools(pi, BIN_DIR);
+	// A command that must outlive one call: a server, a watcher. pi has no background mode.
+	registerJobTool(pi, BIN_DIR);
 	// Re-register bash so the timeline can be shown to the model and hidden from the
 	// human: pi's own runner executes, only the result renderer differs.
-	registerTimelineBash(pi, { cwd: process.cwd() });
+	registerTimelineBash(pi, { cwd: process.cwd(), wrap: wrapBashCommand });
 
 	pi.registerCommand("managed-tools", {
 		description: `Show, update, or reinstall pi's managed binaries (${TOOL_LIST})`,
@@ -808,11 +1162,13 @@ export default function (pi: ExtensionAPI) {
 			const [verb = "status", ...rest] = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
 			if (verb === "pty") {
 				ctx.ui.notify(setPty(rest[0] ?? ""), "info");
+				rememberSwitches();
+				await probe(ctx).catch(() => {});
 				return;
 			}
 			if (verb === "verbosity") {
 				const message = setVerbosity(rest[0] ?? "");
-				cachedEnvSection = undefined;
+				rememberSwitches();
 				ctx.ui.notify(message, message.startsWith("unknown verbosity") ? "error" : "info");
 				return;
 			}
@@ -826,7 +1182,11 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.setStatus(STATUS_KEY, requested ? `reinstalling ${rest[0]}...` : `reinstalling ${TOOL_LIST}...`);
 				try {
 					const report = await updateTools({ ...options, reinstall: requested ? [requested] : "damaged" });
-					if (installedSomething(report)) integrateBusybox();
+					if (installedSomething(report)) {
+					integrateBusybox();
+					// A different binary may have different flags, or pass a self-test the old one failed.
+					await probe().catch(() => {});
+				}
 					ctx.ui.notify(formatUpdate(report, "reinstall"), "info");
 				} catch (error) {
 					ctx.ui.notify(`managed tools: ${errorMessage(error)}`, "error");
@@ -839,7 +1199,11 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.setStatus(STATUS_KEY, `updating ${TOOL_LIST}...`);
 				try {
 					const report = await updateTools(options);
-					if (installedSomething(report)) integrateBusybox();
+					if (installedSomething(report)) {
+					integrateBusybox();
+					// A different binary may have different flags, or pass a self-test the old one failed.
+					await probe().catch(() => {});
+				}
 					ctx.ui.notify(formatUpdate(report), "info");
 				} catch (error) {
 					ctx.ui.notify(`managed tools: ${errorMessage(error)}`, "error");

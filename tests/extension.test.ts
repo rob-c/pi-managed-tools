@@ -93,6 +93,30 @@ const out = (value) => console.log(JSON.stringify(value ?? null));
 const tick = (ms = 200) => new Promise((resolve) => setTimeout(resolve, ms));
 `;
 
+/**
+ * What a stand-in busybox must answer for the session-start probe to pass: its feature
+ * list, and one wrapped `echo` with a real header and timeline line. Without these the
+ * extension rightly concludes the binary is broken and stops wrapping.
+ */
+const PROBE_ANSWERS = [
+	'if [ "$1" = "--caps" ]; then',
+	`  echo '{"schema":1,"version":"1.39.0.git","features":["run","log","stamp-ns","idle-timeout","log-query"]}'`,
+	"  exit 0",
+	"fi",
+	'if [ "$1" = "run" ]; then',
+	"  printf 'run=R1 exit_code=0 timed_out=false cancelled=false idle=false duration_ms=1\\ntimeline_lines=1 shown=1 truncated=false\\n--- timeline ---\\n[0.001000000 out] pi-time-probe\\n'",
+	"  exit 0",
+	"fi",
+].join("\n");
+
+/** Put the probe's answers at the top of an existing stand-in busybox, keeping the rest of it. */
+function answerProbe(binDir: string): void {
+	const file = join(binDir, "busybox");
+	const [shebang = "#!/bin/sh", ...rest] = readFileSync(file, "utf-8").split("\n");
+	writeFileSync(file, [shebang, PROBE_ANSWERS, ...rest].join("\n"));
+	chmodSync(file, 0o755);
+}
+
 interface Scenario {
 	stdout: string;
 	result: unknown;
@@ -165,7 +189,7 @@ describe("registration", () => {
 			// integration is a small advertised surface over the binary contract.
 			// bash is re-registered so the timeline can be hidden from the human while the
 			// model still reads it; the rest is one tool per agent-facing verb.
-			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_run", "bash"],
+			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_run", "busybox_job", "bash"],
 			commands: ["managed-tools"],
 			hasParameters: true,
 			description: "Show, update, or reinstall pi's managed binaries (fd, ripgrep, bat, prek, just, gron, shellcheck, ast-grep, ninja, jq, yq, fzf, uv, gh, bd, agent-browser, ruff, mise, scc, duckdb, miller, sd, difftastic, busybox)",
@@ -305,16 +329,21 @@ describe("environment integration", () => {
 		);
 		const { first, second } = result as { first: string[]; second: string[] };
 		assert.equal(first[0], "existing rule", "existing guidelines are kept");
-		assert.equal(first.length, 6, "every environment rule is added once");
+		assert.equal(first.length, 7, "every environment rule is added once");
+		// And the third: nobody can press a key, so a command that never ends is refused.
+		assert.match(first[6] ?? "", /never ends here and is refused before it runs.*busybox_job/);
 		assert.match(first[1] ?? "", /never an absolute path/);
 		assert.match(first[2] ?? "", /busybox sh -c/);
 		// The timeline is now the shape of every bash result, so it is stated up front.
 		assert.match(first[3] ?? "", /timeline/);
 		assert.match(first[3] ?? "", /command `|with `command`/);
 		// Two facts about the shell, verified against the real harness: cwd resets per
-		// call, and stdin is an open pty, so a stdin-reading command gets no EOF.
+		// call, and stdin is empty — pi starts every command with it closed, so a read is
+		// end-of-file at once and a prompt takes its default instead of waiting.
 		assert.match(first[4] ?? "", /does not persist between calls/);
-		assert.match(first[5] ?? "", /no EOF/);
+		assert.match(first[5] ?? "", /stdin is empty here: a read returns end-of-file at once/);
+		assert.match(first[5] ?? "", /printf 'y\\n' \| cmd/);
+		assert.doesNotMatch(first[5] ?? "", /no EOF|until the deadline/);
 		// Firing on every run must not stack duplicates: they are paid for every turn.
 		assert.deepEqual(second, first);
 	});
@@ -387,6 +416,7 @@ describe("startup check", () => {
 		writeFileSync(join(binDir, "uvx"), '#!/bin/sh\necho "uv 0.13.9"\n');
 		chmodSync(join(binDir, "uvx"), 0o755);
 		writeFileSync(join(binDir, ".pi-managed-tools.json"), JSON.stringify(seedState()));
+		answerProbe(binDir);
 
 		const { result } = runScenario(
 			`
@@ -466,6 +496,7 @@ describe("startup check", () => {
 		// uv's archive also installs uvx.
 		writeFileSync(join(binDir, "uvx"), '#!/bin/sh\necho "uv 0.13.9"\n');
 		chmodSync(join(binDir, "uvx"), 0o755);
+		answerProbe(binDir);
 		writeFileSync(
 			join(binDir, ".pi-managed-tools.json"),
 			// Outside the interval, so the startup check actually runs.
@@ -620,6 +651,7 @@ describe("busybox applets on the PATH", () => {
 			chmodSync(join(binDir, extra), 0o755);
 		}
 		writeFileSync(join(binDir, ".pi-managed-tools.json"), JSON.stringify(seedState()));
+		answerProbe(binDir);
 		return { binDir, appletDir };
 	}
 
@@ -680,16 +712,20 @@ describe("busybox applets on the PATH", () => {
 			await handlers.session_start[0]({ reason: "startup" }, ctx);
 			const event = { toolName: "bash", toolCallId: "c1", input: { command: "/usr/bin/xxd -l 16 f.bin && jq -r .a" } };
 			await handlers.tool_call[0](event, ctx);
-			out({ command: event.input.command });
+			const ran = await tools.bash.execute("c1", { ...event.input }, undefined, undefined, ctx);
+			out({ command: ran.content[0].text.replace(/^ran: /, ""), seenByOthers: event.input.command });
 		`,
 			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
 		);
 
 		// The command is rewritten *and* wrapped: the wrapper carries the rewritten text.
-		const command = (result as { command: string }).command;
+		const { command, seenByOthers } = result as { command: string; seenByOthers: string };
 		assert.match(command, /busybox.*run/);
 		assert.match(command, /xxd -l 16 f.bin && jq -r .a/);
 		assert.ok(!command.includes("/usr/bin/xxd"), "the host path must not survive inside the wrapper");
+		// What a later extension's tool_call handler sees is the model's command with the
+		// path fixed — never the wrapper.
+		assert.equal(seenByOthers, "xxd -l 16 f.bin && jq -r .a");
 	});
 });
 
@@ -853,7 +889,7 @@ describe("the timeline wrapper on every bash call", () => {
 		const binDir = join(dir, "bin");
 		mkdirSync(binDir, { recursive: true });
 		writeFileSync(join(binDir, "busybox"), "#!/bin/sh\nexit 0\n");
-		chmodSync(join(binDir, "busybox"), 0o755);
+		answerProbe(binDir);
 		return binDir;
 	}
 
@@ -863,10 +899,16 @@ describe("the timeline wrapper on every bash call", () => {
 			`
 			await handlers.session_start[0]({ reason: "startup" }, ctx);
 			const event = { toolName: "bash", toolCallId: "c1", input: ${JSON.stringify({ command, ...extra })} };
-			await handlers.tool_call[0](event, ctx);
-			out({ command: event.input.command });
+			const verdict = await handlers.tool_call[0](event, ctx);
+			if (verdict?.block) throw new Error("blocked: " + verdict.reason);
+			// The hook leaves the command as the model wrote it; the tool wraps it on the way
+			// to pi's runner (the stand-in runner answers "ran: <what it was given>").
+			const ran = await tools.bash.execute("c1", { ...event.input }, undefined, undefined, ctx);
+			out({ command: ran.content[0].text.replace(/^ran: /, ""), hookSaw: event.input.command });
 		`,
-			{ agentDir, env: { PATH: "/usr/bin:/bin", ...env } },
+			// Offline: these scenarios are about the wrapper, and a release check that cannot
+			// reach GitHub held each of them for thirty seconds.
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_OFFLINE: "1", ...env } },
 		);
 		return (result as { command: string }).command;
 	}
@@ -877,7 +919,11 @@ describe("the timeline wrapper on every bash call", () => {
 		const command = wrapOne(agentDir, "pytest -q tests/");
 		assert.ok(command.startsWith(`'${binDir}/busybox' run --timestamps`), command);
 		// The child keeps pi's shell, so [[ ]] and arrays still work.
-		assert.match(command, /-- '\/bin\/bash' -c 'pytest -q tests\/'$/);
+		// The command shares its first line with the trap that reports how the shell ended.
+		assert.match(command, /-- '\/bin\/bash' -c 'trap .* EXIT; pytest -q tests\/'$/);
+		// Flags the build said it has, and nothing that prunes a root every session shares.
+		assert.match(command, /run --timestamps --stamp-ns --max-bytes 48000 --pty-split --timeout 120 -W 120 /);
+		assert.doesNotMatch(command, /--prune/);
 		// Python's buffering switch travels with the command, not with pi's own env.
 		assert.match(command, /--env PYTHONUNBUFFERED=1/);
 	});
@@ -889,7 +935,7 @@ describe("the timeline wrapper on every bash call", () => {
 		const command = wrapOne(agentDir, nasty);
 		// One wrapper, one shell, and the original text still inside it byte for byte.
 		assert.equal(command.match(/busybox' run/g)?.length, 1);
-		assert.ok(command.includes(`'echo "it'\\''s done" && printf '\\''%s\\n'\\'' ok'`) || command.includes(nasty));
+		assert.ok(command.endsWith(` EXIT; echo "it'\\''s done" && printf '\\''%s\\n'\\'' ok'`), command);
 	});
 
 	test("no packaged busybox, no wrapper: the command runs as written", onlyOnPosix, () => {
@@ -923,9 +969,10 @@ describe("the timeline wrapper on every bash call", () => {
 			await handlers.session_start[0]({ reason: "startup" }, ctx);
 			const event = { toolName: "bash", toolCallId: "c1", input: { command: ${JSON.stringify(command)} } };
 			await handlers.tool_call[0](event, ctx);
-			out({ command: event.input.command });
+			const ran = await tools.bash.execute("c1", { ...event.input }, undefined, undefined, ctx);
+			out({ command: ran.content[0].text.replace(/^ran: /, "") });
 		`,
-			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_OFFLINE: "1" } },
 		);
 		assert.equal((result as { command: string }).command, command);
 	});
@@ -946,7 +993,7 @@ describe("the timeline wrapper on every bash call", () => {
 			const call = async (command) => {
 				const event = { toolName: "bash", toolCallId: "c", input: { command } };
 				await handlers.tool_call[0](event, ctx);
-				return event.input.command;
+				return (await tools.bash.execute("c", { ...event.input }, undefined, undefined, ctx)).content[0].text;
 			};
 			const before = await call("ls");
 			const verbose = await tools.managed_tools.execute("c1", { action: "verbosity", verbosity: "verbose" }, undefined, undefined, ctx);
@@ -956,7 +1003,7 @@ describe("the timeline wrapper on every bash call", () => {
 			const bogus = await tools.managed_tools.execute("c3", { action: "verbosity", verbosity: "shouty" }, undefined, undefined, ctx);
 			out({ before, verbose: verbose.content[0].text, afterVerbose, brief: brief.content[0].text, afterBrief, bogus: bogus.isError });
 		`,
-			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_OFFLINE: "1" } },
 		);
 
 		const got = result as {
@@ -969,7 +1016,8 @@ describe("the timeline wrapper on every bash call", () => {
 		};
 		assert.match(got.before, /--max-bytes 48000/);
 		assert.match(got.verbose, /verbosity: verbose/);
-		assert.match(got.afterVerbose, /--max-bytes 200000/);
+		// Under pi's own 50 KB limit: a bigger view was cut to a headless tail by pi.
+		assert.match(got.afterVerbose, /--max-bytes 49000/);
 		assert.match(got.brief, /verbosity: brief/);
 		assert.match(got.afterBrief, /--brief both/);
 		// This build takes the timeline branch first, so the brief mode must not claim it.
@@ -986,14 +1034,14 @@ describe("the bash renderer hides the timeline from the human", () => {
 		const agentDir = join(temp, "agent-render");
 		mkdirSync(join(agentDir, "bin"), { recursive: true });
 		writeFileSync(join(agentDir, "bin", "busybox"), "#!/bin/sh\nexit 0\n");
-		chmodSync(join(agentDir, "bin", "busybox"), 0o755);
+		answerProbe(join(agentDir, "bin"));
 
 		const { result } = runScenario(
 			`
 			await handlers.session_start[0]({ reason: "startup" }, ctx);
 			const event = { toolName: "bash", toolCallId: "c1", input: { command: "ls" } };
 			await handlers.tool_call[0](event, ctx);
-			// The wrapped command is what the model asked the tool to run.
+			// The tool wraps the model's command on the way to pi's runner.
 			const ran = await tools.bash.execute("c1", { command: event.input.command }, undefined, undefined, ctx);
 			// What the human sees is the renderer's output, from the same result.
 			const theme = { fg: (_color, text) => text, bold: (text) => text, dim: (text) => text };
@@ -1003,14 +1051,15 @@ describe("the bash renderer hides the timeline from the human", () => {
 				theme,
 				{},
 			);
-			out({ wrapped: event.input.command, modelSees: ran.content[0].text, humanSees: rendered.text });
+			out({ hookSaw: event.input.command, modelSees: ran.content[0].text, humanSees: rendered.text });
 		`,
-			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_OFFLINE: "1" } },
 		);
 
-		const got = result as { wrapped: string; modelSees: string; humanSees: string };
+		const got = result as { hookSaw: string; modelSees: string; humanSees: string };
 		// Model side: the command went through the wrapper, so the offsets are in the result.
-		assert.match(got.wrapped, /busybox' run --timestamps/);
+		// The hook — and so any other extension's — saw the command as the model wrote it.
+		assert.equal(got.hookSaw, "ls");
 		assert.match(got.modelSees, /busybox' run --timestamps/);
 		// Human side: the command's own lines, with no wrapper decoration at all.
 		assert.equal(got.humanSees, "first\nsecond");

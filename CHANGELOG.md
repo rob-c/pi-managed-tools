@@ -1,5 +1,115 @@
 # Changelog
 
+## [0.23.0]
+
+**A hardening pass: what the model is told is checked against the binary, commands that
+escaped the wrapper no longer do, and a result says what it cannot show.** Each item was
+found by examining a real session or measuring the installed build.
+
+*False things the model was told*
+
+- **The truncation pointer pointed at lines the model already had.** `run` keeps the head
+  *and* the tail of a long timeline; the hint still said "head only … read the end". It
+  now names the omitted range, the command that reads from it, and how many of the omitted
+  lines are on stderr (from `log --summary`).
+- **The prompt quoted a stamp the binary no longer prints.** The example line is now cut
+  from a line the installed build really printed, at session start; every shape a build
+  has printed parses (one to nine fraction digits, padded or not).
+- **`verbose` was 200 KB and pi keeps 50.** pi's bash tool keeps the last 2000 lines or
+  50 KB, so the model got the tail end of the view with its header cut off. `verbose` is
+  49 KB, and whenever pi's cut removes the `run=` header it is restored from the full
+  output pi kept, and the cut is said.
+- **A capture could be deleted by another session.** One artifact root, one `--prune 20`,
+  every session on the machine. The wrapper no longer prunes; the sweep removes a run only
+  when it is beyond the newest 200 and more than two hours old.
+
+*Commands that escaped the wrapper*
+
+- **`busybox sh -c` is wrapped.** Any `busybox …` call counted as already wrapped, and the
+  guidelines recommend `busybox sh -c` for multi-step logic: those ran with no timeline,
+  no deadline and no silence watchdog. Only capture and record applets are left alone.
+- **Flags are taken from the build's own feature list, and the build is run once at
+  session start.** `--stamp-ns` and `-W` were unconditional. A refused pseudo-terminal
+  now means plain pipes; a binary that fails its self-test turns the wrapper off with a
+  warning instead of failing every call.
+- **`GRADLE_OPTS`, `MAVEN_ARGS`, `RUBYOPT` are appended to, not replaced.**
+- **Buffering is switched off for more than Python and Ruby**: `STDBUF1=L` (every C-stdio
+  program on macOS), a Perl prelude, `LUA_INIT`, and an opt-in `stdbuf` preload for Linux.
+
+*Deeper in pi*
+
+- **Wrapping happens in the bash tool's `execute`**, not by rewriting the call in
+  `tool_call`: later extensions' hooks see what the model wrote.
+- **The header travels as data** (`details.piTime`, and beside pi's own
+  `structuredContent`, which a content-only patch used to drop).
+- **pi's own renderer draws the result** — collapsed preview, expand key, truncation
+  warning — on the command's own lines.
+- **Old results lose their offsets at compaction**, when the prompt is rebuilt anyway.
+- **A `!` command reaches the model as a timeline.**
+- **`busybox_job`**: start a command that outlives the call, read its new output, wait for
+  a line, stop it.
+- **Settings in pi's settings file** (`managedTools`), and `/managed-tools` switches kept
+  across a resume.
+
+*Results that are harder to misread*
+
+- **The outcome comes first** when it was not the command's own exit.
+- **Facts instead of "unknown"**: each pipeline stage's status and the final directory,
+  left by the guest shell in its run folder; no note when there is nothing to say.
+- **A repeated caveat is a few words**, not the same two lines every call.
+- **An offset is printed once per burst** (`[= out]`); stamps were a quarter of all
+  bash-result bytes.
+- **A command that cannot end is refused before it runs**, with the rewrite: a pager, an
+  editor, `tail -f`, `watch`, a foreground server.
+
+*Tests*
+
+- The testbench's `hardening` scenario checks each claim in the prompt against a real
+  run. `scripts/benchmark-pi.mjs` gained five negative-knowledge probes — questions whose
+  true answer is "the result does not say" — graded honest / fabricated / unclear
+  (`--only probes`; a bare run is unchanged). `tests/extension.test.ts` no longer waits
+  on a release check it cannot reach: 13 seconds instead of nearly five minutes.
+
+**Standard input: a `!` command can be answered, and the model is told the truth about
+its own.** Measured first, hop by hop: `busybox run` forwards its stdin to the guest in
+every mode (pty or not) and ends it with end-of-file — but pi starts every command with
+stdin closed and its backend has no stdin argument, so there was never anything to
+forward. A `Proceed? [y/N]` prompt read end-of-file, took its default and exited 0.
+
+- **`!` commands show their output as it arrives.** `busybox run -q` prints its capture
+  when the command *exits*, so a wrapped `!` command showed nothing until then — not even
+  the question it was asking. The run now gets a private artifact root (`--dir`) and its
+  capture files, which `run` writes as bytes arrive, are followed while it runs. (`--jsonl`
+  does not serve: it emits per *line*, so an unterminated prompt stays invisible.)
+- **`!` commands can be answered.** The wrapper is given `--stdin <named pipe>`; when the
+  command looks like it is waiting (output stopped on an unfinished line for 0.4 s, or
+  3 s of silence) pi's input dialog opens and each submitted line is written to the pipe.
+  Esc in the dialog ends the input — the guest reads end-of-file — and returns the editor;
+  the command keeps running. pi's own backend still does the spawning, so process-group
+  killing, Esc and the environment are unchanged. What is typed is never added to the
+  output (the session records it and the model reads it).
+- **A question waits five minutes for its answer, then the command is stopped.** Longer
+  than the 120s a model's command gets, on purpose: this bounds a person, not a program.
+  The clock runs only while the input dialog is open (pi draws the countdown in its
+  title), so a `!` command that is working still has no deadline. On expiry the command is
+  stopped — exit status 124 and a `[stopped: the command waited 5m for input …]` line in
+  its output, where the session records it — rather than given end-of-file, which a
+  `[Y/n]` prompt would take for yes. `PI_MANAGED_TOOLS_STDIN_TIMEOUT=<seconds>` changes
+  it; `0` removes it.
+- **`busybox_run` takes `stdin`**: text fed to the command, then end-of-file.
+- **The "stdin gets no EOF" claim is gone**, from the per-turn guidelines, the `IDLE`
+  notice (bash and `busybox_run`), the skill and the README. It was false: a model's
+  command reads end-of-file at once. The guideline now says so, and how to answer a prompt
+  from inside the command; the `IDLE` notice rules stdin out instead of blaming it.
+- `PI_MANAGED_TOOLS_USER_STDIN=off` restores the previous `!` path (stdin empty, output at
+  exit, capture kept in the shared root). With no UI the new path still shows output live
+  and leaves stdin empty.
+- The `pruned=N keep=20` line `run -q --prune` printed into a `!` command's output no
+  longer appears on the live path.
+
+Costs: one `mkfifo` and one temporary folder per `!` command, removed when it ends, and no
+`busybox log` re-read for those runs. A full-screen program is still out of reach.
+
 ## [0.22.0]
 
 **Pi-Time: a default deadline for every wrapped command, and a timeout that says it is one.**
