@@ -1,5 +1,104 @@
 # Changelog
 
+## [0.24.0]
+
+**A running command is on screen while it runs, and `command` no longer switches the
+timeline off.**
+
+- **Live output for `bash` and `busybox_run`.** `busybox run` prints nothing of its own
+  until the command exits (measured: a two-second command, first byte at 2026 ms), so a
+  running call was blank for as long as the command took — a five-minute `npm publish`
+  showed nothing, including the URL it was waiting on. The capture files are written live,
+  so the running view is read from those and sent through pi's `onUpdate`: output as it
+  arrives, both streams, unterminated prompts included, a redrawn progress line shown as
+  its last drawing. The run folder is found through the guest (`run` exports
+  `BUSYBOX_RUN_DIR`; one line in front of the script writes it to a file only that call
+  knows). The model is sent none of it — only the final result, unchanged.
+  `PI_MANAGED_TOOLS_LIVE=off` (or `managedTools.live: false`) restores the blank call.
+- **The per-call escape is `# pitime-raw` at the end of a command; `command x` is just the
+  shell builtin.** The old escape — `command` at the start of any `&&`/`;`/`|` segment —
+  was taken far more often by accident than on purpose. In one measured session 4 of 13
+  bash calls lost their timeline to `… && command cat file` (a model bypassing an alias),
+  one of them the call that ran the test suite; `command -v jq`, which this package's own
+  skill recommends, did the same; so did the word inside a quoted `grep` pattern. And it
+  was never needed for what it was documented for: what runs *inside* a command sees exact
+  bytes already. The escape is also no longer put in front of the model every turn.
+- **The exit trap read `PIPESTATUS` under zsh, where that array is empty.** zsh keeps a
+  pipeline's statuses in `pipestatus`. The trap wrote an empty line, the reader rejected
+  it, and the result fell back to "its own status is unknown" with no error — so under a
+  zsh guest the `pipeline stage statuses:` line never appeared. The trap now names each
+  shell's own array (`pipestatusArray`), and `tests/trap.test.ts` runs it in the real
+  bash and zsh instead of comparing its text with a string. pi's own bash calls were not
+  affected (pi runs them in bash); a zsh guest was.
+, `replace --expect 0` reports `changed:true`, `log R` with no
+  range prints one line); and the Claude Code port, which shares the guard, timing and
+  wrap code and has most of the same bugs.
+- **`tsc` now refuses what node cannot run** (`erasableSyntaxOnly`). A constructor
+  parameter property passed the type-check and stopped the extension loading in a live
+  session for 84 seconds.
+- **The benchmark script was killing its own long sessions.** `spawnSync` with node's
+  default 1 MiB buffer: every kept transcript over that (8 of 8) ended mid-turn with no
+  `agent_end` and was scored "pi itself failed"; in 7 of the 8 the work on disk passed the
+  task's own check. `runSession` writes straight to the transcript file. After the fix, 4
+  of 12 sessions passed 1 MiB (up to 5.9 MB) and all four ran to `agent_end`. The
+  "provider crashes" in the treadmill notes were this.
+- **`scripts/gauntlet.mjs`**: five broken projects, each run with and without this
+  package on the same prompt and model, graded on outcome, named culprit and effort.
+  `--selftest` proves every trap reproduces and every reference fix passes, with no model.
+- The testbench scrubs a parent wrapper's variables at start, so it can be run from a
+  wrapped shell (it used to fail two buffering checks there).
+
+- **A bug hunt: forty reproduced defects fixed.** Four independent reviews of the source,
+  each required to reproduce a bug against the real binary before reporting it, plus a
+  pass over 486 real bash calls from 30 plugin sessions. The ones that lose data or tell
+  the model something false:
+  - *Installer.* The zip fallback extracted into the working directory and then moved
+    every entry there — the user's project — into a folder that is deleted afterwards.
+    A download that stalled after its headers never ended and ignored cancel. With no
+    state record, busybox (whose binary says 1.39.0 while its releases are 0.x) was
+    "up to date" for ever. The path rewrite changed arguments, not only commands:
+    `rm -f /usr/local/bin/uv` became `rm -f uv`.
+  - *bash results.* One output line over 50 kB lost its header, every notice and
+    `piTime`. `timeout: 1` became `--timeout 0` and killed the command at 2 ms. A
+    command that printed a `run=R…` line of its own was taken for that run and given its
+    TIMEOUT notice. The digest invented a pause across a truncated view and dropped a
+    silence when there was also a longer pause. IDLE said "no output at all … a hang"
+    above output. Hints named `busybox log R --stream stderr`, which prints one line.
+  - *Guards.* `>/dev/null 2>&1` was refused as a merge "that loses the [err] tag", though
+    nothing reaches the view (a real session lost a turn to it); so were a quoted
+    `"2>&1"`, a comment, and a heredoc body. `cmd & sleep 1; kill %1`, a comment line
+    with `watch` in it, `vim -es`, `rails dev:cache` and the guard's own advice
+    (`GIT_SEQUENCE_EDITOR=… git rebase -i`) were refused as endless; `tail -fn 5 f` was not.
+    A compound command starting with `busybox` ran with no wrapper and no deadline.
+  - *`busybox_run` / `busybox_peek`.* A view cut at 4.5 kB was marked
+    `view_truncated=false`. Non-ASCII text was corrupted to U+FFFD in 29 of 30 reads. A
+    segfault was reported as "IDLE … a hang". Lines past 400 were dropped under a header
+    saying `truncated=false`. `meta cwd=` named the wrong folder; the continuation hint
+    named a call that fails.
+  - *`busybox_job`.* A descendant outside the command's process group defeated
+    `max_runtime_s`, `stop` and shutdown, and was left running behind "stopped". A
+    capture promised "until stop" was deleted by the next `status`. Past the 64 MiB
+    capture limit the job said "no new output" for ever. stdin was empty for one read
+    only. `wait_for` missed a line that straddled two results.
+  - *`!` commands.* A working command was stopped as "waited for input" five minutes
+    after a three-second pause. Its view sent the model to another run's capture.
+  - *Live view.* A character split across two reads drew as U+FFFD; lines that looked
+    like the wrapper's own were stripped from the running view.
+  - *Closed in a second pass, with `tests/claims.test.ts` holding one case per item.* A
+    header restored after pi's cut restates its counts (`shown=198 truncated=true`, not
+    the pre-cut `shown=287 truncated=false`). `busybox_replace` with several edits is
+    checked as a dry run first, so one edit that cannot apply writes nothing, and a
+    failing dry run says "would apply", not "applied". `busybox_run timeout_s=0` runs
+    the command; its TIMEOUT notice names `timeout_s`. `from_byte` with `around` is
+    refused instead of looping. The "left running" note follows what the command did
+    (`& … kill $!` leaves nothing; `sleep 2 & echo started` does). "The pipeline ends
+    in …" needs a pipeline. A fractional default deadline rounds up, not down to none.
+    The endless guard no longer reads the members of an array or the labels of a `case`
+    as commands.
+  Left as found: `busybox_replace` edits that depend on one another can still stop
+  part-way (its description says so); three defects in the binary's own applets (`peek --regex`
+  never matches `^`/`# Changelog
+
 ## [0.23.0]
 
 **A hardening pass: what the model is told is checked against the binary, commands that

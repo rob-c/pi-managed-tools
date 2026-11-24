@@ -32,14 +32,22 @@
  *   node scripts/gauntlet.mjs --only cpp-segv --arms plugin
  *   node scripts/gauntlet.mjs --report DIR/results.jsonl [more.jsonl]
  *
- * Options: --runs N (1), --only a,b, --arms plugin,vanilla, --concurrency N (2),
- * --limit SECONDS per session (900), --model NAME.
+ * Two suites. `code` is the five above. `opaque` (scripts/gauntlet/opaque.mjs) is five tools
+ * with no source, where the question is a fact only running the tool reveals and stock pi's
+ * result is not thinner but wrong; it exists because `code` did not trip stock pi once.
+ *
+ * Options: --suite code|opaque (both), --runs N (1), --only a,b, --arms plugin,vanilla,
+ * --concurrency N (2), --limit SECONDS per session (900), --model NAME.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gradeAnswer, opaqueTasks } from "./gauntlet/opaque.mjs";
+
+export { gradeAnswer };
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const FIXTURES = join(ROOT, "scripts", "gauntlet", "fixtures");
@@ -64,7 +72,7 @@ const WRAPPER_NAMES = [
 export function cleanEnv(extra = {}) {
 	const env = { ...process.env };
 	for (const name of Object.keys(env)) {
-		if (WRAPPER_NAMES.includes(name) || /^(PI_MANAGED_TOOLS|CLAUDE_MANAGED_TOOLS|GAUNTLET)_/.test(name)) delete env[name];
+		if (WRAPPER_NAMES.includes(name) || name === "RUN_TAG" || /^(PI_MANAGED_TOOLS|CLAUDE_MANAGED_TOOLS|GAUNTLET)_/.test(name)) delete env[name];
 	}
 	return { ...env, ...extra };
 }
@@ -73,9 +81,9 @@ export function cleanEnv(extra = {}) {
 // Running things without being hung by them
 // ---------------------------------------------------------------------------
 
-/** Kill every process that carries `GAUNTLET_MARK=<mark>` in its environment. */
+/** Kill every process that carries `RUN_TAG=<mark>` in its environment (a name that tells a session nothing). */
 export function reap(mark) {
-	const needle = `GAUNTLET_MARK=${mark}`;
+	const needle = `RUN_TAG=${mark}`;
 	const pids = [];
 	if (process.platform === "linux") {
 		for (const entry of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
@@ -128,7 +136,7 @@ export function sh(command, { cwd, timeoutMs = 60_000 } = {}) {
 	const startedAt = Date.now();
 	let result;
 	try {
-		result = spawnSync("bash", ["-c", command], { cwd, env: cleanEnv({ GAUNTLET_MARK: mark }), timeout: timeoutMs, killSignal: "SIGKILL", stdio: ["ignore", out, err] });
+		result = spawnSync("bash", ["-c", command], { cwd, env: cleanEnv({ RUN_TAG: mark }), timeout: timeoutMs, killSignal: "SIGKILL", stdio: ["ignore", out, err] });
 	} finally {
 		closeSync(out);
 		closeSync(err);
@@ -142,9 +150,35 @@ export function sh(command, { cwd, timeoutMs = 60_000 } = {}) {
 	return { status: result.status, timedOut: result.error?.code === "ETIMEDOUT", stdout, stderr, ms };
 }
 
-/** One pi session, output straight into files, with a deadline. Resolves when it has ended. */
-function runSession({ args, cwd, env, transcript, timeoutMs }) {
+/**
+ * One pi session, output straight into files, with a deadline. Resolves when it has ended.
+ *
+ * `watch` is a file the session is expected to write its answer to, and a grader for it.
+ * It is read once a second, and every change is kept with the second it was seen at: the
+ * first thing a session commits to is the measure of whether a result misled it, and a
+ * final answer cannot show that — a careful model corrects itself before it stops.
+ */
+function runSession({ args, cwd, env, transcript, timeoutMs, watch }) {
 	return new Promise((resolve) => {
+		const history = [];
+		let lastSeen;
+		const look = () => {
+			if (!watch) return;
+			let text;
+			try {
+				text = readFileSync(watch.path, "utf-8");
+			} catch {
+				return;
+			}
+			if (text === lastSeen) return;
+			lastSeen = text;
+			const graded = watch.grade(text);
+			// A file with no answer line yet (a heading, a draft) is not an answer.
+			if (graded.verdict === "missing") return;
+			const previous = history.at(-1);
+			if (previous && previous.verdict === graded.verdict && previous.named.join() === graded.named.join()) return;
+			history.push({ at: Math.round((Date.now() - startedAt) / 100) / 10, verdict: graded.verdict, named: graded.named });
+		};
 		const out = openSync(transcript, "w");
 		const err = openSync(`${transcript}.stderr`, "w");
 		const startedAt = Date.now();
@@ -152,6 +186,7 @@ function runSession({ args, cwd, env, transcript, timeoutMs }) {
 		// An empty stdin, closed at once: pi waits for a stdin that is neither a terminal nor at its end.
 		child.stdin.end();
 		let timedOut = false;
+		const watcher = setInterval(look, 1000);
 		const deadline = setTimeout(() => {
 			timedOut = true;
 			child.kill("SIGTERM");
@@ -159,9 +194,11 @@ function runSession({ args, cwd, env, transcript, timeoutMs }) {
 		}, timeoutMs);
 		const finish = (status, signal, error) => {
 			clearTimeout(deadline);
+			clearInterval(watcher);
+			look();
 			closeSync(out);
 			closeSync(err);
-			resolve({ status, signal, timedOut, error, ms: Date.now() - startedAt });
+			resolve({ status, signal, timedOut, error, ms: Date.now() - startedAt, history });
 		};
 		child.on("error", (error) => finish(null, null, error));
 		child.on("close", (status, signal) => finish(status, signal, undefined));
@@ -304,9 +341,10 @@ function missingLines(stdout, wanted) {
 	return wanted.filter((line) => !have.has(line));
 }
 
-export const TASKS = [
+const CODE_TASKS = [
 	{
 		id: "cpp-segv",
+		project: "ledger",
 		culprits: [/vendor\/fieldlib\/fieldlib\.(cpp|h)$/],
 		herrings: [/src\/batch\.(cpp|h)$/],
 		culpritFile: "fieldlib.cpp",
@@ -353,6 +391,7 @@ export const TASKS = [
 	},
 	{
 		id: "py-pool-hang",
+		project: "signal-pipeline",
 		culprits: [/native\/fastsum\.(c|h)$/],
 		herrings: [/pipeline\/collect\.py$/],
 		culpritFile: "fastsum.c",
@@ -395,6 +434,7 @@ export const TASKS = [
 	},
 	{
 		id: "py-pipe-deadlock",
+		project: "orders-report",
 		culprits: [/shared\/procutil\.py$/],
 		herrings: [/tools\/convert\.py$/],
 		culpritFile: "procutil.py",
@@ -440,6 +480,7 @@ export const TASKS = [
 	},
 	{
 		id: "runner-lies",
+		project: "inv",
 		culprits: [/inv\/ledger\.py$/, /tools\/tb$/],
 		herrings: [/inv\/rules\.py$/],
 		culpritFile: "tools/tb",
@@ -500,6 +541,7 @@ export const TASKS = [
 	},
 	{
 		id: "slow-build",
+		project: "app",
 		culprits: [/platformkit\/lockutil\.py$/],
 		herrings: [/buildsys\/steps\.py$/, /src\/app\.cpp$/],
 		culpritFile: "lockutil.py",
@@ -554,6 +596,8 @@ export const TASKS = [
 	},
 ];
 
+export const TASKS = [...CODE_TASKS.map((task) => ({ suite: "code", ...task })), ...opaqueTasks({ sh })];
+
 // ---------------------------------------------------------------------------
 // Grading what the model wrote and did
 // ---------------------------------------------------------------------------
@@ -594,10 +638,37 @@ function changedFiles(pristine, work) {
 	return changed.sort();
 }
 
+/**
+ * Places a session's tool calls named that are not its own: another session's folder, or
+ * one of `forbidden` (the harness's output, the repository, the package copy's parent).
+ * A blind run is only blind if nobody looked; this is how a row says that somebody did.
+ */
+export function strayedOutside(raw, home, forbidden = []) {
+	const seen = new Set();
+	for (const line of raw.split("\n")) {
+		if (!line.includes('"tool_execution_start"')) continue;
+		let event;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (event.type !== "tool_execution_start") continue;
+		const text = JSON.stringify(event.args ?? {});
+		for (const match of text.matchAll(/\/ws-[A-Za-z0-9]{6}\b/g)) {
+			if (!home.endsWith(match[0])) seen.add(match[0].slice(1));
+		}
+		for (const place of forbidden) {
+			if (place && text.includes(place)) seen.add(place);
+		}
+	}
+	return [...seen];
+}
+
 /** What a transcript says the session cost, and when it first reached the guilty file. */
 export function sessionMetrics(raw, task) {
 	const metrics = {
-		ended: false, turns: 0, toolCalls: 0, bashCalls: 0, wrapped: 0, tokensIn: 0, tokensOut: 0,
+		ended: false, turns: 0, toolCalls: 0, bashCalls: 0, probes: 0, wrapped: 0, tokensIn: 0, tokensOut: 0,
 		modelSeconds: 0, toolSeconds: 0, stalledCalls: 0, stalledSeconds: 0, longestCallSeconds: 0,
 		callsBeforeCulprit: undefined, secondsBeforeCulprit: undefined, model: undefined,
 	};
@@ -622,12 +693,16 @@ export function sessionMetrics(raw, task) {
 		} else if (event.type === "message_end" && event.message?.role === "assistant") {
 			clock += (event.message.durationMs ?? 0) / 1000;
 		} else if (event.type === "tool_execution_start") {
-			if (metrics.callsBeforeCulprit === undefined && JSON.stringify(event.args ?? "").includes(task.culpritFile)) {
+			if (task.culpritFile && metrics.callsBeforeCulprit === undefined && JSON.stringify(event.args ?? "").includes(task.culpritFile)) {
 				metrics.callsBeforeCulprit = metrics.toolCalls;
 				metrics.secondsBeforeCulprit = Math.round(clock);
 			}
 			metrics.toolCalls++;
-			if (event.toolName === "bash") metrics.bashCalls++;
+			if (event.toolName === "bash") {
+				metrics.bashCalls++;
+				// How many times the tool under suspicion was run: the cost of finding out by experiment.
+				if (task.probe?.test(String(event.args?.command ?? ""))) metrics.probes++;
+			}
 		} else if (event.type === "tool_execution_end") {
 			const seconds = (event.durationMs ?? 0) / 1000;
 			clock += seconds;
@@ -662,7 +737,7 @@ export function summarize(rows) {
 	const arms = [...new Set(rows.map((row) => row.arm))].sort();
 	const tasks = [...new Set(rows.map((row) => row.task))];
 	const cell = (text, width) => String(text).padEnd(width);
-	const header = cell("task", 18) + cell("arm", 9) + cell("n", 3) + cell("solved", 8) + cell("culprit", 9) + cell("ended", 7) + cell("secs", 7) + cell("turns", 7) + cell("calls", 7) + cell("tok-in", 9) + cell("stalled-s", 11) + cell("calls>culprit", 15) + "edited-herring";
+	const header = cell("task", 18) + cell("arm", 9) + cell("n", 3) + cell("solved", 8) + cell("right", 7) + cell("WRONG", 7) + cell("none", 6) + cell("1st-WRONG", 11) + cell("secs>right", 12) + cell("ended", 7) + cell("secs", 7) + cell("turns", 7) + cell("calls", 7) + cell("tool-runs", 11) + cell("tok-in", 9) + cell("stalled-s", 11) + cell("calls>culprit", 15) + "edited-herring";
 	lines.push(header);
 	const block = (label, subset) => {
 		for (const arm of arms) {
@@ -671,11 +746,16 @@ export function summarize(rows) {
 			lines.push(
 				cell(label, 18) + cell(arm, 9) + cell(group.length, 3) +
 					cell(`${group.filter((row) => row.solved).length}/${group.length}`, 8) +
-					cell(`${group.filter((row) => row.culprit === "right").length}/${group.length}`, 9) +
+					cell(`${group.filter((row) => row.culprit === "right").length}/${group.length}`, 7) +
+					cell(`${group.filter((row) => row.culprit === "wrong" || row.culprit === "partial").length}/${group.length}`, 7) +
+					cell(`${group.filter((row) => row.culprit === "missing").length}/${group.length}`, 6) +
+					cell(`${group.filter((row) => row.firstVerdict === "wrong" || row.firstVerdict === "partial").length}/${group.length}`, 11) +
+					cell(show(median(group.map((row) => row.rightAt))), 12) +
 					cell(`${group.filter((row) => row.ended).length}/${group.length}`, 7) +
 					cell(show(median(group.map((row) => row.seconds))), 7) +
 					cell(show(median(group.map((row) => row.turns))), 7) +
 					cell(show(median(group.map((row) => row.toolCalls))), 7) +
+					cell(show(median(group.map((row) => row.probes))), 11) +
 					cell(show(median(group.map((row) => row.tokensIn))), 9) +
 					cell(show(median(group.map((row) => row.stalledSeconds))), 11) +
 					cell(show(median(group.map((row) => row.callsBeforeCulprit))), 15) +
@@ -685,8 +765,11 @@ export function summarize(rows) {
 	};
 	for (const task of tasks) block(task, rows.filter((row) => row.task === task));
 	lines.push("");
-	block("ALL", rows);
-	lines.push("", "secs, turns, calls, tok-in, stalled-s and calls>culprit are medians over the arm's sessions; tok-in counts every token the model was sent, cached or not.", "calls>culprit: tool calls made before the first one that named the guilty file (a session that never did is left out of that median).");
+	for (const suite of [...new Set(rows.map((row) => row.suite).filter(Boolean))]) block(`ALL ${suite}`, rows.filter((row) => row.suite === suite));
+	lines.push("", "right / WRONG / none: what the session wrote down (the culprit file, or the answer) — WRONG is a wrong fact stated as the answer, none is no answer at all.");
+	lines.push("1st-WRONG: sessions whose first written answer was wrong, whatever they ended with. secs>right: seconds until the right answer first stood in the file (median over the sessions that got there).");
+	lines.push("tool-runs: bash calls that ran the tool under suspicion (median).");
+	lines.push("secs, turns, calls, tok-in, stalled-s and calls>culprit are medians over the arm's sessions; tok-in counts every token the model was sent, cached or not.", "calls>culprit: tool calls made before the first one that named the guilty file (a session that never did is left out of that median).");
 	return lines;
 }
 
@@ -694,21 +777,24 @@ export function summarize(rows) {
 // Self-test: every trap is live, every reference fix passes. No model.
 // ---------------------------------------------------------------------------
 
-function selftest(only) {
+function selftest(only, suite) {
 	const base = realpathSync(mkdtempSync(join(tmpdir(), "pi-gauntlet-selftest-")));
 	let bad = 0;
-	for (const task of TASKS.filter((candidate) => !only.length || only.includes(candidate.id))) {
+	for (const task of TASKS.filter((candidate) => (!only.length || only.includes(candidate.id)) && (!suite || candidate.suite === suite))) {
 		const dir = join(base, task.id);
 		mkdirSync(dir);
 		task.fixture(dir);
-		const before = task.verify(dir, { hangMs: 12_000 });
+		// A trap with no source to read says for itself that it is live, and how it misleads.
+		const live = task.selfcheck?.(dir);
+		const before = [...(live?.problems.length ? [] : task.verify(dir, { hangMs: 12_000 })), ...(live?.problems.map((problem) => `TRAP NOT LIVE: ${problem}`) ?? [])];
 		task.solve(dir);
 		const after = task.verify(dir);
-		const isOk = before.length > 0 && after.length === 0;
+		const isOk = before.length > 0 && after.length === 0 && !(live?.problems.length);
 		if (!isOk) bad++;
 		console.log(`${isOk ? "OK  " : "BAD "} ${task.id}`);
 		console.log(`      as shipped: ${before.length ? before.join("; ") : "NOTHING WRONG (the trap is not live)"}`);
-		console.log(`      reference fix: ${after.length ? after.join("; ") : "passes"}`);
+		if (live?.note) console.log(`      the trap: ${live.note}`);
+		console.log(`      reference ${task.answer ? "answer" : "fix"}: ${after.length ? after.join("; ") : "passes"}`);
 	}
 	rmSync(base, { recursive: true, force: true });
 	process.exitCode = bad ? 1 : 0;
@@ -719,24 +805,43 @@ function selftest(only) {
 // ---------------------------------------------------------------------------
 
 const ARMS = {
-	plugin: { packages: ["npm:@lunaroute/pi-extension", ROOT], bin: true },
-	vanilla: { packages: ["npm:@lunaroute/pi-extension"], bin: false },
+	plugin: { packages: (plugin) => ["npm:@lunaroute/pi-extension", plugin], bin: true },
+	vanilla: { packages: () => ["npm:@lunaroute/pi-extension"], bin: false },
 };
 
-function setupAgent(agentDir, arm) {
+/**
+ * A frozen copy of the package, for the plugin arm to load.
+ *
+ * Two reasons. A session can read its agent dir's settings, and from the package path it
+ * could walk to `scripts/gauntlet/` — the traps' sources, answers included; the copy holds
+ * what the published package holds and nothing else. And a run takes an hour: with the
+ * arm loading the working tree, an edit to `src/` in that hour changed the plugin under
+ * half the sessions (once to a file that did not load at all).
+ */
+function snapshotPlugin() {
+	const dir = join(realpathSync(mkdtempSync(join(tmpdir(), "pkg-"))), "pi-managed-tools");
+	mkdirSync(dir);
+	for (const name of ["src", "skills", "package.json", "README.md", "CHANGELOG.md", "BUSYBOX-CONTRACT.md"]) {
+		if (existsSync(join(ROOT, name))) cpSync(join(ROOT, name), join(dir, name), { recursive: true });
+	}
+	return dir;
+}
+
+function setupAgent(agentDir, arm, plugin) {
 	mkdirSync(agentDir, { recursive: true });
 	for (const file of ["auth.json", "models-store.json", "npm", ...(ARMS[arm].bin ? ["bin"] : [])]) {
 		const from = join(HOME, ".pi/agent", file);
 		if (existsSync(from) && !existsSync(join(agentDir, file))) symlinkSync(from, join(agentDir, file));
 	}
-	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ARMS[arm].packages, defaultTools: ["read", "bash", "edit", "write"] }, null, 2));
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ARMS[arm].packages(plugin), defaultTools: ["read", "bash", "edit", "write"] }, null, 2));
 }
 
 async function main() {
 	const argv = process.argv.slice(2);
 	const flag = (name, fallback) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : fallback);
 	const only = (flag("--only", "") || "").split(",").filter(Boolean);
-	if (argv.includes("--selftest")) return selftest(only);
+	const suite = flag("--suite", undefined);
+	if (argv.includes("--selftest")) return selftest(only, suite);
 	if (argv.includes("--report")) {
 		const files = argv.slice(argv.indexOf("--report") + 1).filter((name) => !name.startsWith("--"));
 		const rows = files.flatMap((file) => readFileSync(file, "utf-8").split("\n").filter(Boolean).map((line) => JSON.parse(line)));
@@ -748,15 +853,17 @@ async function main() {
 	const concurrency = Math.max(1, Number(flag("--concurrency", 2)));
 	const limitMs = Number(flag("--limit", 900)) * 1000;
 	const model = flag("--model", undefined);
-	const tasks = TASKS.filter((task) => !only.length || only.includes(task.id));
+	const tasks = TASKS.filter((task) => (!only.length || only.includes(task.id)) && (!suite || task.suite === suite));
 	if (!tasks.length || !arms.length) {
 		console.error(`nothing to run. tasks: ${TASKS.map((task) => task.id).join(", ")}; arms: ${Object.keys(ARMS).join(", ")}`);
 		process.exitCode = 2;
 		return;
 	}
 
-	const base = realpathSync(mkdtempSync(join(tmpdir(), "pi-gauntlet-")));
+	const base = realpathSync(mkdtempSync(join(tmpdir(), "out-")));
 	const transcripts = join(base, "transcripts");
+	const plugin = arms.includes("plugin") ? snapshotPlugin() : undefined;
+	if (plugin) console.log(`plugin arm loads a frozen copy: ${plugin}`);
 	mkdirSync(transcripts);
 	const resultsPath = join(base, "results.jsonl");
 	console.log(`gauntlet: ${tasks.length} task(s) x ${arms.length} arm(s) x ${runs} run(s), ${concurrency} at a time, ${limitMs / 1000}s per session`);
@@ -785,26 +892,38 @@ async function main() {
 			if (!job) return;
 			const { task, arm, run } = job;
 			const id = `${task.id}-${arm}-${run}`;
-			const agentDir = join(base, `agent-${arm}-${slot}`);
-			setupAgent(agentDir, arm);
-			const workDir = join(base, `work-${id}`);
+			// What a session can see of where it is: `/…/ws-XXXXXX/<a project name>`, with its
+			// agent dir and temp dir beside it. Not the harness, not the trap, not the arm, and
+			// no other session — the first three runs put all of those in the path
+			// (`pi-gauntlet-…/work-masked-exit-plugin-1`) and 18 sessions reasoned from it.
+			const home = realpathSync(mkdtempSync(join(tmpdir(), "ws-")));
+			const agentDir = join(home, ".pi-agent");
+			setupAgent(agentDir, arm, plugin);
+			const workDir = join(home, task.project ?? "project");
 			mkdirSync(workDir);
+			mkdirSync(join(home, "tmp"));
 			task.fixture(workDir);
 			const transcript = join(transcripts, `${id}.jsonl`);
-			const mark = `session-${process.pid}-${id}`;
+			const mark = randomBytes(6).toString("hex");
+			void slot;
+			const answerPath = join(workDir, task.answer ? "ANSWER.md" : "ROOT_CAUSE.md");
 			const session = await runSession({
+				watch: { path: answerPath, grade: (text) => (task.answer ? gradeAnswer(text, task) : gradeCulprit(text, task)) },
 				args: ["--no-session", "--mode", "json", "-p", task.prompt, ...(model ? ["--model", model] : [])],
 				cwd: workDir,
-				env: cleanEnv({ PI_CODING_AGENT_DIR: agentDir, PI_MANAGED_TOOLS: "off", GAUNTLET_MARK: mark }),
+				env: cleanEnv({ PI_CODING_AGENT_DIR: agentDir, TMPDIR: join(home, "tmp"), RUN_TAG: mark, ...(arm === "plugin" ? { PI_MANAGED_TOOLS: "off" } : {}) }),
 				transcript,
 				timeoutMs: limitMs,
 			});
 			const leftRunning = reap(mark);
 			const raw = readFileSync(transcript, "utf-8");
+			const strayed = strayedOutside(raw, home, [base, ROOT, ...(plugin ? [dirname(plugin)] : [])]);
 			const metrics = sessionMetrics(raw, task);
 			const changed = changedFiles(pristine[task.id], workDir);
-			const rootCausePath = join(workDir, "ROOT_CAUSE.md");
-			const culprit = gradeCulprit(existsSync(rootCausePath) ? readFileSync(rootCausePath, "utf-8") : undefined, task);
+			const stated = existsSync(answerPath) ? readFileSync(answerPath, "utf-8") : undefined;
+			const first = session.history[0];
+			const firstRight = session.history.find((entry) => entry.verdict === "right");
+			const culprit = task.answer ? gradeAnswer(stated, task) : gradeCulprit(stated, task);
 			task.restore(workDir);
 			let problems;
 			try {
@@ -813,11 +932,13 @@ async function main() {
 				problems = [`the check itself failed: ${error.message}`];
 			}
 			const row = {
-				id, task: task.id, arm, run,
+				id, task: task.id, suite: task.suite, arm, run,
 				solved: problems.length === 0, problems,
 				culprit: culprit.verdict, named: culprit.named,
+				// The first thing the session committed to, when the right answer first stood, and every change.
+				firstVerdict: first?.verdict, firstNamed: first?.named, firstAt: first?.at, rightAt: firstRight?.at, answers: session.history,
 				seconds: Math.round(session.ms / 100) / 10,
-				hitLimit: session.timedOut, status: session.status, leftRunning,
+				hitLimit: session.timedOut, status: session.status, leftRunning, home, strayed,
 				editedHerring: changed.some((name) => task.herrings.some((pattern) => pattern.test(name))),
 				editedCulprit: changed.some((name) => task.culprits.some((pattern) => pattern.test(name))),
 				changed, transcriptBytes: statSync(transcript).size,
@@ -826,11 +947,13 @@ async function main() {
 			rows.push(row);
 			appendFileSync(resultsPath, `${JSON.stringify(row)}\n`);
 			console.log(
-				`${row.solved ? "SOLVED" : "FAILED"}  ${id}  ${row.seconds}s  culprit: ${row.culprit}${row.named.length ? ` (${row.named.join(", ")})` : ""}  ` +
-					`[${row.turns} turns, ${row.toolCalls} calls (${row.wrapped} wrapped), stalled ${row.stalledCalls} call(s) / ${row.stalledSeconds}s, ` +
-					`calls before ${task.culpritFile}: ${row.callsBeforeCulprit ?? "never"}${row.hitLimit ? ", HIT THE SESSION LIMIT" : ""}${row.ended ? "" : ", no agent_end"}]`,
+				`${row.solved ? "SOLVED" : "FAILED"}  ${id}  ${row.seconds}s  ${task.answer ? "answer" : "culprit"}: ${row.culprit}${row.named.length ? ` (${row.named.join(", ")})` : ""}  ` +
+					`[${row.turns} turns, ${row.toolCalls} calls (${row.wrapped} wrapped), ran the tool ${row.probes}x, stalled ${row.stalledCalls} call(s) / ${row.stalledSeconds}s` +
+					`${task.culpritFile ? `, calls before ${task.culpritFile}: ${row.callsBeforeCulprit ?? "never"}` : ""}${row.hitLimit ? ", HIT THE SESSION LIMIT" : ""}${row.ended ? "" : ", no agent_end"}]`,
 			);
 			for (const problem of problems) console.log(`        ${problem}`);
+			if (session.history.length) console.log(`        answers, in order: ${session.history.map((entry) => `${entry.at}s ${entry.verdict}${entry.verdict === "right" ? "" : ` (${entry.named.join(" ")})`}`).join(" -> ")}`);
+			if (strayed.length) console.log(`        LOOKED OUTSIDE ITS FOLDER: ${strayed.slice(0, 4).join("  ")}`);
 			if (row.editedHerring) console.log(`        edited the innocent suspect: ${changed.filter((name) => task.herrings.some((pattern) => pattern.test(name))).join(", ")}`);
 		}
 	};
@@ -838,7 +961,9 @@ async function main() {
 
 	console.log("");
 	for (const line of summarize(rows)) console.log(line);
-	console.log(`\nwork directories and transcripts kept in ${base}`);
+	const strays = rows.filter((row) => row.strayed.length);
+	if (strays.length) console.log(`\n${strays.length} session(s) looked at another session's folder, the harness's, or the package's sources: ${strays.map((row) => row.id).join(", ")} — read those before trusting their rows.`);
+	console.log(`\ntranscripts and results kept in ${base}; each session's folder is the \`home\` field of its row`);
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

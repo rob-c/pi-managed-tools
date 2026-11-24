@@ -53,6 +53,7 @@ import { arch, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { maskQuotes } from "./guard.ts";
 
 export type ToolId =
 	| "fd"
@@ -885,7 +886,32 @@ async function downloadFile(url: string, dest: string, options: NetworkOptions):
 	const response = await fetchWithRetries(url, {}, { ...options, timeoutMs: DOWNLOAD_TIMEOUT_MS });
 	if (!response.ok) throw new HttpError(response.status, `Download failed with HTTP ${response.status}: ${url}`);
 	if (!response.body) throw new Error(`No response body for ${url}`);
-	await pipeline(Readable.fromWeb(response.body as never), createWriteStream(dest));
+	// The request's own timeout ends when the headers arrive. The body gets a stall
+	// watchdog instead of a total: a big archive on a slow line is fine, DOWNLOAD_TIMEOUT_MS
+	// without a single byte is not — and the caller's cancel reaches the body too.
+	const stall = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const arm = () => {
+		if (timer) clearTimeout(timer);
+		timer = setTimeout(() => stall.abort(new Error(`download stalled: no data for ${DOWNLOAD_TIMEOUT_MS / 1000}s: ${url}`)), DOWNLOAD_TIMEOUT_MS);
+		timer.unref?.();
+	};
+	const onAbort = () => stall.abort(options.signal?.reason ?? new Error("cancelled"));
+	if (options.signal?.aborted) onAbort();
+	else options.signal?.addEventListener("abort", onAbort, { once: true });
+	arm();
+	try {
+		const body = Readable.fromWeb(response.body as never);
+		body.on("data", arm);
+		await pipeline(body, createWriteStream(dest), { signal: stall.signal });
+	} catch (error) {
+		// Say why, not just "aborted".
+		if (stall.signal.aborted && stall.signal.reason instanceof Error) throw stall.signal.reason;
+		throw error;
+	} finally {
+		if (timer) clearTimeout(timer);
+		options.signal?.removeEventListener("abort", onAbort);
+	}
 }
 
 // =============================================================================
@@ -1085,20 +1111,15 @@ function extractZip(archivePath: string, extractDir: string, binDir?: string): v
 			failures.push(failure);
 		}
 		if (binDir) {
-			// Last resort: the multicall binary by absolute path, whose unzip needs no -d
-			// because it extracts into the working directory.
+			// Last resort: the multicall binary by absolute path, straight into the
+			// extract folder (`-d`). It used to extract into the working directory and then
+			// move every entry found there into the extract folder — which is deleted when
+			// the install finishes. On a host with no system unzip and no zip-capable tar,
+			// that moved the user's whole project into it and removed it.
 			const busybox = join(binDir, "busybox");
 			if (existsSync(busybox)) {
-				const failure = runExtraction(busybox, ["unzip", "-q", archivePath], );
-				if (!failure) {
-					// Move the result into place: the applet writes into cwd.
-					for (const entry of readdirSync(process.cwd())) {
-						const from = join(process.cwd(), entry);
-						const to = join(extractDir, entry);
-						if (!existsSync(to) && entry !== archivePath) renameSync(from, to);
-					}
-					return;
-				}
+				const failure = runExtraction(busybox, ["unzip", "-q", "-o", archivePath, "-d", extractDir]);
+				if (!failure) return;
 				failures.push(failure);
 			}
 		}
@@ -1751,7 +1772,13 @@ export function needsUpdate(tool: ManagedTool, installed: string | undefined, la
 	if (!latest) return false;
 	if (!installed) return true;
 	if (tool.legacyVersionPattern?.test(installed)) return true;
-	return compareVersions(installed, latest) < 0;
+	const order = compareVersions(installed, latest);
+	// "Newer than the latest release" cannot be a recorded tag. For a tool whose binary
+	// misreports its version it is that binary's own number, used because the record was
+	// missing (busybox says 1.39.0; its releases are 0.x) — and it compared as up to date for
+	// ever. Unknown is not current: install the release, which records its tag.
+	if (tool.trustTagVersion && order > 0) return true;
+	return order < 0;
 }
 
 /** Whether to look for newer releases now. A missing managed binary always
@@ -1813,9 +1840,14 @@ function escapeRegExp(value: string): string {
  * Replace an absolute host path for a managed tool with its bare name.
  *
  * `/usr/bin/jq -r .a` becomes `jq -r .a`, so the packaged binary runs instead of
- * the host's older build. Only a token in command position is touched (start of
- * string, or after whitespace, `;`, `|`, `&`, `(`), so `echo "/usr/bin/jq"` is
- * left alone, and only names this package manages, so `/usr/bin/tar` is untouched.
+ * the host's older build. Only a path in command position is touched: at the start of a
+ * line, after `;`, `|`, `&` or `(`, or after `sudo`/`time`/`exec`/`nohup`/`xargs`/`env`
+ * and any `NAME=value` words — and only outside quotes, and only names this package manages.
+ *
+ * "After whitespace" used to count as command position, which made every argument one:
+ * `rm -f /usr/local/bin/uv` became `rm -f uv` (a file in the working directory),
+ * `test -x /usr/bin/rg` tested `./rg`, `ls -l /usr/bin/jq` failed, and
+ * `echo 'the host copy is /usr/bin/jq'` printed something else — all without a word.
  */
 export function rewriteToolPaths(
 	command: string,
@@ -1823,15 +1855,24 @@ export function rewriteToolPaths(
 	extraDirs: string[] = [],
 ): { command: string; rewrites: string[] } {
 	const rewrites: string[] = [];
-	let out = command;
+	// Quoted text is blanked (same length), so what is found is where the shell would run it.
+	const masked = maskQuotes(command);
+	const edits: { at: number; length: number; name: string }[] = [];
 	for (const dir of [...HOST_BIN_DIRS, ...extraDirs]) {
-		const pattern = new RegExp(`(^|[\\s;|&(])${escapeRegExp(dir)}/([A-Za-z0-9._+-]+)`, "g");
-		out = out.replace(pattern, (match, lead: string, name: string) => {
-			if (!names.has(name)) return match;
+		const pattern = new RegExp(
+			`(?:^|[;|&(\\n]|\\b(?:then|do|else|sudo|time|exec|nohup|xargs|env)[ \\t])[ \\t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s;|&]*[ \\t]+)*(${escapeRegExp(dir)}/([A-Za-z0-9._+-]+))(?=$|[\\s;|&)<>])`,
+			"g",
+		);
+		for (const match of masked.matchAll(pattern)) {
+			const path = match[1] as string;
+			const name = match[2] as string;
+			if (!names.has(name)) continue;
+			edits.push({ at: match.index + match[0].length - path.length, length: path.length, name });
 			rewrites.push(`${dir}/${name}`);
-			return `${lead}${name}`;
-		});
+		}
 	}
+	let out = command;
+	for (const edit of edits.sort((a, b) => b.at - a.at)) out = out.slice(0, edit.at) + edit.name + out.slice(edit.at + edit.length);
 	return { command: out, rewrites };
 }
 

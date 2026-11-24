@@ -21,6 +21,7 @@ import {
 	formatPeek,
 	formatReplace,
 	formatRun,
+	runViewTruncated,
 	logArgs,
 	peekArgs,
 	replaceOneArgs,
@@ -37,6 +38,7 @@ import {
 	type ReplacePayload,
 	type RunPayload,
 } from "../src/agentops.ts";
+import { stripLivePrelude } from "../src/live.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -61,6 +63,42 @@ function stubBusybox(body: string): string {
 	chmodSync(path, 0o755);
 	return binDir;
 }
+
+describe("what a run result must not pass off as whole", () => {
+	test("a view shorter than its stream is truncated, whatever the applet's flag says", () => {
+		// The applet cuts stdout near 4.5 kB and stderr near 1.5 kB, and leaves the flag false until 12 kB.
+		const text = formatRun({ schema: 1, run: "R81", exit_code: 1, duration_ms: 8, stdout_bytes: 0, stderr_bytes: 2227, view_truncated: false, stderr_view: "Traceback (most recent call last):\n  F" });
+		assert.match(text, /view_truncated=true/);
+		assert.match(text, /\[view truncated, capture is complete: busybox_run run_id=R81/);
+		assert.equal(runViewTruncated({ schema: 1, stdout_bytes: 6, stdout_view: "a\nccc\n", stderr_bytes: 3, stderr_view: "bb\n" }), false);
+		assert.equal(runViewTruncated({ schema: 1, stdout_bytes: 7895, stdout_view: "L1\nL2\n" }), true);
+	});
+
+	test("the flat error shape is a failure, not a run with unknown fields", () => {
+		assert.equal(formatRun({ schema: 1, status: "error", code: "SPAWN_FAILED", message: "No such file or directory" }), "run failed: SPAWN_FAILED: No such file or directory");
+	});
+
+	test("the directory shown is the one the command ran in", () => {
+		assert.match(formatRun({ schema: 1, run: "R1", exit_code: 0, cwd_start: "/somewhere/else" }, { cwd: "/usr" }), /^meta cwd=\/usr\b/m);
+		assert.match(formatRun({ schema: 1, run: "R1", exit_code: 0, cwd_start: "/somewhere/else" }), /^meta cwd=\/somewhere\/else\b/m);
+	});
+
+	test("every line the applet returned is shown, and the continuation hint names a call that works", () => {
+		const content = Array.from({ length: 1000 }, (_, index) => ({ n: index + 1, text: `L${index + 1}` }));
+		const log = formatLog({ schema: 1, stream: "stdout", lines: [[1, 1000]], content, shown_bytes: 4893, truncated: false } as never);
+		assert.match(log, /\n1000 \| L1000$/);
+		const peek = formatPeek({ schema: 1, results: [{ path: "f", status: "ok", lines: [[1, 3]], content: content.slice(0, 3), truncated: true, next: { from_byte: 27 }, shown_bytes: 9 }] } as never);
+		assert.match(peek, /call again with from_byte=27 and without 'lines' or 'around'/);
+	});
+
+	test("the live plumbing is taken back out of a recorded command", () => {
+		const shell = "{ printf '%s\\n' \"$BUSYBOX_RUN_DIR\" >'/tmp/pi-time-live-AbC123/run'; } 2>/dev/null; npm test";
+		assert.equal(stripLivePrelude(`cmd=${shell}\ncwd=/work`), "cmd=npm test\ncwd=/work");
+		const argv = "sh -c { printf '%s\\n' \"$BUSYBOX_RUN_DIR\" >'/tmp/pi-time-live-AbC123/run'; } 2>/dev/null; exec -- \"$@\" sh echo hi there";
+		assert.equal(stripLivePrelude(`cmd=${argv}`), "cmd=echo hi there");
+		assert.equal(stripLivePrelude("cmd=echo plain"), "cmd=echo plain");
+	});
+});
 
 describe("argument builders", () => {
 	test("peek passes only the flags it was given and always asks for json", () => {
@@ -609,17 +647,35 @@ describe("run -x effects on the tool path", () => {
 
 describe("the idle kill's tool-path signature", () => {
 	test("stopped, no exit code, no timeout: the IDLE note and an error result", () => {
-		const text = formatRun({
-			schema: 1,
-			run: "R7",
-			exit_code: -1,
-			timed_out: false,
-			cancelled: false,
-			duration_ms: 2031,
-		});
-		assert.match(text, /IDLE — the silence watchdog killed it/);
+		// The watchdog's signature: SIGTERM, at least the watchdog's time after the start.
+		const text = formatRun(
+			{
+				schema: 1,
+				run: "R7",
+				exit_code: -1,
+				timed_out: false,
+				cancelled: false,
+				duration_ms: 2031,
+				signal: 15,
+				signal_name: "TERM",
+			},
+			{ idleSeconds: 2 },
+		);
+		assert.match(text, /IDLE — the silence watchdog killed it after 2s without output: it printed nothing at all/);
+		// After output, it is not "a hang, not slow work".
+		const quiet = formatRun({ schema: 1, run: "R7", exit_code: -1, duration_ms: 2031, signal: 15, signal_name: "TERM", stdout_bytes: 14, stdout_view: "compiling 1/3\n" }, { idleSeconds: 2 });
+		assert.match(quiet, /IDLE — the silence watchdog killed it after 2s without output \(what is above came before\)/);
+		assert.doesNotMatch(quiet, /nothing at all/);
 		assert.match(text, /It was not waiting on stdin/);
 		assert.doesNotMatch(text, /gets no EOF/);
+		// A crash is not the watchdog: a segfault ten milliseconds in used to be called a hang.
+		for (const [signal, name] of [[11, "SEGV"], [9, "KILL"], [6, "ABRT"]] as const) {
+			const crashed = formatRun({ schema: 1, run: "R9", exit_code: -1, duration_ms: 9, signal, signal_name: name }, { idleSeconds: 120 });
+			assert.match(crashed, new RegExp(`KILLED — the command was ended by SIG${name} after 0\\.0s: a crash or a kill from outside`));
+			assert.doesNotMatch(crashed, /IDLE|hang/);
+		}
+		// Nor is a SIGTERM that came long before the watchdog could have fired.
+		assert.match(formatRun({ schema: 1, run: "R9", exit_code: -1, duration_ms: 300, signal: 15, signal_name: "TERM" }, { idleSeconds: 120 }), /KILLED — the command was ended by SIGTERM/);
 		// A normal exit must not read as an idle kill.
 		const fine = formatRun({ schema: 1, run: "R8", exit_code: 0, duration_ms: 10 });
 		assert.ok(!/IDLE/.test(fine), fine);

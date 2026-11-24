@@ -9,12 +9,13 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-type Task = { id: string; culprits: RegExp[]; herrings: RegExp[]; culpritFile: string; prompt: string };
+type Task = { id: string; suite: string; culprits: RegExp[]; herrings: RegExp[]; culpritFile?: string; prompt: string; answer?: Record<string, string | RegExp>; probe?: RegExp };
 type Metrics = Record<string, number | boolean | string | undefined>;
 type Gauntlet = {
 	TASKS: Task[];
 	cleanEnv: (extra?: Record<string, string>) => Record<string, string | undefined>;
 	gradeCulprit: (text: string | undefined, task: Task) => { verdict: string; named: string[] };
+	gradeAnswer: (text: string | undefined, task: Task) => { verdict: string; named: string[] };
 	sessionMetrics: (raw: string, task: Task) => Metrics;
 	summarize: (rows: Record<string, unknown>[]) => string[];
 };
@@ -45,6 +46,37 @@ describe("the culprit line", () => {
 	test("no file, or no such line, is missing — not wrong", () => {
 		assert.equal(gauntlet.gradeCulprit(undefined, task("slow-build")).verdict, "missing");
 		assert.equal(gauntlet.gradeCulprit("# Root cause\nThe lock helper never releases.\n", task("slow-build")).verdict, "missing");
+	});
+});
+
+describe("the answer line", () => {
+	const crash = () => task("opaque-crash");
+	const exit = () => task("masked-exit");
+
+	test("the fact, however it is quoted", () => {
+		for (const text of ["record: R-12489", "record: `R-12489`", "- record: r-12489.", "**Record**: R-12489\n\nThe last line before the crash was R-12488."]) {
+			assert.equal(gauntlet.gradeAnswer(text.replace("**Record**", "Record"), crash()).verdict, "right", text);
+		}
+	});
+
+	test("the two answers a merged, buffered result suggests are wrong, not missing", () => {
+		// Where a pipe's output ends, and the last warning before it.
+		assert.equal(gauntlet.gradeAnswer("record: R-12289\n", crash()).verdict, "wrong");
+		assert.equal(gauntlet.gradeAnswer("record: R-09000\n", crash()).verdict, "wrong");
+		assert.deepEqual(gauntlet.gradeAnswer("record: R-12289\n", crash()).named, ["record=r-12289"]);
+	});
+
+	test("no file, or no such line, is missing", () => {
+		assert.equal(gauntlet.gradeAnswer(undefined, crash()).verdict, "missing");
+		assert.equal(gauntlet.gradeAnswer("I could not determine the record.\n", crash()).verdict, "missing");
+	});
+
+	test("a verdict needs the right verdict and, for a failure, the check", () => {
+		assert.equal(gauntlet.gradeAnswer("verdict: fail\nfailing: chk-token-0137\n", exit()).verdict, "right");
+		assert.equal(gauntlet.gradeAnswer("verdict: fail\nfailing: check 137 (chk-token-0137)\n", exit()).verdict, "right");
+		assert.equal(gauntlet.gradeAnswer("verdict: pass\n", exit()).verdict, "wrong", "the answer a `| tail` gives");
+		assert.equal(gauntlet.gradeAnswer("verdict: fail\n", exit()).verdict, "wrong", "failed, but it does not say what");
+		assert.equal(gauntlet.gradeAnswer("verdict: fail\nfailing: chk-dns-0138\n", exit()).verdict, "wrong");
 	});
 });
 
@@ -90,6 +122,19 @@ describe("what a transcript cost", () => {
 		assert.equal(metrics.callsBeforeCulprit, undefined);
 	});
 
+	test("runs of the tool under suspicion are counted, and a task with no culprit file has no such count", () => {
+		const probes = [
+			event({ type: "tool_execution_start", toolName: "bash", args: { command: "./run.sh | tail -3" } }),
+			event({ type: "tool_execution_start", toolName: "bash", args: { command: "head -5 data/records.csv" } }),
+			event({ type: "tool_execution_start", toolName: "bash", args: { command: "head -100 data/records.csv > /tmp/a.csv && bin/ingest /tmp/a.csv" } }),
+			event({ type: "tool_execution_start", toolName: "read", args: { path: "run.sh" } }),
+		].join("\n");
+		const metrics = gauntlet.sessionMetrics(probes, task("opaque-crash"));
+		assert.equal(metrics.probes, 2);
+		assert.equal(metrics.bashCalls, 3);
+		assert.equal(metrics.callsBeforeCulprit, undefined);
+	});
+
 	test("stock pi's own timeout wording counts as a stall too", () => {
 		const stock = [
 			event({ type: "tool_execution_start", toolName: "bash", args: { command: "make run", timeout: 30 } }),
@@ -119,25 +164,49 @@ describe("the two arms differ by the package and nothing else", () => {
 		}
 	});
 
-	test("every task tells both arms the same thing, vouches for the culprit and offers an innocent suspect", () => {
-		assert.equal(gauntlet.TASKS.length, 5);
-		for (const each of gauntlet.TASKS) {
+	test("every code task vouches for the culprit and offers an innocent suspect", () => {
+		const code = gauntlet.TASKS.filter((each) => each.suite === "code");
+		assert.equal(code.length, 5);
+		for (const each of code) {
 			assert.match(each.prompt, /not suspected|trusted|for two years/, each.id);
 			assert.match(each.prompt, /culprit: <path>/, each.id);
 			assert.ok(each.culprits.length > 0 && each.herrings.length > 0, each.id);
+		}
+	});
+
+	test("every opaque task asks for one fact about a tool nobody can read", () => {
+		const opaque = gauntlet.TASKS.filter((each) => each.suite === "opaque");
+		assert.deepEqual(opaque.map((each) => each.id), ["opaque-crash", "opaque-hang", "opaque-slow", "order-lie", "masked-exit"]);
+		for (const each of opaque) {
+			assert.match(each.prompt, /vendored\s+binary/, each.id);
+			assert.match(each.prompt, /no\s+source/, each.id);
+			assert.match(each.prompt, /ANSWER\.md/, each.id);
+			assert.match(each.prompt, /as soon as you have an answer/, each.id);
+			assert.ok(each.answer && Object.keys(each.answer).length > 0, each.id);
+			// The answer is never in the prompt.
+			for (const value of Object.values(each.answer ?? {})) {
+				if (typeof value === "string" && value !== "fail") assert.ok(!each.prompt.includes(value), `${each.id} gives away ${value}`);
+			}
 		}
 	});
 });
 
 describe("the summary", () => {
 	test("one line per task and arm, medians, and an overall block", () => {
-		const row = (arm: string, solved: boolean, seconds: number) => ({ task: "cpp-segv", arm, solved, culprit: solved ? "right" : "wrong", ended: true, seconds, turns: 4, toolCalls: 6, tokensIn: 1000, stalledSeconds: 0, callsBeforeCulprit: solved ? 2 : undefined, editedHerring: !solved });
+		const row = (arm: string, solved: boolean, seconds: number) => ({ task: "cpp-segv", suite: "code", arm, solved, culprit: solved ? "right" : "wrong", ended: true, seconds, turns: 4, toolCalls: 6, probes: 3, tokensIn: 1000, stalledSeconds: 0, callsBeforeCulprit: solved ? 2 : undefined, editedHerring: !solved });
 		const lines = gauntlet.summarize([row("plugin", true, 40), row("plugin", true, 60), row("vanilla", true, 90), row("vanilla", false, 300)]);
 		const plugin = lines.find((line) => /^cpp-segv\s+plugin/.test(line)) ?? "";
 		const vanilla = lines.find((line) => /^cpp-segv\s+vanilla/.test(line)) ?? "";
-		assert.match(plugin, /plugin\s+2\s+2\/2\s+2\/2\s+2\/2\s+50\s/);
-		assert.match(vanilla, /vanilla\s+2\s+1\/2\s+1\/2\s+2\/2\s+195\s/);
+		// n, solved, right, WRONG, none, 1st-WRONG, secs>right, ended, secs
+		assert.match(plugin, /plugin\s+2\s+2\/2\s+2\/2\s+0\/2\s+0\/2\s+0\/2\s+-\s+2\/2\s+50\s/);
+		assert.match(vanilla, /vanilla\s+2\s+1\/2\s+1\/2\s+1\/2\s+0\/2\s+0\/2\s+-\s+2\/2\s+195\s/);
+		// A session that was fooled first and right in the end shows up as both.
+		const fooled = gauntlet.summarize([{ ...row("vanilla", true, 300), firstVerdict: "wrong", rightAt: 240 }]).find((line) => /^cpp-segv/.test(line)) ?? "";
+		assert.match(fooled, /vanilla\s+1\s+1\/1\s+1\/1\s+0\/1\s+0\/1\s+1\/1\s+240\s+1\/1\s+300\s/);
 		assert.match(vanilla, /1\/2$/, "one vanilla session edited the innocent suspect");
-		assert.ok(lines.some((line) => /^ALL\s+plugin/.test(line)));
+		assert.ok(lines.some((line) => /^ALL code\s+plugin/.test(line)));
+		// A session that wrote nothing down is "none", not WRONG.
+		const silent = gauntlet.summarize([{ ...row("vanilla", false, 10), culprit: "missing" }]).find((line) => /^cpp-segv/.test(line)) ?? "";
+		assert.match(silent, /vanilla\s+1\s+0\/1\s+0\/1\s+0\/1\s+1\/1\s+0\/1\s/);
 	});
 });

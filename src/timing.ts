@@ -30,6 +30,8 @@ export interface TimelineSample {
 	us: number;
 	stream: "out" | "err";
 	text: string;
+	/** The first line after the view's omission marker: the lines before it are not shown. */
+	afterCut?: boolean;
 }
 
 /**
@@ -55,14 +57,17 @@ const RUN_HEADER = /^run=R\d+ .*duration_ms=(\d+)/;
 export function parseTimeline(text: string): TimelineSample[] {
 	const samples: TimelineSample[] = [];
 	let previous = 0;
+	let cut = false;
 	for (const line of text.split("\n")) {
+		if (OMISSION_MARKER.test(line)) cut = true;
 		const match = TIMELINE_LINE.exec(line);
 		if (!match) continue;
 		// Every width lands in microseconds, so durations stay one unit everywhere. Padded
 		// to nine first: a shortened `.225` is 225 000 us, not 225.
 		const us = match[3] === "=" ? previous : Number(match[1]) * 1_000_000 + Number((match[2] as string).padEnd(9, "0")) / 1000;
 		previous = us;
-		samples.push({ us, stream: match[4] as "out" | "err", text: match[5] as string });
+		samples.push({ us, stream: match[4] as "out" | "err", text: match[5] as string, ...(cut ? { afterCut: true } : {}) });
+		cut = false;
 	}
 	return samples;
 }
@@ -124,11 +129,17 @@ export interface RunHeader {
  * own output has not timed out.
  */
 export function parseHeader(text: string): RunHeader | undefined {
-	const header = /^run=(R\d+) .*$/m.exec(text);
+	// The first line, and only there: `run` prints it before anything of the command's. A
+	// command that prints such a line itself (a saved result, a note quoting one) used to be
+	// taken for a run, and got that old run's TIMEOUT notice and truncation hint.
+	const header = /^run=(R\d+) exit_code=[^\n]*/.exec(text);
 	if (!header) return undefined;
 	const field = (name: string) => new RegExp(` ${name}=(\\S+)`).exec(header[0])?.[1];
 	const number = (value: string | undefined) => (value !== undefined && /^-?\d+$/.test(value) ? Number(value) : undefined);
-	const counts = /^timeline_lines=(\d+) shown=(\d+) truncated=(true|false)/m.exec(text);
+	// The counts are the second line, when the view is a timeline; a later line that
+	// merely looks like them is the command's own output.
+	const counts = /^timeline_lines=(\d+) shown=(\d+) truncated=(true|false)/.exec(text.slice(header[0].length + 1));
+	const hasCounts = counts !== null;
 	return {
 		runId: header[1] as string,
 		exitCode: number(field("exit_code")),
@@ -138,7 +149,7 @@ export function parseHeader(text: string): RunHeader | undefined {
 		durationMs: number(field("duration_ms")),
 		linesTotal: counts ? Number(counts[1]) : undefined,
 		linesShown: counts ? Number(counts[2]) : undefined,
-		truncated: counts ? counts[3] === "true" : /^(?:captured_bytes=.*view_truncated=true)/m.test(text),
+		truncated: hasCounts ? counts[3] === "true" : /^(?:captured_bytes=[^\n]*view_truncated=true)/.test(text.slice(header[0].length + 1)),
 	};
 }
 
@@ -167,9 +178,12 @@ export function summarizeTiming(
 	durationMs?: number,
 	options: { minDurationMs?: number; minGapUs?: number } = {},
 ): string | undefined {
-	if (samples.length < 2) return undefined;
 	const minDurationMs = options.minDurationMs ?? 1_000;
 	const minGapUs = options.minGapUs ?? 1_000_000;
+	if (samples.length === 0) return undefined;
+	// One line is not a shape — unless the run then sat silent: `echo started; sleep 5` used
+	// to say nothing about the five seconds.
+	if (samples.length === 1 && (durationMs ?? 0) * 1_000 - (samples[0] as TimelineSample).us < minGapUs) return undefined;
 
 	const first = samples[0] as TimelineSample;
 	const last = samples[samples.length - 1] as TimelineSample;
@@ -181,6 +195,7 @@ export function summarizeTiming(
 	for (let i = 1; i < samples.length; i++) {
 		const previous = samples[i - 1] as TimelineSample;
 		const current = samples[i] as TimelineSample;
+		if (current.afterCut) continue;
 		const delta = current.us - previous.us;
 		if (delta > gapUs) {
 			gapUs = delta;
@@ -193,21 +208,15 @@ export function summarizeTiming(
 
 	const parts = [
 		`${seconds(totalUs)} total`,
-		`${samples.length} lines`,
+		samples.some((sample) => sample.afterCut) ? `${samples.length} lines shown` : `${samples.length} line${samples.length === 1 ? "" : "s"}`,
 		`output from ${seconds(first.us)}`,
 	];
 	if (samples.some((sample) => sample.stream === "err")) {
 		const firstErr = samples.find((sample) => sample.stream === "err") as TimelineSample;
 		parts.push(`stderr from ${seconds(firstErr.us)}`);
 	}
-	if (gapUs >= minGapUs) {
-		const endsWithGap = totalUs - last.us >= minGapUs;
-		parts.push(
-			endsWithGap
-				? `silent ${seconds(totalUs - last.us)} after the last line (${seconds(last.us)} → ${seconds(totalUs)})`
-				: `longest pause ${seconds(gapUs)} (${seconds(gapFrom)} → ${seconds(gapFrom + gapUs)})`,
-		);
-	}
+	if (gapUs >= minGapUs) parts.push(`longest pause ${seconds(gapUs)} (${seconds(gapFrom)} → ${seconds(gapFrom + gapUs)})`);
+	if (totalUs - last.us >= minGapUs) parts.push(`silent ${seconds(totalUs - last.us)} after the last line (${seconds(last.us)} → ${seconds(totalUs)})`);
 	if (gaps > 1) parts.push(`${gaps} pauses over ${seconds(minGapUs)}`);
 	return `timing: ${parts.join(", ")}`;
 }
@@ -259,7 +268,7 @@ export function truncationHint(text: string, options: { stderrTotal?: number } =
 				? "it may hold stderr lines this view does not show"
 				: hidden === 0
 					? "none of them on stderr"
-					: `${hidden} of them on stderr (\`busybox log ${runId} --stream stderr\` shows those alone)`;
+					: `${hidden} of them on stderr (\`busybox log ${runId} --stream stderr --lines 1:${Math.max(1, options.stderrTotal ?? hidden)}\` shows stderr alone)`;
 		return `truncated: ${scale} — the first ${head} and the last ${count - head}. Lines ${from}-${to} are omitted, ${errors}. The capture is complete: read part of the gap with busybox log ${runId} --stream timeline --lines ${from}:${Math.min(to, from + 39)}, or find a literal anywhere in it with busybox log ${runId} --match STR.`;
 	}
 	// An older build's view keeps the head only, so the useful thing to name is the tail:
@@ -280,7 +289,7 @@ const OMISSION_MARKER = /^\.\.\. \[timeline truncated: \d+ of \d+ lines shown \(
  * narrow the command. So the result says plainly what happened, what the statuses mean, and
  * what to do next — including that the kill was deliberate.
  */
-export function describeTimeout(options: { seconds?: number; runId?: string } = {}): string {
+export function describeTimeout(options: { seconds?: number; runId?: string; param?: string } = {}): string {
 	const budget = options.seconds ? `the ${options.seconds}s deadline` : "its deadline";
 	const lines = [
 		`TIMEOUT — not a failure of the command: it was still running when ${budget} fired, so it was killed.`,
@@ -292,19 +301,25 @@ export function describeTimeout(options: { seconds?: number; runId?: string } = 
 		);
 	}
 	lines.push(
-		"Recovery: raise `timeout` on this call (seconds) if the work is genuinely long, narrow the command, or run it in the background and poll with `waitfor`.",
+		`Recovery: raise \`${options.param ?? "timeout"}\` on this call (seconds) if the work is genuinely long, narrow the command, or run it in the background and poll with \`waitfor\`.`,
 	);
 	return lines.join("\n");
 }
 
 /** The sentence for an idle kill: a hang, not slow work, and not a timeout either. */
-export function describeIdle(options: { seconds?: number; runId?: string } = {}): string {
+export function describeIdle(options: { seconds?: number; runId?: string; linesTotal?: number } = {}): string {
 	const budget = options.seconds ? `the ${options.seconds}s silence watchdog` : "the silence watchdog";
+	// "No output at all … a hang" is only true of a run that printed nothing. After
+	// `compiling 2/3` and then silence, it may be a hang or a step that works quietly.
+	const what =
+		options.linesTotal === undefined || options.linesTotal === 0
+			? "killed it for producing no output at all. This was a hang, not slow work."
+			: `killed it after ${options.seconds ? `${options.seconds}s` : "that long"} with no new output (what is above came before). A hang, or a step that works silently for longer than that: give it a longer \`timeout\` only if the last line says it was still working.`;
 	const lines = [
-		`IDLE — not a failure of the command and not a timeout: ${budget} killed it for producing no output at all. This was a hang, not slow work.`,
+		`IDLE — not a failure of the command and not a timeout: ${budget} ${what}`,
 		"It was not waiting on stdin: stdin is empty here and a read returns end-of-file at once. Check what else it waited on: a socket, a lock, a child process that never exits.",
 	];
-	if (options.runId) lines.push(`The partial capture is complete: busybox log ${options.runId} reads it again.`);
+	if (options.runId) lines.push(`The partial capture is complete: busybox log ${options.runId} --stream timeline --lines 1:40 reads it again.`);
 	return lines.join("\n");
 }
 
@@ -312,7 +327,7 @@ export function describeIdle(options: { seconds?: number; runId?: string } = {})
 export function describeCancellation(runId?: string): string {
 	const lines = [
 		"CANCELLED — the command was stopped on request (interrupt or abort), not because it failed.",
-		"The capture so far is complete" + (runId ? `: busybox log ${runId} reads it again.` : "."),
+		"The capture so far is complete" + (runId ? `: busybox log ${runId} --stream timeline --lines 1:40 reads it again.` : "."),
 	];
 	return lines.join("\n");
 }
@@ -338,7 +353,7 @@ export function outcomeNotice(text: string, seconds?: number, idleSeconds?: numb
 		// The hang signature: no output at all until the silence watchdog fired. Same
 		// budget honesty as the deadline notice, against the idle number.
 		const budget = parseBudgetFromDuration(text, idleSeconds);
-		return describeIdle({ seconds: budget, runId: header.runId });
+		return describeIdle({ seconds: budget, runId: header.runId, linesTotal: header.linesTotal });
 	}
 	if (header.cancelled) return describeCancellation(header.runId);
 	// No deadline, no silence, no request — and still no status: the shell was ended by a

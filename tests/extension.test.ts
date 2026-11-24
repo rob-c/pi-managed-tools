@@ -336,7 +336,8 @@ describe("environment integration", () => {
 		assert.match(first[2] ?? "", /busybox sh -c/);
 		// The timeline is now the shape of every bash result, so it is stated up front.
 		assert.match(first[3] ?? "", /timeline/);
-		assert.match(first[3] ?? "", /command `|with `command`/);
+		// The escape is not put in front of the model every turn: advertised, it was taken.
+		assert.doesNotMatch(first.join("\n"), /pitime-raw|`command `|with `command`/);
 		// Two facts about the shell, verified against the real harness: cwd resets per
 		// call, and stdin is empty — pi starts every command with it closed, so a read is
 		// end-of-file at once and a prompt takes its default instead of waiting.
@@ -951,8 +952,9 @@ describe("the timeline wrapper on every bash call", () => {
 
 		const rawDir = join(temp, "agent-wrap-raw");
 		seedBusybox(rawDir);
-		// Byte-exact output matters for JSON, checksums and anything a prefix corrupts.
-		assert.equal(wrapOne(rawDir, "command jq -r .a f.json"), "command jq -r .a f.json");
+		// One result, unwrapped, on request — and `command` is no longer such a request.
+		assert.equal(wrapOne(rawDir, "jq -r .a f.json # pitime-raw"), "jq -r .a f.json # pitime-raw");
+		assert.match(wrapOne(rawDir, "command jq -r .a f.json"), /busybox' run .* -c '.*command jq -r \.a f\.json'$/);
 	});
 
 	test("two passes over one event cannot nest two timelines", onlyOnPosix, () => {

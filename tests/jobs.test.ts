@@ -223,6 +223,21 @@ describe("waiting for a literal", () => {
 		assert.equal(watchLiteral("").feed("out", "anything"), false);
 	});
 
+	test("a line that straddles the previous result is matched, and needs one new character", () => {
+		// `start` returned "listen"; "ing on :3000" arrives later.
+		const straddling = watchLiteral("listening on", { out: "…\nlisten" });
+		assert.equal(straddling.feed("out", "ing on :3000\n"), true);
+		// What was already returned is not matched again by itself.
+		const stale = watchLiteral("ready", { out: "server ready" });
+		assert.equal(stale.seen, false);
+		assert.equal(stale.feed("out", "\nnext line\n"), false);
+		// The seed is per stream: stdout's tail does not complete a match on stderr.
+		const other = watchLiteral("listening on", { out: "listen" });
+		assert.equal(other.feed("err", "ing on :3000\n"), false);
+		// A one-character literal keeps nothing.
+		assert.equal(watchLiteral("$", { out: "$" }).feed("out", "x"), false);
+	});
+
 	test("the result says which of the four things happened", () => {
 		const options = { literal: "listening on", waitS: 5 };
 		assert.equal(describeWaitOutcome({ kind: "matched", ms: 1234 }, options), "wait_for: `listening on` appeared after 1.2s.");
@@ -285,6 +300,15 @@ describe("how a job ended", () => {
 
 	test("its own exit code, whatever it is", () => {
 		assert.deepEqual(describeEnding({ ...base, meta: parseMeta(meta({ exit_code: 0 })) }), { kind: "exited", text: "exited with code 0", exitCode: 0 });
+		// The limit enforced from this module: `run` records a cancellation, or nothing if it
+		// had to be killed. Either way it is the limit, and a later `stop` does not rename it.
+		for (const recorded of [parseMeta(meta({ exit_code: -1, cancelled: 1 })), undefined]) {
+			const ended = describeEnding({ ...base, meta: recorded, limitReached: true, wrapperSignal: recorded ? null : "SIGKILL" });
+			assert.equal(ended.kind, "runtime-limit");
+			assert.match(ended.text, /killed at the runtime limit \(max_runtime_s=\d+\)/);
+			assert.equal(ended.note, "the limit, not a failure of the command");
+		}
+		assert.equal(describeEnding({ ...base, meta: parseMeta(meta({ exit_code: -1, cancelled: 1 })), limitReached: true, stopRequested: true }).kind, "stopped");
 		assert.deepEqual(describeEnding({ ...base, meta: parseMeta(meta({ exit_code: 3 })) }), { kind: "exited", text: "exited with code 3", exitCode: 3 });
 		assert.deepEqual(describeEnding({ ...base, meta: parseMeta(meta({ exit_code: -1, signal: 9 })) }), { kind: "signalled", text: "killed by SIGKILL" });
 		assert.equal(describeEnding({ ...base, meta: parseMeta(meta({ exit_code: -1, signal: 31 })) }).text, "killed by signal 31");
@@ -361,15 +385,20 @@ describe("starting, and refusing to", () => {
 			"--pty-split",
 			"--dir",
 			"/tmp/pi-job-x",
+			// `run`'s own deadline is a backstop, later than the limit this module enforces.
 			"--timeout",
-			"3600",
+			"3615",
+			// Stated, so the module knows the number past which a stream is no longer captured.
+			"--capture-limit",
+			"67108864",
 			"--",
 			"/bin/bash",
 			"-c",
-			"npm run dev",
+			// stdin from /dev/null: under the split pty only the first read would be at end-of-file.
+			"exec </dev/null; npm run dev",
 		]);
 		const withCwd = jobArgs({ root: "/r", shell: "ls", cwd: "/work dir", maxRuntimeS: 60 });
-		assert.deepEqual(withCwd.slice(withCwd.indexOf("--timeout"), withCwd.indexOf("--")), ["--timeout", "60", "--cwd", "/work dir"]);
+		assert.deepEqual(withCwd.slice(withCwd.indexOf("--timeout"), withCwd.indexOf("--")), ["--timeout", "75", "--capture-limit", "67108864", "--cwd", "/work dir"]);
 	});
 
 	test("a ninth job is refused, and the refusal names list and stop", () => {

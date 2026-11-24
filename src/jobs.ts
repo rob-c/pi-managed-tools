@@ -64,6 +64,9 @@ export const DEFAULT_START_WAIT_SECONDS = 5;
 export const DEFAULT_MAX_RUNTIME_SECONDS = 3600;
 /** How long `stop` gives `run` to end the command itself before the fallback. */
 export const STOP_GRACE_MS = 5_000;
+
+/** How long `run` is given to end the command's group by itself: its SIGTERM, its 2 s grace, its SIGKILL. */
+const RUN_GRACE_MS = 3_000;
 /** Output nobody has asked for yet is kept in memory up to this size; the files keep all of it. */
 export const UNREAD_LIMIT_BYTES = 1024 * 1024;
 /** How often a job's capture files are read, in ms: the granularity of the order between streams. */
@@ -241,15 +244,20 @@ export interface LiteralWatch {
  * than the literal is long — which is exactly enough to find a match across the join,
  * and the two streams are kept apart: a match is never made of both.
  */
-export function watchLiteral(literal: string): LiteralWatch {
-	const carry: Record<StreamName, string> = { out: "", err: "" };
+export function watchLiteral(literal: string, seed: Partial<Record<StreamName, string>> = {}): LiteralWatch {
+	// `seed` is how each stream's already-returned output ended. A line can straddle two
+	// results (`listen` returned by start, `ing on :3000` arriving later), and a watch that
+	// began empty would never see `listening on`. Only the last length-1 characters are
+	// kept, so a match still needs at least one character that is new.
+	const keep = (text: string) => (literal.length > 1 ? text.slice(-(literal.length - 1)) : "");
+	const carry: Record<StreamName, string> = { out: keep(seed.out ?? ""), err: keep(seed.err ?? "") };
 	let isSeen = false;
 	return {
 		feed(stream, text) {
 			if (isSeen || literal === "") return isSeen;
 			const hay = carry[stream] + text;
 			if (hay.includes(literal)) isSeen = true;
-			else carry[stream] = literal.length > 1 ? hay.slice(-(literal.length - 1)) : "";
+			else carry[stream] = keep(hay);
 			return isSeen;
 		},
 		get seen() {
@@ -339,9 +347,20 @@ export function describeEnding(options: {
 	wrapperCode?: number | null;
 	wrapperSignal?: string | null;
 	spawnError?: string;
+	/** This module ended the job at `max_runtime_s` itself (see `endAtLimit`). */
+	limitReached?: boolean;
 }): Ending {
 	const { meta } = options;
 	if (options.spawnError !== undefined) return { kind: "not-started", text: "could not be started", note: options.spawnError };
+	// Before anything read from `meta`: when the limit is enforced from here, `run` records
+	// a cancellation (it was signalled), or nothing at all if it had to be killed.
+	if (options.limitReached && !options.stopRequested) {
+		return {
+			kind: "runtime-limit",
+			text: `killed at the runtime limit (max_runtime_s=${options.maxRuntimeS})`,
+			note: "the limit, not a failure of the command",
+		};
+	}
 	if (!options.started && !options.stopRequested) {
 		return {
 			kind: "not-started",
@@ -378,6 +397,27 @@ export function describeEnding(options: {
 	return { kind: "unknown", text: "ended with an unknown status" };
 }
 
+/**
+ * How much of each stream `run` keeps. Its own default, passed explicitly so that this
+ * module knows the number: past it `run` stops writing the file, and a job that only
+ * follows the file would go on saying "no new output" about a stream that is still talking.
+ */
+export const CAPTURE_LIMIT_BYTES = 64 * 1024 * 1024;
+
+/** Seconds past `max_runtime_s` at which `run`'s own deadline would fire: a backstop only. */
+export const LIMIT_BACKSTOP_SECONDS = 15;
+
+/**
+ * Put in front of a job's command: stdin from /dev/null.
+ *
+ * Under `--pty-split` the command's stdin is the terminal, and `run` ends it by sending
+ * one end-of-file character. That ends one read. Measured: `cat; echo first; cat; echo
+ * second` printed `first` and then sat on the second `cat` until the runtime limit — and a
+ * job has no silence watchdog. With stdin redirected, every read is at end-of-file, which
+ * is what "the job's stdin is empty" promises. stdout stays the terminal.
+ */
+export const EMPTY_STDIN = "exec </dev/null; ";
+
 /** The argv of the `run` that carries a job. */
 export function jobArgs(options: { root: string; shell: string; cwd?: string; maxRuntimeS: number }): string[] {
 	return [
@@ -387,13 +427,17 @@ export function jobArgs(options: { root: string; shell: string; cwd?: string; ma
 		"--pty-split",
 		"--dir",
 		options.root,
+		// The limit is enforced by `endAtLimit`, which can also end what `run` cannot: a
+		// descendant that left the command's process group. `run`'s own deadline stays, later.
 		"--timeout",
-		String(options.maxRuntimeS),
+		String(options.maxRuntimeS + LIMIT_BACKSTOP_SECONDS),
+		"--capture-limit",
+		String(CAPTURE_LIMIT_BYTES),
 		...(options.cwd ? ["--cwd", options.cwd] : []),
 		"--",
 		"/bin/bash",
 		"-c",
-		options.shell,
+		EMPTY_STDIN + options.shell,
 	];
 }
 
@@ -506,6 +550,8 @@ interface StreamFollower {
 	poll(): void;
 	started(): boolean;
 	runDir(): string | undefined;
+	/** The capture files that have reached `CAPTURE_LIMIT_BYTES`: nothing later is in them. */
+	full(): string[];
 	close(): void;
 }
 
@@ -558,6 +604,7 @@ function followStreams(root: string, onData: (stream: StreamName, data: Buffer) 
 		},
 		started: () => runDir !== undefined,
 		runDir: () => runDir,
+		full: () => streams.filter((stream) => stream.offset >= CAPTURE_LIMIT_BYTES).map((stream) => stream.file),
 		close() {
 			for (const stream of streams) {
 				if (stream.fd === undefined) continue;
@@ -590,6 +637,15 @@ interface Job {
 	isStopRequested: boolean;
 	/** The final output and the ending have been returned once. */
 	isReported: boolean;
+	/** A result has told the model the capture files stay until `stop` or the session ends. */
+	isCapturePromised: boolean;
+	/** This module ended the job at its runtime limit. */
+	isLimitReached: boolean;
+	limitTimer: ReturnType<typeof setTimeout> | undefined;
+	/** How each stream's already-returned output ended, for a `wait_for` that straddles two results. */
+	returnedTail: Record<StreamName, string>;
+	/** Some output was not valid UTF-8: what is shown stands for those bytes, and counts are of the text. */
+	hasUndecodable: boolean;
 }
 
 /** Every job of this process, by id. Ended ones stay until they are forgotten. */
@@ -634,6 +690,8 @@ function finishJob(job: Job, exit: { code?: number | null; signal?: string | nul
 	if (job.ending !== undefined) return;
 	if (job.timer) clearInterval(job.timer);
 	job.timer = undefined;
+	if (job.limitTimer) clearTimeout(job.limitTimer);
+	job.limitTimer = undefined;
 	job.endedAt = Date.now();
 	// The files are complete now: one last read, and whatever half a character was held back.
 	pollJob(job);
@@ -659,11 +717,13 @@ function finishJob(job: Job, exit: { code?: number | null; signal?: string | nul
 		wrapperCode: exit.code,
 		wrapperSignal: exit.signal,
 		spawnError: exit.spawnError,
+		limitReached: job.isLimitReached,
 	});
 }
 
 function deliver(job: Job, stream: StreamName, text: string): void {
 	if (text === "") return;
+	if (!job.hasUndecodable && text.includes("\uFFFD")) job.hasUndecodable = true;
 	job.unread.push(stream, text);
 	for (const watch of job.watchers) watch.feed(stream, text);
 }
@@ -699,6 +759,11 @@ function startJob(options: { binary: string; shell: string; cwd?: string; maxRun
 		timer: undefined,
 		isStopRequested: false,
 		isReported: false,
+		isCapturePromised: false,
+		isLimitReached: false,
+		limitTimer: undefined,
+		returnedTail: { out: "", err: "" },
+		hasUndecodable: false,
 	};
 	child.once("error", (error) => finishJob(job, { spawnError: error.message }));
 	child.once("exit", (code, signal) => finishJob(job, { code, signal }));
@@ -706,17 +771,29 @@ function startJob(options: { binary: string; shell: string; cwd?: string; maxRun
 	// interval, and keeps a chatty job's backlog from being read in one go.
 	job.timer = setInterval(() => pollJob(job), POLL_MS);
 	job.timer.unref();
+	job.limitTimer = setTimeout(() => void endAtLimit(job), options.maxRuntimeS * 1000);
+	job.limitTimer.unref();
 	jobs.set(job.id, job);
 	forgetOldJobs();
 	return job;
 }
 
+/**
+ * Drop the oldest ended jobs once there are many.
+ *
+ * Reported ones first. A job whose ending was never returned is the only record of how
+ * it ended — `start`, 24 more starts, then `status J2` used to answer "no job J2" with its
+ * exit code and last output gone — so those go only when there are four times as many.
+ */
 function forgetOldJobs(): void {
-	for (const job of [...jobs.values()]) {
-		if (jobs.size <= REMEMBERED_JOBS) return;
-		if (job.ending === undefined) continue;
-		removeRoot(job);
-		jobs.delete(job.id);
+	for (const mustBeReported of [true, false]) {
+		const limit = mustBeReported ? REMEMBERED_JOBS : REMEMBERED_JOBS * 4;
+		for (const job of [...jobs.values()]) {
+			if (jobs.size <= limit) break;
+			if (job.ending === undefined || (mustBeReported && !job.isReported)) continue;
+			removeRoot(job);
+			jobs.delete(job.id);
+		}
 	}
 }
 
@@ -739,7 +816,7 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
  */
 async function waitOnJob(job: Job, options: { literal?: string; waitMs: number; signal?: AbortSignal }): Promise<WaitOutcome> {
 	const from = Date.now();
-	const watch = options.literal !== undefined ? watchLiteral(options.literal) : undefined;
+	const watch = options.literal !== undefined ? watchLiteral(options.literal, job.returnedTail) : undefined;
 	if (watch) {
 		// What has arrived and not been returned yet counts: it is new to the model.
 		for (const segment of job.unread.peek()) watch.feed(segment.stream, segment.text);
@@ -775,17 +852,37 @@ function childPids(pid: number): number[] {
 }
 
 /**
- * The fallback when `run` did not end the command itself: SIGKILL, to the command's
- * process group first (it would outlive a killed wrapper if it ignores the hangup) and
- * then to the detached wrapper's.
+ * Every process below `pid`, however deep, as it stands now.
+ *
+ * Taken *before* a job is signalled. `run` ends the command's process group, and a
+ * descendant that left that group (a launcher's `spawn(…, { detached: true })`, as browser
+ * and dev-server launchers do) is not in it: once its parent is gone it belongs to pid 1,
+ * nothing can find it from the wrapper any more, and it still holds the output pipes — so
+ * `run` waits on it for ever. Measured: `max_runtime_s=2` and the job still "running" at
+ * 6 s; `stop` reporting "stopped" with the process alive under pid 1.
  */
-function killHard(job: Job): void {
+function descendants(pid: number | undefined, depth = 0): number[] {
+	if (pid === undefined || depth > 12) return [];
+	return childPids(pid).flatMap((child) => [child, ...descendants(child, depth + 1)]);
+}
+
+/** SIGKILL to each of `pids` and to the group it leads, deepest first. */
+function killAll(pids: readonly number[]): void {
+	for (const pid of [...pids].reverse()) {
+		send(-pid, "SIGKILL");
+		send(pid, "SIGKILL");
+	}
+}
+
+/**
+ * The fallback when `run` did not end the command itself: SIGKILL to everything that was
+ * below the wrapper when the stop began, then to the detached wrapper's own group.
+ */
+function killHard(job: Job, tree: readonly number[]): void {
 	const pid = job.child.pid;
 	if (pid === undefined) return;
-	for (const child of childPids(pid)) {
-		send(-child, "SIGKILL");
-		send(child, "SIGKILL");
-	}
+	killAll(tree);
+	killAll(descendants(pid));
 	send(-pid, "SIGKILL");
 	send(pid, "SIGKILL");
 }
@@ -803,13 +900,42 @@ async function waitForEnd(job: Job, ms: number, signal?: AbortSignal): Promise<v
 async function stopJob(job: Job, options: { graceMs?: number; signal?: AbortSignal } = {}): Promise<void> {
 	if (job.ending !== undefined) return;
 	job.isStopRequested = true;
+	await endJob(job, options);
+}
+
+/**
+ * End a running job, for `stop` and for the runtime limit alike.
+ *
+ * `run` is given `RUN_GRACE_MS` to end the command's group on its own — long enough for its
+ * SIGTERM, its two-second grace and its SIGKILL. If the wrapper is still there after that,
+ * something outside the group is holding it, and everything that was below it is killed.
+ * What was below it is killed in any case once it has gone: a detached descendant that held
+ * no pipe lets `run` finish and would otherwise simply be left running behind a "stopped".
+ */
+async function endJob(job: Job, options: { graceMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+	const tree = descendants(job.child.pid);
 	send(job.child.pid, "SIGTERM");
-	await waitForEnd(job, options.graceMs ?? STOP_GRACE_MS, options.signal);
-	if (job.ending !== undefined) return;
-	killHard(job);
-	await waitForEnd(job, 1_000);
+	await waitForEnd(job, Math.min(options.graceMs ?? STOP_GRACE_MS, RUN_GRACE_MS), options.signal);
+	if (job.ending === undefined) {
+		killAll(tree);
+		// With the holders gone `run` reads end-of-file and records what it did.
+		await waitForEnd(job, options.graceMs ?? STOP_GRACE_MS, options.signal);
+	}
+	if (job.ending === undefined) {
+		killHard(job, tree);
+		await waitForEnd(job, 1_000);
+	} else {
+		killAll(tree);
+	}
 	// Not even SIGKILL was confirmed: say so rather than wait for ever.
 	if (job.ending === undefined) finishJob(job, { signal: "SIGKILL" });
+}
+
+/** The runtime limit, enforced from here: `run`'s own deadline cannot end what left its group. */
+async function endAtLimit(job: Job): Promise<void> {
+	if (job.ending !== undefined || job.isStopRequested) return;
+	job.isLimitReached = true;
+	await endJob(job);
 }
 
 /** Whether `run` has written its final record: the only sign of its exit that can be read without the event loop. */
@@ -836,6 +962,8 @@ function sleepSync(ms: number): void {
  */
 export function stopAllJobs(graceMs = 1_000): number {
 	const running = runningJobs();
+	// Who is below each wrapper, asked before any of them is signalled (see `descendants`).
+	const trees = new Map(running.map((job) => [job, descendants(job.child.pid)]));
 	for (const job of running) {
 		job.isStopRequested = true;
 		send(job.child.pid, "SIGTERM");
@@ -844,11 +972,15 @@ export function stopAllJobs(graceMs = 1_000): number {
 	// The exit events cannot arrive while this function runs, so the files are asked.
 	while (Date.now() < until && running.some((job) => !hasFinalRecord(job))) sleepSync(20);
 	for (const job of running) {
-		if (!hasFinalRecord(job)) killHard(job);
+		// A session is ending: nothing a job started is left behind, whichever group it is in.
+		if (hasFinalRecord(job)) killAll(trees.get(job) ?? []);
+		else killHard(job, trees.get(job) ?? []);
 	}
 	for (const job of jobs.values()) {
 		if (job.timer) clearInterval(job.timer);
 		job.timer = undefined;
+		if (job.limitTimer) clearTimeout(job.limitTimer);
+		job.limitTimer = undefined;
 		// A late exit event finds the job already ended and does nothing.
 		job.ending ??= { kind: "stopped", text: "stopped at session shutdown" };
 		job.endedAt ??= Date.now();
@@ -895,14 +1027,28 @@ function report(job: Job, options: { maxBytes: number; since: string; wait?: str
 	view.droppedBytes += taken.droppedBytes;
 	const hasEnded = job.ending !== undefined;
 	const runDir = job.follower.runDir();
-	const willRemove = options.removing === true || (hasEnded && view.droppedBytes === 0);
+	// A capture a result has promised stays: "until stop or the end of the session" was
+	// followed, one `status` later, by the folder being removed with 13 kB unread in it.
+	const willRemove = options.removing === true || (hasEnded && view.droppedBytes === 0 && !job.isCapturePromised);
+	const full = job.follower.full();
 	let captureNote: string | undefined;
 	if (view.droppedBytes > 0 && runDir && job.root !== undefined) {
-		captureNote = willRemove
-			? "The capture was removed with the job."
-			: `The whole capture is in ${join(runDir, "stdout")} and ${join(runDir, "stderr")} until busybox_job action=stop job=${job.id}${hasEnded ? " or the end of the session" : ""}.`;
+		if (willRemove) captureNote = "The capture was removed with the job.";
+		else {
+			job.isCapturePromised = true;
+			const whole = full.length > 0 ? "The capture (up to its limit) is in" : "The whole capture is in";
+			captureNote = `${whole} ${join(runDir, "stdout")} and ${join(runDir, "stderr")} until busybox_job action=stop job=${job.id}${hasEnded ? " or the end of the session" : ""}.`;
+		}
 	}
+	// How the returned output ended, per stream: a later `wait_for` may complete a line from it.
+	for (const segment of taken.segments) job.returnedTail[segment.stream] = (job.returnedTail[segment.stream] + segment.text).slice(-512);
 	const lines = [headline(job)];
+	if (full.length > 0) {
+		lines.push(
+			`${full.join(" and ")} reached the ${CAPTURE_LIMIT_BYTES / (1024 * 1024)} MiB capture limit: what the job has printed there since was not captured, so it is neither shown here nor seen by wait_for.`,
+		);
+	}
+	if (job.hasUndecodable) lines.push("some of this job's output is not valid UTF-8: such bytes are shown as \uFFFD, and the byte counts below are of the text as shown.");
 	// A second question about an ended job gets the same answer, marked as not news.
 	if (hasEnded && wasReported) lines.push("(this ending and the job's last output were reported before)");
 	if (options.wait) lines.push(options.wait);

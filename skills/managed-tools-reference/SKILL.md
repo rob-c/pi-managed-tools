@@ -593,7 +593,7 @@ Per-group objects are `items[]: {n, lines, kept, line}`; `records` is a count, n
 
 Rules of thumb: `-s` before `-d`; `-t` when you want the shape rather than the list; `-k`
 for anything you must see verbatim; never reduce the only copy of the evidence; and never
-`brief` output you are about to parse or diff — that is what `command` and `busybox_run` are
+`brief` output you are about to parse or diff — that is what a pipe, a redirect and `busybox_run` are
 for.
 
 ### The other agent-facing applets: waitfor, doctor, json, snapshot, patchcheck, bench, why, mark, outline, patchapply
@@ -684,7 +684,7 @@ The wrapper blocks a merge found in the command's *tail* (last two lines, ~24 ch
 before running it — the blocked call returns the rewrite guidance above. Deep scripting is
 out of its scope by design; declare a deliberate merge with `# pitime-safe` and the result
 will say its tags are not evidence. Results also state their own holes: a discarded
-stream, a backgrounded process, or a fully `command`-escaped call each earn a note saying
+stream, a backgrounded process, or a `# pitime-raw` call each earn a note saying
 what is unknowable from them:
 
 ```bash

@@ -1049,14 +1049,10 @@ function hygiene(run) {
 		}
 	}
 	const discarded = run.commands.filter((command) => DISCOURAGED.some((pattern) => pattern.test(command)));
-	// The `command` escape is per-segment: a call whose every &&/; segment starts with it
-	// runs unwrapped, which removes the stream tags just as a merge would. One escaped call
-	// is legitimate; a model that escapes everything has switched Pi-Time off by hand.
-	// (Heredoc bodies and quoted strings are stripped first, or a `;` inside python code
-	// would count as a shell segment.)
-	const escaped = run.commands.filter((command) =>
-		shellSkeleton(command).split(/&&|;/).every((segment) => !segment.trim() || /^\s*command\s/.test(segment)),
-	);
+	// A call that ends with `# pitime-raw` runs unwrapped, which removes the stream tags just
+	// as a merge would. One is legitimate; a model that escapes everything has switched
+	// Pi-Time off by hand. (Heredoc bodies and quoted strings are stripped first.)
+	const escaped = run.commands.filter((command) => /(?:^|\s)#\s*pitime-raw\b/.test(shellSkeleton(command)));
 	// busybox_run results carry the run=R header but no timeline section (their capture is
 	// the tool's own stdout/stderr views), so the header alone is the wrapped marker.
 	const wrapped = run.results.filter((text) => /run=R\d+ exit_code=/.test(text)).length;

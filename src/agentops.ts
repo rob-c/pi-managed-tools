@@ -33,7 +33,8 @@
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { stripLivePrelude } from "./live.ts";
 import { platform } from "node:os";
 import { describeCancellation, describeTimeout } from "./timing.ts";
 
@@ -155,11 +156,16 @@ export function runApplet(options: {
 			deadline = setTimeout(() => stop("timeout"), options.timeoutMs);
 		}
 
-		child.stdout?.on("data", (chunk: Buffer) => {
-			if (stdout.length < STREAM_CAP) stdout += chunk.toString("utf-8");
+		// Decoded by the stream, which carries half a character over to the next piece. An
+		// applet writes in hundreds of small pieces: decoding each alone put U+FFFD into 29 of
+		// 30 reads of a valid UTF-8 file, and an `old` string copied from that never matched.
+		child.stdout?.setEncoding("utf-8");
+		child.stderr?.setEncoding("utf-8");
+		child.stdout?.on("data", (chunk: string) => {
+			if (stdout.length < STREAM_CAP) stdout += chunk;
 		});
-		child.stderr?.on("data", (chunk: Buffer) => {
-			if (stderr.length < STREAM_CAP) stderr += chunk.toString("utf-8");
+		child.stderr?.on("data", (chunk: string) => {
+			if (stderr.length < STREAM_CAP) stderr += chunk;
 		});
 		child.on("error", (error: Error) => {
 			finish({ status: null, stdout, stderr, timedOut, cancelled, error: error.message });
@@ -256,6 +262,13 @@ export interface ReplaceResult {
 
 export interface RunPayload {
 	schema: number;
+	/** The flat error shape: `status: "error"` with `code` and `message`, and no run. */
+	status?: string;
+	code?: string;
+	message?: string;
+	/** The signal that ended the command, when one did (`exit_code` is then -1). */
+	signal?: number | null;
+	signal_name?: string | null;
 	run?: string;
 	dir?: string;
 	exit_code?: number;
@@ -312,11 +325,11 @@ export interface LogPayload {
 // =============================================================================
 
 /** Numbered lines, exactly as `peek` prints them, so a line number is copyable. */
-function numbered(content: PeekContentLine[] | undefined, limit = 400): string {
-	return (content ?? [])
-		.slice(0, limit)
-		.map((line) => `${line.n} | ${line.text}`)
-		.join("\n");
+function numbered(content: PeekContentLine[] | undefined): string {
+	// No line limit of its own: the applet's byte budget bounds it and its `truncated` flag
+	// says so. A second, silent cut at 400 lines sat under a header reading
+	// `lines=1-1000 … truncated=false`.
+	return (content ?? []).map((line) => `${line.n} | ${line.text}`).join("\n");
 }
 
 function ranges(lines: [number, number][] | undefined): string {
@@ -355,7 +368,7 @@ export function formatPeek(payload: PeekPayload): string {
 		const fromByte = typeof result.next === "number" ? result.next : result.next?.from_byte;
 		const next =
 			result.truncated && typeof fromByte === "number"
-				? `\n[more: continue at byte ${fromByte} with from_byte=${fromByte} - nothing was skipped]`
+				? `\n[more: call again with from_byte=${fromByte} and without 'lines' or 'around' (they cannot be combined with it) - nothing was skipped]`
 				: "";
 		blocks.push([header, body, next].filter(Boolean).join("\n"));
 	}
@@ -365,7 +378,7 @@ export function formatPeek(payload: PeekPayload): string {
 	return blocks.join("\n\n") || "peek returned nothing";
 }
 
-export function formatReplace(payload: ReplacePayload): string {
+export function formatReplace(payload: ReplacePayload, options: { dryRun?: boolean } = {}): string {
 	if (payload.error) return `replace failed: ${payload.error.code}: ${payload.error.message}`;
 	const blocks: string[] = [];
 	const results = replaceResults(payload);
@@ -394,15 +407,37 @@ export function formatReplace(payload: ReplacePayload): string {
 		// STALE_INPUT/NOT_FOUND, so a later edit may well have landed: state the count and
 		// point at the per-edit results rather than promising what was skipped.
 		blocks.push(
-			`[${results.length - failed.length} of ${results.length} edits applied; check each result above - ` +
-				"edits are applied one at a time, not as one transaction]",
+			options.dryRun || results.some((result) => result.dry_run === true)
+				? // "1 of 2 edits applied" under a dry run described writes that never happened.
+					`[${results.length - failed.length} of ${results.length} edits would apply; nothing was written]`
+				: `[${results.length - failed.length} of ${results.length} edits applied; check each result above - ` +
+					"edits are applied one at a time, not as one transaction]",
 		);
 	}
 	return blocks.join("\n\n") || "replace returned nothing";
 }
 
-export function formatRun(payload: RunPayload): string {
+/** True when a view holds fewer bytes than its stream: it was cut, whatever the flag says. */
+function isCut(view: string | undefined, bytes: number | undefined): boolean {
+	return view !== undefined && bytes !== undefined && Buffer.byteLength(view) < bytes;
+}
+
+/**
+ * Whether a run's view was cut.
+ *
+ * Not the applet's flag alone: it cuts stdout at about 4.5 kB and stderr at 1.5 kB and
+ * leaves `view_truncated` false until the total passes 12 kB. A 2.2 kB traceback came back
+ * ending mid-frame, its last line — the exception — missing, marked as complete.
+ */
+export function runViewTruncated(payload: RunPayload): boolean {
+	return payload.view_truncated === true || isCut(payload.stdout_view, payload.stdout_bytes) || isCut(payload.stderr_view, payload.stderr_bytes);
+}
+
+export function formatRun(payload: RunPayload, options: { idleSeconds?: number; cwd?: string } = {}): string {
 	if (payload.error) return `run failed: ${payload.error.code}: ${payload.error.message}`;
+	// The flat error shape (`{"status":"error","code":"SPAWN_FAILED",…}`) has no run to describe.
+	if (payload.status === "error") return `run failed: ${payload.code ?? "ERROR"}: ${payload.message ?? "the command could not be run"}`;
+	const viewTruncated = runViewTruncated(payload);
 	const header = [
 		`run=${payload.run ?? "?"}`,
 		`exit_code=${payload.exit_code ?? "?"}`,
@@ -411,7 +446,7 @@ export function formatRun(payload: RunPayload): string {
 		`duration_ms=${payload.duration_ms ?? 0}`,
 		`stdout_bytes=${payload.stdout_bytes ?? 0}`,
 		`stderr_bytes=${payload.stderr_bytes ?? 0}`,
-		`view_truncated=${payload.view_truncated === true}`,
+		`view_truncated=${viewTruncated}`,
 		`capture_complete=${payload.capture_complete !== false}`,
 	]
 		.filter(Boolean)
@@ -421,7 +456,10 @@ export function formatRun(payload: RunPayload): string {
 	// where relative paths resolved, whether the time was cpu or waiting, whether the
 	// output is text at all. Facts only — nothing here is decoration.
 	const facts: string[] = [];
-	if (payload.cwd_start) facts.push(`cwd=${payload.cwd_start}`);
+	// The applet's `cwd_start` is where *it* was started, which is not where the command
+	// ran when a `cwd` was asked for.
+	const ranIn = options.cwd ? resolve(options.cwd) : payload.cwd_start;
+	if (ranIn) facts.push(`cwd=${ranIn}`);
 	if (payload.cpu_user_ms !== undefined || payload.cpu_sys_ms !== undefined)
 		facts.push(`cpu=${payload.cpu_user_ms ?? 0}+${payload.cpu_sys_ms ?? 0}ms`);
 	if (payload.max_rss_kb !== undefined) facts.push(`rss=${payload.max_rss_kb}KB`);
@@ -431,7 +469,7 @@ export function formatRun(payload: RunPayload): string {
 	if (payload.final_newline === false) facts.push("no trailing newline");
 	if (facts.length > 0) sections.push(`meta ${facts.join(" ")}`);
 	// A timed-out run must not read as a failed command: the exit code here is the kill.
-	if (payload.timed_out === true) sections.push(describeTimeout({ runId: payload.run }));
+	if (payload.timed_out === true) sections.push(describeTimeout({ runId: payload.run, param: "timeout_s" }));
 	else if (payload.cancelled === true) sections.push(describeCancellation(payload.run));
 	for (const [name, view] of [
 		["stdout", payload.stdout_view],
@@ -446,7 +484,7 @@ export function formatRun(payload: RunPayload): string {
 			`[the view could not be parsed from this build (upstream JSON bug), but the capture is complete - ` +
 				`retrieve it with busybox_run run_id=${payload.run} lines="1:40", or match=<literal> with stream=stderr]`,
 		);
-	} else if (payload.view_truncated && payload.run) {
+	} else if (viewTruncated && payload.run) {
 		sections.push(
 			`[view truncated, capture is complete: busybox_run run_id=${payload.run} match=<literal> - or lines="a:b", stream=stderr]`,
 		);
@@ -464,12 +502,25 @@ export function formatRun(payload: RunPayload): string {
 		sections.push(`effects: ${shown.join(", ")}${suffix}`);
 	}
 	if (payload.exit_code === -1 && payload.timed_out !== true && payload.cancelled !== true) {
-		// The silence watchdog's signature: stopped, no exit code, no timeout. This build's
-		// JSON payload does not report `idle` (the text header does), so this is the tell.
-		sections.push(
-			"IDLE — the silence watchdog killed it: no output for its whole run, so this was a hang, not slow work. " +
-				"It was not waiting on stdin (stdin is empty unless `stdin` was given, and a read returns end-of-file at once) — check sockets, locks, a child process that never exits.",
-		);
+		// No exit code, no timeout, no cancel: a signal ended it. Which one decides what to
+		// say. The watchdog sends SIGTERM, and this build's JSON does not say `idle`, so a
+		// SIGTERM death that came at least the watchdog's time after the start is taken for
+		// it; anything else — a segfault, a `kill -9` — is a crash or a kill, and used to be
+		// described as "a hang" ten milliseconds into the run.
+		const signal = payload.signal ?? undefined;
+		const name = payload.signal_name ? `SIG${payload.signal_name}` : signal !== undefined ? `signal ${signal}` : "a signal";
+		const ranMs = payload.duration_ms ?? 0;
+		const idleMs = (options.idleSeconds ?? 0) * 1000;
+		const isWatchdog = payload.idle === true || ((signal === undefined || signal === 15) && idleMs > 0 && ranMs >= idleMs - 500);
+		if (isWatchdog) {
+			const noOutput = (payload.stdout_bytes ?? 0) + (payload.stderr_bytes ?? 0) === 0;
+			sections.push(
+				`IDLE — the silence watchdog killed it after ${options.idleSeconds ?? "its"}s without output${noOutput ? ": it printed nothing at all, so this was a hang, not slow work" : " (what is above came before): a hang, or a step that works silently for longer than that"}. ` +
+					"It was not waiting on stdin (stdin is empty unless `stdin` was given, and a read returns end-of-file at once) — check sockets, locks, a child process that never exits.",
+			);
+		} else {
+			sections.push(`KILLED — the command was ended by ${name} after ${(ranMs / 1000).toFixed(1)}s: a crash or a kill from outside, not a deadline and not the silence watchdog. It has no exit code of its own.`);
+		}
 	}
 	return sections.join("\n");
 }
@@ -478,7 +529,7 @@ export function formatLog(payload: LogPayload): string {
 	if (payload.error) return `log failed: ${payload.error.code}: ${payload.error.message}`;
 	// `--meta` returns the run's header as one text blob rather than as fields; it is
 	// already the shape a reader wants, so it is passed through unchanged.
-	if (payload.meta) return `run=${payload.run ?? "?"}\n${payload.meta.trimEnd()}`;
+	if (payload.meta) return `run=${payload.run ?? "?"}\n${stripLivePrelude(payload.meta).trimEnd()}`;
 	if (payload.code && payload.status !== "ok") {
 		const hint = payload.code === "NOT_FOUND" ? ` Try stream="both" or the other stream.` : "";
 		return `${payload.stream ?? "log"}: ${payload.code}: ${payload.message ?? ""}`.trim() + hint;

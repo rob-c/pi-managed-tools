@@ -179,7 +179,7 @@ export interface Follower {
  * streams are read in turn; between them the order is as fine as the polling interval,
  * which is all a person watching needs.
  */
-export function followRun(root: string | (() => string | undefined), onData: (data: Buffer) => void): Follower {
+export function followRun(root: string | (() => string | undefined), onData: (data: Buffer, stream: "stdout" | "stderr") => void): Follower {
 	let runDir: string | undefined;
 	const streams = [
 		{ name: "stdout", fd: undefined as number | undefined, offset: 0 },
@@ -224,7 +224,7 @@ export function followRun(root: string | (() => string | undefined), onData: (da
 					lastAt = Date.now();
 					lastByte = chunk[read - 1] as number;
 					// A copy: the buffer is reused for the next read.
-					onData(Buffer.from(chunk.subarray(0, read)));
+					onData(Buffer.from(chunk.subarray(0, read)), stream.name as "stdout" | "stderr");
 				}
 			}
 		},
@@ -386,6 +386,13 @@ export async function askWhileRunning(options: {
 			// pi answers a timed-out dialog and a dismissed one alike, so the clock tells
 			// them apart: only a dialog that was open for the whole wait timed out.
 			if (isExpired || (inputTimeout > 0 && Date.now() - openedAt >= inputTimeout - TIMEOUT_SLACK_MS)) {
+				// It printed while the dialog was open: it was working, not waiting for an answer.
+				// (A build with one three-second pause used to be stopped five minutes later, mid-work,
+				// as "waited for input and none was typed".)
+				if (options.follower.lastOutputAt() > openedAt) {
+					quietFrom = Date.now();
+					continue;
+				}
 				options.onTimeout?.();
 				return;
 			}

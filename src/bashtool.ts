@@ -107,7 +107,10 @@ export function registerTimelineBash(pi: ExtensionAPI, options: TimelineBashOpti
 				.map((part) => (part.type === "text" ? part.text : ""))
 				.join("\n");
 			const details = result.details as BashToolDetails | undefined;
-			const body = hasTimeline(text) ? stripTimeline(text) : text;
+			// The running view is the command's own bytes, read from the capture: nothing in it is
+			// the wrapper's, so nothing is stripped (a line that merely looked like `[0.5 out] …`,
+			// `timing: …` or `run=R9 …` used to vanish from it).
+			const body = !renderOptions.isPartial && hasTimeline(text) ? stripTimeline(text) : text;
 			if (typeof builtinRender === "function" && rest.length > 0) {
 				// pi's renderer, on the command's own lines: its preview, its expand hint, its
 				// "Full output" warning. It needs the render context pi passes as a fourth

@@ -260,7 +260,18 @@ export const SETTINGS_KEYS: Readonly<Record<string, string>> = {
  * one run, and nothing has to be threaded through. `true`/`false` become `on`/`off`.
  * Returns the names it set.
  */
+/** The variables `applySettings` itself set in an environment, so that it can take them back. */
+const OWNED_BY_SETTINGS = new WeakMap<NodeJS.ProcessEnv, Set<string>>();
+
 export function applySettings(settings: unknown, env: NodeJS.ProcessEnv = process.env): string[] {
+	// What an earlier call put there is taken back first. "Only where a variable is not
+	// already set" protected a person's own export, and also this function's own previous
+	// value — so a `verbosity` changed in the settings file, or removed from it, never took
+	// effect in a later session of the same process.
+	const owned = OWNED_BY_SETTINGS.get(env) ?? new Set<string>();
+	OWNED_BY_SETTINGS.set(env, owned);
+	for (const name of owned) delete env[name];
+	owned.clear();
 	const block = (settings as { managedTools?: unknown } | undefined)?.managedTools;
 	if (typeof block !== "object" || block === null) return [];
 	const applied: string[] = [];
@@ -273,6 +284,7 @@ export function applySettings(settings: unknown, env: NodeJS.ProcessEnv = proces
 		else if (typeof value === "string" && value.trim() !== "") env[name] = value;
 		else continue;
 		applied.push(name);
+		owned.add(name);
 	}
 	return applied;
 }
@@ -402,21 +414,39 @@ const RUNNER_APPLETS: readonly string[] = ["sh", "ash", "hush", "env", "timeout"
  */
 export function isWrapped(command: string): boolean {
 	const match = /^(?:busybox|'[^']*\/busybox'|[^'\s]*\/busybox)\s+(\S+)/.exec(command.trimStart());
-	return match !== null && !RUNNER_APPLETS.includes(match[1] as string);
+	if (match === null || RUNNER_APPLETS.includes(match[1] as string)) return false;
+	// One applet call only: `busybox waitfor … && npm test` is the model's own script.
+	const bare = command.replace(/'\\''/g, "").replace(/'[^']*'/g, "''").replace(/"(?:[^"\\]|\\[\s\S])*"/g, '""').trim();
+	return !/[;&|\n]/.test(bare);
 }
 
+/** What a command ends with to come back unwrapped. Spelled like the guard's `# pitime-safe`. */
+export const RAW_MARKER = "# pitime-raw";
+
 /**
- * `command <cmd>` runs unwrapped, for byte-exact output (a JSON document, a checksum,
- * anything a prefix would corrupt). It is POSIX, so the escape costs nothing when
- * unused.
+ * True when the command asks, in so many words, to run outside the wrapper.
  *
- * The check accepts the builtin at the start of *any* segment, because the command
- * that reaches the hook is rarely the bare one: a model writes
- * `cd /repo && jq -r .a f.json`, and an escape that only worked as the very first word
- * would silently do nothing there (observed in the first live run).
+ * The escape used to be the shell's own `command` builtin at the start of any segment,
+ * and it was taken far more often by accident than on purpose. Measured on real sessions:
+ *
+ * - `cd repo && … && command cat inv/__init__.py` — a model bypassing an alias, the
+ *   ordinary reason anyone writes `command`. 4 of 13 bash calls in one session lost their
+ *   timeline this way, one of them the call that ran the test suite.
+ * - `command -v jq` — the lookup this package's own skill recommends.
+ * - `grep -n "a\|command prefix" f` — the word inside a quoted pattern, after a `|`.
+ *
+ * And it was never needed for what it was documented for. A pipe into `jq`, a redirect,
+ * a checksum: everything *inside* a command already sees exact bytes. Only the result
+ * that is read back carries the offsets. So `command x` is now nothing but the builtin —
+ * it runs wrapped like any other command — and the escape is a comment nobody writes by
+ * accident. Quoted text and heredoc bodies are not looked at.
  */
 export function wantsRaw(command: string): boolean {
-	return /(?:^|[;&|(\n])\s*command\s+\S/.test(command);
+	const bare = command
+		.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "")
+		.replace(/'[^']*'/g, "''")
+		.replace(/"(?:[^"\\]|\\[\s\S])*"/g, '""');
+	return /(?:^|\s)#\s*pitime-raw\b/.test(bare);
 }
 
 export interface WrapOptions {
@@ -533,8 +563,25 @@ export const PIPESTATUS_FILE = "pipestatus";
 export const CWD_FILE = "cwd";
 
 /**
+ * The array a shell keeps the last pipeline's statuses in, or undefined for a shell that
+ * keeps none.
+ *
+ * bash calls it `PIPESTATUS`; zsh calls it `pipestatus`, and `PIPESTATUS` is simply unset
+ * there. The trap used to read `PIPESTATUS` in both: measured under zsh 5.9, every case
+ * came back empty (`false | seq 1 100000 | head -1` → `PIPESTATUS=[]`,
+ * `pipestatus=[1 141 0]`), an empty line was written, the reader rejected it, and the
+ * result silently fell back to "its own status is unknown" — no error, just no fact.
+ * Anything else (`sh` may be dash, where `${X[*]}` is a syntax error) gets no array at all.
+ */
+export function pipestatusArray(shell: string): "PIPESTATUS" | "pipestatus" | undefined {
+	if (/(?:^|\/)bash$/.test(shell)) return "PIPESTATUS";
+	if (/(?:^|\/)zsh$/.test(shell)) return "pipestatus";
+	return undefined;
+}
+
+/**
  * An EXIT trap that leaves two facts in the run's folder: the final directory and, under
- * bash, the exit status of every stage of the last pipeline.
+ * bash or zsh, the exit status of every stage of the last pipeline.
  *
  * `run` hands the guest `$BUSYBOX_RUN_DIR` (its own folder), so nothing has to be passed
  * in. On the command's own first line, never a line of its own: a prelude line would
@@ -546,9 +593,9 @@ export const CWD_FILE = "cwd";
  * Measured cost: about 4 ms a call.
  */
 export function reportTrap(shell: string): string {
-	const isBash = /(?:^|\/)(?:bash|zsh)$/.test(shell);
-	const status = isBash ? '__pt_ps="${PIPESTATUS[*]}"; ' : "";
-	const write = isBash ? ` printf "%s\\n" "$__pt_ps" >"$BUSYBOX_RUN_DIR/${PIPESTATUS_FILE}";` : "";
+	const array = pipestatusArray(shell);
+	const status = array ? `{ __pt_ps="\${${array}[*]}"; } 2>/dev/null; ` : "";
+	const write = array ? ` printf "%s\\n" "$__pt_ps" >"$BUSYBOX_RUN_DIR/${PIPESTATUS_FILE}";` : "";
 	return `trap '${status}if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/${CWD_FILE}";${write} fi 2>/dev/null' EXIT; `;
 }
 
@@ -635,7 +682,8 @@ export function readIdleTimeout(env: NodeJS.ProcessEnv = process.env): number {
 	if (raw === "0" || raw === "off" || raw === "false" || raw === "no" || raw === "none") return 0;
 	const seconds = Number(raw);
 	if (!Number.isFinite(seconds) || seconds < 0) return DEFAULT_IDLE_TIMEOUT_SECONDS;
-	return seconds > 0 ? Math.floor(seconds) : DEFAULT_IDLE_TIMEOUT_SECONDS;
+	// Rounded up: 0.5 used to floor to 0, and 0 means "no watchdog".
+	return seconds > 0 ? Math.max(1, Math.ceil(seconds)) : DEFAULT_IDLE_TIMEOUT_SECONDS;
 }
 
 export function readDefaultTimeout(env: NodeJS.ProcessEnv = process.env): number {
@@ -643,12 +691,16 @@ export function readDefaultTimeout(env: NodeJS.ProcessEnv = process.env): number
 	if (raw === "0" || raw === "off" || raw === "false" || raw === "no" || raw === "none") return 0;
 	const seconds = Number(raw);
 	if (!Number.isFinite(seconds) || seconds < 0) return DEFAULT_TIMEOUT_SECONDS;
-	return seconds > 0 ? Math.floor(seconds) : DEFAULT_TIMEOUT_SECONDS;
+	// Rounded up: 0.5 used to floor to 0, and 0 means "no deadline".
+	return seconds > 0 ? Math.max(1, Math.ceil(seconds)) : DEFAULT_TIMEOUT_SECONDS;
 }
 
-/** The `command` escape, stated once for the prompt section and the skills. */
+/**
+ * The escape, stated once. It is not put in front of the model every turn: an escape that
+ * is advertised is an escape that is taken, and what it is for almost never happens.
+ */
 export const RAW_ESCAPE =
-	"Prefix a command, or any `&&`/`;` segment of one, with `command ` to run it unwrapped — an escape for when a consumer needs exact bytes (a checksum, a parser), not the default: it returns no timeline, no stream tags, no timing.";
+	"What runs inside a command already sees exact bytes — a pipe into `jq`, a redirect, a checksum; only the result read back carries the offsets, and `command x` is just the shell builtin, wrapped like anything else. Ending a command with `# pitime-raw` returns that one result unwrapped: no timeline, no stream tags, no timing. Almost never needed.";
 
 /** Plain-English meaning of each level, so choosing one is not a guess. */
 export function describeVerbosity(level: Verbosity): string {

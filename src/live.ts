@@ -39,8 +39,22 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { followRun } from "./userstdin.ts";
 import { readSwitch, shellQuote } from "./wrap.ts";
+
+/**
+ * Take the handshake line back out of a command as `run` recorded it.
+ *
+ * `busybox_run run_id=… meta=true` shows the model the command that ran. With the
+ * handshake in front it read `sh -c { printf '%s\n' "$BUSYBOX_RUN_DIR" >'/…/pi-time-live-XXXX/run'; } 2>/dev/null; exec -- "$@" sh echo hi`
+ * for an argv of `echo hi`.
+ */
+export function stripLivePrelude(text: string): string {
+	return text
+		.replace(/sh -c '?\{ printf '%s\\n' "\$BUSYBOX_RUN_DIR" >'[^']*pi-time-live-[^']*'; \} 2>\/dev\/null; exec -- "\$@"'? sh /g, "")
+		.replace(/\{ printf '%s\\n' "\$BUSYBOX_RUN_DIR" >'[^']*pi-time-live-[^']*'; \} 2>\/dev\/null; /g, "");
+}
 
 /** How often the capture is read while a command runs. */
 export const LIVE_INTERVAL_MS = 120;
@@ -162,10 +176,15 @@ export function startLiveFeed(options: { handshake: LiveHandshake; onText: (text
 	const tail = new LiveTail();
 	let dirty = false;
 	let stopped = false;
+	// One decoder per stream: a character can arrive in two reads (`café` written as `caf\xc3`
+	// and `\xa9`), and decoding each piece alone drew two replacement characters.
+	const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
 	const follower = followRun(
 		() => options.handshake.runDir(),
-		(data) => {
-			tail.push(data);
+		(data, stream) => {
+			const text = decoders[stream].write(data);
+			if (text === "") return;
+			tail.push(text);
 			dirty = true;
 		},
 	);

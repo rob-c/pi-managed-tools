@@ -25,6 +25,21 @@ import { fileURLToPath } from "node:url";
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SLEEP_MARKER = "31337";
 
+// Started from a shell that is itself wrapped (pi, or the Claude Code port), this process
+// inherits that wrapper's variables: an unbuffered Python, line-buffered C stdio, a Perl
+// and a Ruby prelude. Every scenario would then be measuring two wrappers, and the ones
+// about buffering fail outright (`perl` printing live with the pty off). They go, here,
+// before anything is spawned; what the extension under test sets, it sets itself.
+for (const name of Object.keys(process.env)) {
+	if (
+		["PYTHONUNBUFFERED", "PYTHONIOENCODING", "NSUnbufferedIO", "LUA_INIT", "RUBYOPT", "PERL5OPT", "LD_PRELOAD", "BUSYBOX_RUN_DIR", "BUSYBOX_RUN_CWD", "BUSYBOX_RUN_ID"].includes(name) ||
+		/^_?STDBUF/.test(name) ||
+		/^CLAUDE_MANAGED_TOOLS_/.test(name)
+	) {
+		delete process.env[name];
+	}
+}
+
 // =============================================================================
 // Scenarios (child side)
 // =============================================================================
@@ -222,15 +237,24 @@ const SCENARIOS = {
 	async escapes(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
 
-		const raw = await bash(pi, ctx, `command printf '{"a":1}\\n'`);
-		check.eq("`command` prefix runs unwrapped", raw.wrapped, `command printf '{"a":1}\\n'`);
+		const raw = await bash(pi, ctx, `printf '{"a":1}\\n' # pitime-raw`);
+		check.eq("`# pitime-raw` runs unwrapped", raw.wrapped, `printf '{"a":1}\\n' # pitime-raw`);
 		check.noMatch("unwrapped output has no timeline", raw.modelText, /\[\s*\d+\.\d{6,9} out\]/);
+		check.match("and its result says what was given up", raw.modelText, /ran unwrapped \(`# pitime-raw`\)/);
+		// The shell's own builtin is not an escape: a model bypassing an alias keeps its timeline.
+		const builtin = await bash(pi, ctx, "echo first && command cat /dev/null; command -v sh");
+		check.match("`command x` runs wrapped", builtin.modelText, /^run=R\d+ exit_code=0 [\s\S]*out\] first\n[\s\S]*out\] \S*\/sh/);
+		check.noMatch("and earns no unwrapped note", builtin.modelText, /ran unwrapped/);
 
 		const midSegment = await bash(pi, ctx, `printf 'x\\n' && command printf 'raw\\n'`);
-		check.eq("`command` inside a && segment opts the line out", midSegment.wrapped, `printf 'x\\n' && command printf 'raw\\n'`);
+		check.match("`command` inside a && segment is the builtin, and the line stays wrapped", midSegment.modelText, /^run=R\d+ exit_code=0 [\s\S]*out\] x\n[\s\S]*out\] raw/);
+		const marked = await bash(pi, ctx, `printf 'x\\n' && printf 'raw\\n' # pitime-raw`);
+		check.eq("the marker opts the whole line out, wherever its commands start", marked.wrapped, `printf 'x\\n' && printf 'raw\\n' # pitime-raw`);
 
 		const quoted = await bash(pi, ctx, `printf 'command ls\\n'`);
 		check.match("a quoted 'command' is not an escape", quoted.wrapped, /busybox' run/);
+		const quotedMarker = await bash(pi, ctx, `printf '# pitime-raw\\n'`);
+		check.match("nor is a quoted marker", quotedMarker.wrapped, /busybox' run/);
 
 		const already = await bash(pi, ctx, `'${join(agentDir, "bin", "busybox")}' run -- timestamps-check`);
 		check.ok("an already-wrapped command is left alone", !/run --timestamps .*run --timestamps/.test(already.wrapped), already.wrapped);
@@ -392,7 +416,12 @@ const SCENARIOS = {
 		};
 
 		// The tail reflex is refused before running, with the rewrite and the marker named.
-		const blocked = callHook("echo hi >/dev/null 2>&1");
+		const blocked = callHook("make -j8 2>&1 | tail -5");
+		// A discard of both streams merges nothing into the view, and is let through with a note.
+		const discard = callHook("echo hi >/dev/null 2>&1");
+		check.ok("a discard of both streams is not refused", discard.verdict?.block !== true, JSON.stringify(discard.verdict ?? "passed").slice(0, 120));
+		const discarded = await bash(pi, ctx, "echo hi >/dev/null 2>&1; echo after");
+		check.match("and its result says nothing it printed is known", discarded.modelText, /stdout and stderr were both discarded/);
 		check.ok("a tail merge is blocked", blocked.verdict?.block === true, JSON.stringify(blocked.verdict ?? "not blocked").slice(0, 120));
 		check.match("the refusal asks for a rewrite", blocked.verdict?.reason ?? "", /Blocked before running/);
 		check.match("the refusal names the override marker", blocked.verdict?.reason ?? "", /# pitime-safe/);
@@ -563,8 +592,9 @@ const SCENARIOS = {
 		check.match("and without it stdin is empty", empty.content[0]?.text ?? "", /a=\[\] read=1/);
 
 		// The escape: an unwrappable command falls through to pi's normal path.
-		const escaped = handler({ command: "command git log --oneline", cwd: workDir }, ctx);
-		check.ok("the command escape falls through to normal execution", escaped === undefined, JSON.stringify(escaped ?? "fell through"));
+		const escaped = handler({ command: "git log --oneline # pitime-raw", cwd: workDir }, ctx);
+		check.ok("the `# pitime-raw` escape falls through to normal execution", escaped === undefined, JSON.stringify(escaped ?? "fell through"));
+		check.ok("`command x` typed by a person is wrapped like anything else", handler({ command: "command git log --oneline", cwd: workDir }, ctx) !== undefined, "fell through");
 
 		// And the opt-out switch.
 		const previous = process.env.PI_MANAGED_TOOLS_USER_WRAP;
@@ -938,7 +968,7 @@ const SCENARIOS = {
 			ctx,
 		);
 		const restored = (cutByPi?.content ?? []).map((part) => part.text).join("\n");
-		check.match("the run header pi cut off is restored", restored, /^run=R77 exit_code=0 [\s\S]*\ntimeline_lines=2400 shown=2400/);
+		check.match("the run header pi cut off is restored", restored, /^run=R77 exit_code=0 [\s\S]*\ntimeline_lines=2400 shown=\d+ truncated=true/);
 		check.match("and the cut is said, with the way back to the start", restored, /pi kept only the end of this view[\s\S]*busybox log R77 --stream timeline --lines 1:40/);
 
 		// After a compaction, older results are sent without their offsets; newer ones keep them.
@@ -959,7 +989,9 @@ const SCENARIOS = {
 		check.ok("the person sees the command's own bytes", /user-out/.test(screen) && !/run=R/.test(screen), screen.slice(0, 120));
 		const recorded = { role: "bashExecution", command: "echo user-out; echo user-err >&2", output: screen, timestamp: Date.now() };
 		const sent = await context({ messages: [recorded] }, ctx);
-		check.match("the model is sent the timeline of the same run", sent?.messages?.[0]?.output ?? "", /^run=R\d+ exit_code=0[\s\S]* out\] user-out\n[\s\S]* err\] user-err/);
+		check.match("the model is sent the timeline of the same run", sent?.messages?.[0]?.output ?? "", /^run=\(not-kept\) exit_code=0[\s\S]* out\] user-out\n[\s\S]* err\] user-err/);
+		// No run id the model could follow: that capture is gone, and `R1` would be another run's.
+		check.noMatch("and no run id that points at another run's capture", sent?.messages?.[0]?.output ?? "", /run=R\d+|log R\d+/);
 
 		// A job that outlives the call: start, wait for a line, read, stop.
 		const job = pi.tools.busybox_job;

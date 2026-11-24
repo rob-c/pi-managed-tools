@@ -113,7 +113,12 @@ describe("the digest", () => {
 		const text = timeline([[1_000, "out", "a"], [2_000, "out", "b"]]);
 		assert.equal(summarizeTiming(parseTimeline(text), 42), undefined);
 		assert.equal(summarizeTiming([], 10_000), undefined);
-		assert.equal(summarizeTiming(parseTimeline(timeline([[1_000, "out", "only"]])), 5_000), undefined);
+		assert.equal(summarizeTiming(parseTimeline(timeline([[1_000, "out", "only"]])), 800), undefined);
+		// One line and then five silent seconds is a shape, and is said.
+		assert.equal(
+			summarizeTiming(parseTimeline(timeline([[1_000, "out", "started"]])), 5_000),
+			"timing: 5.00s total, 1 line, output from 0.00s, silent 5.00s after the last line (0.00s → 5.00s)",
+		);
 	});
 
 	test("several pauses are counted, not just the longest", () => {
@@ -154,7 +159,7 @@ describe("the truncation pointer, for a view that keeps the head and the tail", 
 
 	test("says how many of the omitted lines are on stderr, when the run can be asked", () => {
 		// One stderr line is in view; the run captured 13: twelve are in the gap.
-		assert.match(truncationHint(view, { stderrTotal: 13 }) ?? "", /Lines 4-5998 are omitted, 12 of them on stderr \(`busybox log R6230 --stream stderr` shows those alone\)/);
+		assert.match(truncationHint(view, { stderrTotal: 13 }) ?? "", /Lines 4-5998 are omitted, 12 of them on stderr \(`busybox log R6230 --stream stderr --lines 1:13` shows stderr alone\)/);
 		// All of the run's stderr is in view: the gap holds none, and that is said too.
 		assert.match(truncationHint(view, { stderrTotal: 1 }) ?? "", /are omitted, none of them on stderr\./);
 		// Not known: the view must not read as "no errors".

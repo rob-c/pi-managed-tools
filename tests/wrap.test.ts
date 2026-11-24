@@ -17,6 +17,7 @@ import {
 	PERL_PRELUDE_NAME,
 	PTY_MODES,
 	RAW_ESCAPE,
+	RAW_MARKER,
 	reportTrap,
 	RUBY_PRELUDE,
 	RUN_MIN_AGE_MS,
@@ -59,10 +60,11 @@ describe("when it declines to wrap", () => {
 		// Nested timelines would double every prefix.
 		assert.equal(wrapCommand("busybox run -t -- ls", BASE), undefined);
 		assert.equal(wrapCommand("'/agent/bin/busybox' run -t -- ls", BASE), undefined);
-		// The escape for byte-exact output.
-		assert.equal(wrapCommand("command jq -r .a f.json", BASE), undefined);
-		assert.equal(wantsRaw("command jq -r .a f.json"), true);
+		// The escape, and the builtin that used to be one.
+		assert.equal(wrapCommand("jq -r .a f.json # pitime-raw", BASE), undefined);
+		assert.equal(wantsRaw("jq -r .a f.json # pitime-raw"), true);
 		assert.equal(wantsRaw("jq -r .a f.json"), false);
+		assert.match(wrapCommand("command jq -r .a f.json", BASE) ?? "", / run /, "`command x` is wrapped like any other command");
 	});
 
 	test("isWrapped recognises both spellings the extension can produce", () => {
@@ -98,8 +100,9 @@ describe("the wrapper itself", () => {
 	test("the guest shell is asked to leave its final directory and pipeline statuses in the run folder", () => {
 		const out = wrapCommand("cd build && make | tail -3", { ...BASE, noEnv: true, reportShell: true }) ?? "";
 		// On the command's own first line, so the shell's line numbers stay the command's.
-		assert.ok(out.endsWith(` -- '/bin/bash' -c 'trap '\\''__pt_ps="\${PIPESTATUS[*]}"; if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/cwd"; printf "%s\\n" "$__pt_ps" >"$BUSYBOX_RUN_DIR/pipestatus"; fi 2>/dev/null'\\'' EXIT; cd build && make | tail -3'`), out);
-		// PIPESTATUS is bash's: another shell reports the directory alone.
+		assert.ok(out.endsWith(` -- '/bin/bash' -c 'trap '\\''{ __pt_ps="\${PIPESTATUS[*]}"; } 2>/dev/null; if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/cwd"; printf "%s\\n" "$__pt_ps" >"$BUSYBOX_RUN_DIR/pipestatus"; fi 2>/dev/null'\\'' EXIT; cd build && make | tail -3'`), out);
+		// PIPESTATUS is bash's name for it (zsh's is `pipestatus`: tests/trap.test.ts runs both);
+		// a shell with neither reports the directory alone.
 		assert.equal(reportTrap("/bin/sh"), `trap 'if [ -n "\${BUSYBOX_RUN_DIR:-}" ]; then pwd -P >"$BUSYBOX_RUN_DIR/cwd"; fi 2>/dev/null' EXIT; `);
 		// The human's view takes no facts: nobody reads them there.
 		assert.ok(!(wrapCommand("ls", { ...BASE, noEnv: true, reportShell: true, passthrough: true }) ?? "").includes("trap"));
@@ -148,8 +151,8 @@ describe("the wrapper itself", () => {
 		assert.ok(!wrapped.includes("--max-bytes"), "no view budget to argue with the TUI stream");
 		// `run -q --prune` printed `pruned=N keep=20` into the person's output.
 		assert.ok(!wrapped.includes("--prune"), "no housekeeping line in the person's output");
-		// The `command` escape must fall through for user commands too.
-		assert.equal(wrapCommand("command jq -r .a f.json", { ...BASE, passthrough: true, noEnv: true }), undefined);
+		// The escape must fall through for user commands too.
+		assert.equal(wrapCommand("jq -r .a f.json # pitime-raw", { ...BASE, passthrough: true, noEnv: true }), undefined);
 	});
 
 	test("the deadline is emitted as given, and absent when the caller gave none", () => {
@@ -208,7 +211,8 @@ describe("settings", () => {
 			assert.ok(text.length > 5, level);
 		}
 		assert.match(describeVerbosity("brief"), /no timeline/);
-		assert.match(RAW_ESCAPE, /`command `/, "the escape must name the exact prefix");
+		assert.match(RAW_ESCAPE, /`# pitime-raw`/, "the escape must name the exact marker");
+		assert.equal(RAW_MARKER, "# pitime-raw");
 	});
 });
 
@@ -277,17 +281,44 @@ describe("runtime buffering", () => {
 	});
 });
 
-describe("the escape works where commands actually start", () => {
-	test("a `command` segment anywhere opts the whole line out", () => {
-		// The first live run showed the model writing `cd /repo && jq ...`: an escape that
-		// only worked as the first word did nothing there.
-		assert.equal(wantsRaw("command jq -r .a f.json"), true);
-		assert.equal(wantsRaw("cd /repo && command jq -r .a f.json"), true);
-		assert.equal(wantsRaw("true; command sha256sum f"), true);
-		assert.equal(wantsRaw("ls | command sort"), true);
-		// Not a builtin in command position: still wrapped.
-		assert.equal(wantsRaw(`echo "command ls"`), false);
-		assert.equal(wantsRaw("echo a && ls"), false);
+describe("the escape is a marker nobody writes by accident", () => {
+	test("the shell's `command` builtin is not an escape, wherever it stands", () => {
+		// Each of these lost its timeline under the old rule, in a real session:
+		for (const command of [
+			// a model bypassing an alias at the end of a chain (4 of 13 calls in one session)
+			"cd /repo && python3 --version && ls -la inv tools && command cat inv/__init__.py",
+			'for f in cases/*.json; do echo "=== $f"; command cat "$f"; done',
+			'cd /repo && echo "--- suite:" && tools/tb; echo "TB_EXIT=$?"; command head -1 ROOT_CAUSE.md',
+			// the lookup this package's own skill recommends
+			"command -v jq",
+			"command -v python3 && make test",
+			// the word inside a quoted pattern, after a `|`
+			'grep -n "ran unwrapped\\|command prefix" src/guard.ts',
+			// and the forms the old rule was written for
+			"command jq -r .a f.json",
+			"cd /repo && command jq -r .a f.json",
+			"true; command sha256sum f",
+			"ls | command sort",
+		]) {
+			assert.equal(wantsRaw(command), false, command);
+			assert.match(wrapCommand(command, BASE) ?? "", / run /, command);
+		}
+	});
+
+	test("`# pitime-raw` at the end of the command is", () => {
+		assert.equal(wantsRaw("jq -r .a f.json # pitime-raw"), true);
+		assert.equal(wantsRaw("cd /repo && jq -r .a f.json  #pitime-raw"), true);
+		assert.equal(wantsRaw(["make test", "# pitime-raw"].join("\n")), true);
+		assert.equal(wrapCommand("cd /repo && jq -r .a f.json # pitime-raw", BASE), undefined);
+	});
+
+	test("the words in a string, a heredoc or another comment are not", () => {
+		assert.equal(wantsRaw('echo "append # pitime-raw to escape"'), false);
+		assert.equal(wantsRaw("echo 'x # pitime-raw'"), false);
+		assert.equal(wantsRaw(["cat > notes.md <<'EOF'", "end a command with # pitime-raw", "EOF"].join("\n")), false);
+		assert.equal(wantsRaw("echo a#pitime-raw"), false, "not a comment: no space before the #");
+		assert.equal(wantsRaw("make test # pitime-rawhide"), false);
+		assert.equal(wantsRaw("make test # pitime-safe"), false);
 	});
 });
 

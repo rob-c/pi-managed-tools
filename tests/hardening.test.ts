@@ -83,6 +83,34 @@ describe("commands that cannot end here", () => {
 		assert.match(detectEndless("echo 'done' && tail -f app.log")?.label ?? "", /tail -f/);
 	});
 
+	test("a background job mid-line, a comment, and an editor that is a script all end", () => {
+		for (const command of [
+			"python3 -m http.server 8000 & sleep 1; curl -s localhost:8000; kill %1",
+			"tail -f app.log & sleep 2; kill $!",
+			"# run the tests; watch for failures\nnpm test",
+			"# Don't run yet\ngit commit -m 'fix guard; watch for regressions'",
+			"GIT_SEQUENCE_EDITOR=true git rebase -i HEAD~3",
+			"git -c sequence.editor=true rebase -i HEAD~3",
+			"vim -es -c '%s/a/b/' -c wq notes.txt",
+			"nvim --headless -c q",
+			"rails dev:cache",
+			"grep foo <<< \"$text\"",
+			"echo $((1<<4))",
+		]) {
+			assert.equal(detectEndless(command), undefined, command);
+		}
+		// And what never ends is still caught, however its flags are clustered or commented.
+		assert.match(detectEndless("tail -fn 5 app.log")?.label ?? "", /tail -f/);
+		assert.match(detectEndless("# don't wait\ntail -f app.log")?.label ?? "", /tail -f/);
+		assert.match(detectEndless('grep foo <<< "$text"\ntail -f app.log')?.label ?? "", /tail -f/);
+		assert.match(detectEndless("rails server")?.label ?? "", /development server/);
+		assert.match(detectEndless("vim notes.txt")?.label ?? "", /editor/);
+	});
+
+	test("a refusal quotes the command as it was written", () => {
+		assert.equal(detectEndless("tail -f 'my app.log'")?.excerpt, "tail -f 'my app.log'");
+	});
+
 	test("a heredoc body is data, not this call's shell", () => {
 		const command = ["cat > notes.md <<'EOF'", "watch the logs", "vim is the editor", "tail -f app.log", "EOF", "echo written"].join("\n");
 		assert.equal(detectEndless(command), undefined);
@@ -189,7 +217,7 @@ describe("old results without their offsets", () => {
 		assert.deepEqual(aged.split("\n"), [
 			"run=R41 exit_code=1 timed_out=false cancelled=false idle=false duration_ms=8421",
 			"timeline_lines=4 shown=4 truncated=false stamp=ns res_ns=41",
-			"--- output, offsets aged out (`err|` marks a stderr line; `busybox log R41 --stream timeline` has the offsets while the capture lasts) ---",
+			"--- output, offsets aged out (`err|` marks a stderr line; `busybox log R41 --stream timeline --lines 1:200` has the offsets while the capture lasts) ---",
 			"collecting",
 			"collected 12 items",
 			"err| warning: slow",

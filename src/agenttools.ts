@@ -42,6 +42,7 @@ import {
 	replaceOneArgs,
 	replaceRequestBody,
 	replaceRequestArgs,
+	replaceResults,
 	type ReplaceEdit,
 	type ReplacePayload,
 	resolveVersion,
@@ -85,6 +86,15 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			max_bytes: Type.Optional(Type.Number({ description: "Byte budget for the printed content (default 16384)." })),
 		}),
 		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			if (params.from_byte !== undefined && (params.lines !== undefined || params.around !== undefined)) {
+				// With `lines` the applet refuses; with `around` it answered a blank line and the same
+				// `next` offset again, for ever.
+				return {
+					content: [{ type: "text", text: "from_byte cannot be combined with 'lines' or 'around': to continue a truncated read, pass from_byte alone" }],
+					details: undefined,
+					isError: true,
+				};
+			}
 			const result = await runAppletJson<PeekPayload>({
 				binDir,
 				applet: "peek",
@@ -106,7 +116,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 		name: "busybox_replace",
 		label: "BusyBox Replace",
 		description:
-			"Replace exact text in one file through `busybox replace`: all edits are validated before anything is written, the write is atomic, " +
+			"Replace exact text in one file through `busybox replace`: each write is atomic, and several edits are first checked together as a dry run, so an edit that would not apply stops the batch before anything is written (only edits that depend on an earlier edit's result can still fail part-way, and the result then says how many applied), " +
 			"and a mismatched 'sha256' (from busybox_peek: the full hash or the short prefix it printed) is refused as stale rather than applied. " +
 			"Each edit states how many matches it expects (default 1); fewer or more matches leaves the file byte-identical and reports the candidate lines. " +
 			"Literal matching only. 'dry_run' prints a bounded diff and writes nothing. " +
@@ -204,6 +214,32 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 					}
 					request = writeRequestFile(replaceRequestBody(params.path, edits));
 					argsOut = replaceRequestArgs({ ...params, requestPath: request.path });
+					if (params.dry_run !== true) {
+						// The applet applies a batch one edit at a time. Checked first as a dry run: if any
+						// edit would not apply, none is written. (Edits that depend on one another can
+						// still pass here and fail for real — the description says so.)
+						const check = await runAppletJson<ReplacePayload>({
+							binDir,
+							applet: "replace",
+							args: replaceRequestArgs({ ...params, dry_run: true, requestPath: request.path }),
+							signal,
+							timeoutMs: 60_000,
+						});
+						const checkFailure = describeAppletFailure(check);
+						const wouldFail = check.json ? replaceResults(check.json).some((each) => each.status !== "ok") : false;
+						if (checkFailure !== undefined || check.json?.error !== undefined || wouldFail) {
+							return {
+								content: [
+									{
+										type: "text",
+										text: `${checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : "replace printed no result")}\nNo files changed: the edits were checked together before any was written.`,
+									},
+								],
+								details: { replace: check.json ?? undefined, exit: check.status, preflight: true },
+								isError: true,
+							};
+						}
+					}
 				}
 				const result = await runAppletJson<ReplacePayload>({
 					binDir,
@@ -215,7 +251,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				const failure = describeAppletFailure(result);
 				const payload = result.json;
 				return {
-					content: [{ type: "text", text: failure ?? (payload ? formatReplace(payload) : "replace printed no result") }],
+					content: [{ type: "text", text: failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true }) : "replace printed no result") }],
 					details: { replace: payload ?? undefined, exit: result.status },
 					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
 				};
@@ -272,7 +308,10 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 					isError: true,
 				};
 			}
-			if (!retrieving && params.argv === undefined && params.shell === undefined) {
+			if (!retrieving && params.argv !== undefined && params.argv.length === 0) {
+			return { content: [{ type: "text", text: "argv is empty: give the program and its arguments, or use 'shell'" }], details: undefined, isError: true };
+		}
+		if (!retrieving && params.argv === undefined && params.shell === undefined) {
 				return { content: [{ type: "text", text: "run needs argv, shell or run_id" }], details: undefined, isError: true };
 			}
 			if (!retrieving && params.argv !== undefined && params.shell !== undefined) {
@@ -326,7 +365,8 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			}
 			// Always give the applet a deadline: it kills the child process group, and this
 			// wrapper only sends a single signal to the applet itself.
-			const budget = params.timeout_s ?? DEFAULT_TIMEOUT_SECONDS;
+			// `run --timeout 0` fires before the command starts, and a negative one is refused.
+			const budget = params.timeout_s !== undefined && params.timeout_s > 0 ? Math.max(1, Math.ceil(params.timeout_s)) : DEFAULT_TIMEOUT_SECONDS;
 			// The same silence watchdog as bash calls: `idle=true` is a hang signature.
 			const idle = readIdleTimeout();
 			// `run` prints its JSON at exit and nothing before: the person watching gets the
@@ -338,7 +378,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				? { argv: params.argv, shell: params.shell }
 				: params.shell !== undefined
 					? { argv: undefined, shell: live.prelude + params.shell }
-					: { argv: ["sh", "-c", `${live.prelude}exec "$@"`, "sh", ...(params.argv ?? [])], shell: undefined };
+					: { argv: ["sh", "-c", `${live.prelude}exec -- "$@"`, "sh", ...(params.argv ?? [])], shell: undefined };
 			const feed = live && onUpdate
 				? startLiveFeed({ handshake: live, onText: (text) => onUpdate({ content: [{ type: "text", text }], details: { live: true } }) })
 				: undefined;
@@ -362,6 +402,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			// point is that a failing test suite still reports its output and status.
 			const wrapperFailed =
 				failure !== undefined ||
+				payload?.status === "error" ||
 				payload?.timed_out === true ||
 				payload?.cancelled === true ||
 				payload?.error !== undefined ||
@@ -369,7 +410,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				// timeout and cancellation clauses were false: no exit code is the tell.
 				payload?.exit_code === -1;
 			return {
-				content: [{ type: "text", text: failure ?? (payload ? formatRun(payload) : "run printed no result") }],
+				content: [{ type: "text", text: failure ?? (payload ? formatRun(payload, { idleSeconds: idle, cwd: params.cwd }) : "run printed no result") }],
 				details: { run: payload ?? undefined, exit: result.status, salvaged: result.json === undefined && payload !== undefined },
 				isError: wrapperFailed,
 			};

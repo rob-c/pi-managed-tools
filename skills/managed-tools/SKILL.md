@@ -152,10 +152,11 @@ anything about causality.
   stripped, so do not strip or re-print them yourself. A run over a second also gets a
   `timing:` line (total, where output began, the longest silence) — that is the quickest
   way to see where the time went.
-- **Byte-exact output, rarely**: prefix one `&&`/`;` segment with `command`
-  (e.g. `command sha256sum f`) and it runs unwrapped — no timeline, no stream tags, no
-  timing. That is the point, so do not do it by reflex: keep the timeline unless a
-  consumer genuinely needs exact bytes.
+- **Exact bytes need nothing from you**: what runs *inside* a command — a pipe into
+  `jq`, a redirect, `sha256sum f` — sees the real bytes; only the result you read back
+  carries the offsets. `command x` is just the shell builtin and runs wrapped like
+  anything else. Ending a command with `# pitime-raw` returns that one result unwrapped
+  (no timeline, no stream tags, no timing): almost never worth it.
 - The wrapper keeps the child's exit status, cwd, shell and environment; it adds
   `PYTHONUNBUFFERED=1`, `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `MAVEN_ARGS=-B -ntp`,
   `GRADLE_OPTS=...console=plain` and a Ruby prelude through `RUBYOPT`, so runtimes stream
@@ -182,7 +183,7 @@ anything about causality.
   its tags are not evidence.
 - **What a result cannot show, it says.** A command that discards a stream
   (`>/dev/null`, `2>/dev/null`), leaves a process in the background, or ran unwrapped
-  via `command` gets a line on its result naming exactly what you cannot know from it.
+  via `# pitime-raw` gets a line on its result naming exactly what you cannot know from it.
   A pipeline ending in `grep`, `head`/`tail`, or a `|| true` mask gets a line saying whose
   exit code the header shows (grep's 1 = "no match"; `head` SIGPIPEs the command).
 - **Two facts about the shell, worth knowing before they bite**: each bash call starts
@@ -290,7 +291,7 @@ one-sentence `summary` and `hints[]` naming the flag that would change the answe
 - **Never reduce the only copy.** Keep the capture (`busybox_run`, `busybox log RUN`) and
   reduce a view of it; a reduction is a lens, not the evidence.
 - **Need exact bytes** (a diff you will edit, JSON you will parse, a checksum): no `brief`.
-  Use `bat --paging=never`, `git diff`, `rg`, or prefix the command with `command`.
+  Use `bat --paging=never`, `git diff` or `rg`, and pipe or redirect it where it is needed.
 - **One call for a run**: `busybox run --brief both` pipes both streams through `brief -d`.
   `--timestamps` silently wins over `--brief` in this build, so choose one.
 - **Unsure**: run it plainly. A re-run costs more than the tokens saved.

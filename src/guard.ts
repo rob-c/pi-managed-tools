@@ -14,10 +14,27 @@
 
 /** Patterns that merge the two streams inside the child, defeating the tags. */
 const MERGE_PATTERNS: { pattern: RegExp; label: string }[] = [
-	{ pattern: /2>\s*&1/, label: "2>&1" },
-	{ pattern: /\|&/, label: "|&" },
-	{ pattern: /(?:^|\s)&>>?/, label: "&>" },
+	{ pattern: /2>\s*&1/g, label: "2>&1" },
+	{ pattern: /\|&/g, label: "|&" },
+	// `&>file` is `>file 2>&1`. Into /dev/null it merges nothing: see `mergesIntoNull`.
+	{ pattern: /(?:^|\s)&>>?(?!>)(?!\s*\/dev\/null(?:\s|$))/g, label: "&>" },
 ];
+
+/**
+ * True when the `2>&1` at `at` joins stderr to a stdout that already goes to /dev/null.
+ *
+ * `make >/dev/null 2>&1` merges nothing: both streams are thrown away, and there is no
+ * `[err]` tag to lose because there is no line. Refusing it refused the commonest idiom in
+ * shell — a real session lost a turn to `… >/dev/null 2>&1; python3 -c …`. A merge into a
+ * *file* (`>srv.log 2>&1`) is still refused: that file is read back as evidence, with the
+ * streams no longer told apart. The order matters and is respected: in `2>&1 >/dev/null`
+ * stderr goes to the original stdout, which is the view.
+ */
+function mergesIntoNull(line: string, at: number): boolean {
+	const before = line.slice(0, at);
+	const start = Math.max(before.lastIndexOf(";"), before.lastIndexOf("|"), before.lastIndexOf("&&") + 1, before.lastIndexOf("("), before.lastIndexOf("{")) + 1;
+	return /(?:^|\s)1?>>?\s*\/dev\/null\s*$/.test(before.slice(start));
+}
 
 /** Declaring a merge intentional: the marker survives as a comment on any shell. */
 export const OVERRIDE_MARKER = "# pitime-safe";
@@ -31,8 +48,13 @@ const TAIL_CHARS = 24;
  * reflex shape the benchmark caught, hence two lines and not one.
  */
 export function tailZone(command: string): string[] {
-	const lines = command.replace(/\s+$/, "").split("\n");
-	return lines.slice(-TAIL_LINES).map((line) => line.slice(-TAIL_CHARS));
+	return tailLines(command).map((line) => line.slice(-TAIL_CHARS));
+}
+
+/** The last lines of a command as the shell reads them: no quoted text, no heredoc bodies, no comments. */
+function tailLines(command: string): string[] {
+	const lines = maskQuotes(stripHeredocs(command)).split("\n").map((line) => line.replace(/(?:^|\s)#.*$/, "")).join("\n").replace(/\s+$/, "").split("\n");
+	return lines.slice(-TAIL_LINES);
 }
 
 export interface MergeHit {
@@ -42,10 +64,15 @@ export interface MergeHit {
 
 /** The merge sitting at the command's tail, if there is one. */
 export function detectTailMerge(command: string): MergeHit | undefined {
-	for (const zone of tailZone(command)) {
+	for (const line of tailLines(command)) {
+		const from = Math.max(0, line.length - TAIL_CHARS);
 		for (const { pattern, label } of MERGE_PATTERNS) {
-			const match = pattern.exec(zone);
-			if (match) return { label, excerpt: zone.trim() };
+			for (const match of line.matchAll(pattern)) {
+				// Only the tail is judged, but the whole line says where stdout was going.
+				if (match.index + match[0].length <= from) continue;
+				if (label === "2>&1" && mergesIntoNull(line, match.index)) continue;
+				return { label, excerpt: line.slice(from).trim() };
+			}
 		}
 	}
 	return undefined;
@@ -53,7 +80,7 @@ export function detectTailMerge(command: string): MergeHit | undefined {
 
 /** The model's explicit declaration that a merge is intentional. */
 export function hasOverride(command: string): boolean {
-	return /(?:^|\s)#\s*pitime-safe\b/.test(command);
+	return /(?:^|\s)#\s*pitime-safe\b/.test(maskQuotes(stripHeredocs(command)));
 }
 
 /** `PI_MANAGED_TOOLS_GUARD=off` disables the block; the notes are not affected. */
@@ -81,7 +108,7 @@ export interface RunFacts {
 }
 
 export interface NoteOptions {
-	/** The whole call ran unwrapped via the `command` prefix. */
+	/** The whole call ran unwrapped: it ended with `# pitime-raw`. */
 	escaped?: boolean;
 	/**
 	 * Notes already given in full this session. A note seen before comes back in a few
@@ -136,13 +163,22 @@ export function resultNotes(command: string, options: NoteOptions = {}): string[
 			`\`${OVERRIDE_MARKER}\` declared: the [out]/[err] tags here are not evidence.`,
 		);
 	}
-	if (/(?:^|[\s;&(])1?>\s*\/dev\/null/.test(command)) {
+	const bare = maskQuotes(stripHeredocs(command));
+	// Both streams thrown away together: `>/dev/null 2>&1`, `&>/dev/null`.
+	const bothNull = /(?:^|[\s;&(])(?:1?>\s*\/dev\/null\s+2>\s*&1|&>>?\s*\/dev\/null)/.test(bare);
+	if (bothNull) {
+		note("both-null", "stdout and stderr were both discarded by this command (`>/dev/null 2>&1`): nothing it printed is known to you.", "both streams were discarded: unknown.");
+	}
+	if (!bothNull && /(?:^|[\s;&(])1?>\s*\/dev\/null/.test(bare)) {
 		note("stdout", "stdout was discarded by this command (`>/dev/null`): its content is unknown to you.", "stdout was discarded (`>/dev/null`): unknown.");
 	}
-	if (/(?:^|[\s;&(])2>\s*\/dev\/null/.test(command)) {
+	if (/(?:^|[\s;&(])2>\s*\/dev\/null/.test(bare)) {
 		note("stderr", "stderr was discarded by this command (`2>/dev/null`): its content is unknown to you.", "stderr was discarded (`2>/dev/null`): unknown.");
 	}
-	if (/(?:^|[\s;])&\s*(?:#.*)?$/m.test(command) && !/\bwaitfor\b|\bwait\b/.test(command)) {
+	// A lone `&` anywhere (not `&&`, `&>`, `>&`, `|&`), unless the command itself waits for or
+	// ends what it started: `sleep 30 & … kill $!` leaves nothing running, and
+	// `sleep 2 & echo started` does although its `&` is not at the end of a line.
+	if (/(?<![&>|<])&(?![&>])/.test(bare) && !/\b(?:waitfor|wait|kill|pkill|killall)\b/.test(bare)) {
 		note(
 			"background",
 			"a process was left running in the background; the timeline stops at this call's exit — poll with `waitfor` before assuming it finished.",
@@ -152,21 +188,21 @@ export function resultNotes(command: string, options: NoteOptions = {}): string[
 	if (options.escaped) {
 		note(
 			"escaped",
-			"this call ran unwrapped (the `command` prefix): no timeline, no stream tags, no timing — byte-exact is all you got.",
-			"ran unwrapped (`command`): no timeline.",
+			"this call ran unwrapped (`# pitime-raw`): no timeline, no stream tags, no timing. What runs inside a command sees exact bytes anyway; leave the marker off unless this result itself must be unprefixed.",
+			"ran unwrapped (`# pitime-raw`): no timeline.",
 		);
 	}
 	// The exit code in the header is the *last pipeline stage's* — three stages make it
 	// read wrong more often than right. `head` closes the pipe early (the first command
 	// dies of SIGPIPE); `grep` makes exit 1 mean "no match"; and `|| true` replaces a
 	// failure with success by design.
-	const stage = lastPipelineStage(command);
+	const { stage, isPiped } = lastPipelineStage(bare);
 	const stages = options.facts?.pipestatus;
 	if (stages !== undefined) {
 		// Known: say what each stage returned, and nothing when they all returned 0.
 		const fact = describePipestatus(stages, options.exitCode);
 		if (fact) notes.push(fact);
-	} else if (/^(?:head|tail)\b/.test(stage)) {
+	} else if (isPiped && /^(?:head|tail)\b/.test(stage)) {
 		note(
 			"head",
 			"the pipeline ends in `head`/`tail`: the exit_code shown is theirs, not the command's — the command is killed by SIGPIPE when it closes the pipe, so its own status is unknown.",
@@ -176,9 +212,10 @@ export function resultNotes(command: string, options: NoteOptions = {}): string[
 	// Only when it applies: with the header's code known, a `grep` that matched (0) needs
 	// no caveat at all.
 	if (/^grep\b/.test(stage) && (options.exitCode === undefined || options.exitCode === 1)) {
-		note("grep", "the pipeline ends in `grep`: exit_code 1 means no match, not a failed command.", "`grep` exit 1 = no match.");
+		// "The pipeline ends in" only where there is a pipeline: a bare `grep -c "a|b" f` has none.
+		note("grep", `${isPiped ? "the pipeline ends in `grep`" : "this is a `grep`"}: exit_code 1 means no match, not a failed command.`, "`grep` exit 1 = no match.");
 	}
-	if (/\|\|\s*(?:true|:)\b/.test(command)) {
+	if (/\|\|\s*(?:true\b|:(?=\s|;|$))/m.test(command)) {
 		note(
 			"or-true",
 			"a segment's failure may be hidden by `|| true`: the exit_code shown is `true`'s, not that command's.",
@@ -235,7 +272,7 @@ function stripHeredocs(command: string): string {
 			continue;
 		}
 		out.push(line);
-		const start = /<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/.exec(line);
+		const start = /(?<![<\w)$])<<(?!<)(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/.exec(line);
 		if (start) {
 			stripTabs = start[1] === "-";
 			terminator = start[2] ?? start[3] ?? start[4];
@@ -258,7 +295,12 @@ export function maskQuotes(command: string): string {
 	for (let i = 0; i < command.length; i++) {
 		const char = command[i] as string;
 		if (quote === undefined) {
-			if (char === "\\" && i + 1 < command.length) {
+			if (char === "#" && (i === 0 || /\s/.test(command[i - 1] as string))) {
+				const end = command.indexOf("\n", i);
+				const stop = end < 0 ? command.length : end;
+				out += command.slice(i, stop);
+				i = stop - 1;
+			} else if (char === "\\" && i + 1 < command.length) {
 				out += "__";
 				i++;
 			} else if (char === "'" || char === '"') {
@@ -300,6 +342,8 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
 		case "nvim":
 		case "nano":
 		case "pico":
+			// Ex mode and headless runs are scripts: they read their commands and exit.
+			if (has(/\s(?:-[eE]s|--headless)\s/)) return undefined;
 			return { label: "an editor waits for keys nobody can press", rewrite: "change files with the edit tool or `busybox replace`, and read them with the read tool" };
 		case "emacs":
 			if (has(/\s--?batch\s/)) return undefined;
@@ -316,7 +360,7 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
 			if (has(/\s-(?:l|b|n)\b/)) return undefined;
 			return { label: "`top` redraws until interrupted", rewrite: "`top -l 1` on macOS or `top -b -n 1` on Linux prints once; `ps aux` also does" };
 		case "tail":
-			if (!isLast || !has(/\s(?:-[A-Za-z0-9]*[fF]\b|--follow\b)/) || has(/\s--pid\b/)) return undefined;
+			if (!isLast || !has(/\s(?:-[A-Za-z0-9]*[fF][A-Za-z0-9]*\b|--follow\b)/) || has(/\s--pid\b/)) return undefined;
 			return { label: "`tail -f` follows until interrupted", rewrite: "read what is there now (`tail -n 50 FILE`), or wait for a line with `busybox waitfor`; inside a pipeline that ends (`tail -f FILE | grep -m1 ready`) it is fine" };
 		case "journalctl":
 			if (!isLast || !has(/\s(?:-[A-Za-z]*f\b|--follow\b)/)) return undefined;
@@ -328,7 +372,7 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
 			if (!has(/\s(?:infinity|inf)\s/)) return undefined;
 			return { label: "`sleep infinity` never returns", rewrite: "sleep for a number of seconds, or wait for a condition with `busybox waitfor`" };
 		case "git":
-			if (has(/\srebase\s(?:.*\s)?(?:-i|--interactive)\s/)) {
+			if (!/(?:^|\s)(?:GIT_SEQUENCE_EDITOR=|(?:-c\s+)?sequence\.editor=)/.test(stage) && has(/\srebase\s(?:.*\s)?(?:-i|--interactive)\s/)) {
 				return { label: "an interactive rebase opens an editor", rewrite: "`git rebase <base>` without `-i`, or script the todo list with `GIT_SEQUENCE_EDITOR`" };
 			}
 			if (has(/\sadd\s(?:.*\s)?(?:-i|-p|--interactive|--patch)\s/)) {
@@ -375,7 +419,7 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
 		case "jekyll":
 		case "next":
 		case "vite":
-			if (isLast && has(/^\s(?:run|s|server|serve|dev)\b/)) return { label: "a development server runs until stopped", rewrite: SERVER_HINT };
+			if (isLast && has(/^\s(?:run|s|server|serve|dev)\s/)) return { label: "a development server runs until stopped", rewrite: SERVER_HINT };
 			return undefined;
 		default:
 			return undefined;
@@ -397,16 +441,34 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
  * was read as a pipe and what followed it as a command. `# pitime-safe` overrides it.
  */
 export function detectEndless(command: string): EndlessHit | undefined {
-	for (const line of maskQuotes(stripHeredocs(command)).split("\n")) {
-		const code = line.replace(/\s+#.*$/, "");
+	const written = stripHeredocs(command);
+	const original = written.split("\n");
+	let inArray = false;
+	for (const [number, line] of maskQuotes(written).split("\n").entries()) {
+		const code = line.replace(/(?:^|\s)#.*$/, "").replace(/(?<![&>|<])&(?![&>])/g, "&;");
+		// The lines of a multi-line array (`editors=(` … `)`) are its members, not commands.
+		if (inArray) {
+			if (code.includes(")")) inArray = false;
+			continue;
+		}
+		if (/[A-Za-z_][A-Za-z0-9_]*\+?=\([^)]*$/.test(code)) {
+			inArray = true;
+			continue;
+		}
 		for (const statement of code.split(/&&|\|\||;/)) {
-			const trimmed = statement.trim();
+			// A `case` label (`vi|vim|nvim)`) is a pattern in front of the statement, not part of it.
+			const trimmed = statement.trim().replace(/^[^\s()]+(?:\s*\|\s*[^\s()]+)*\)\s*/, "");
 			// Backgrounded: the call returns, whatever the process does.
 			if (trimmed === "" || /&\s*$/.test(trimmed)) continue;
 			const stages = trimmed.split(/\|(?!\|)/);
 			for (const [index, stage] of stages.entries()) {
 				const hit = endlessStage(stage, index === stages.length - 1);
-				if (hit) return { ...hit, excerpt: trimmed.length > 60 ? `${trimmed.slice(0, 59)}…` : trimmed };
+				if (hit) {
+					// Masking keeps every character's place, so the statement can be read back as written.
+					const at = line.indexOf(trimmed);
+					const shown = at >= 0 && !code.includes("&;") ? (original[number] ?? trimmed).slice(at, at + trimmed.length) : (original[number] ?? trimmed).trim();
+					return { ...hit, excerpt: shown.length > 60 ? `${shown.slice(0, 59)}…` : shown };
+				}
 			}
 		}
 	}
@@ -429,9 +491,17 @@ export function endlessReason(hit: EndlessHit): string {
  * quotes, which only ever makes the note fire a little early, never lie about the stage
  * it names.
  */
-function lastPipelineStage(command: string): string {
+/**
+ * The last stage of the last line, and whether that line pipes into it at all.
+ *
+ * Given the command with quoted text masked: `grep -c "a|tail" f` has no pipe, and in
+ * `make || tail -5 log` the `||` is not one either — both used to be told their exit
+ * status was `tail`'s and the command had died of SIGPIPE.
+ */
+function lastPipelineStage(command: string): { stage: string; isPiped: boolean } {
 	const last = command.trimEnd().split("\n").pop() ?? "";
-	const stripped = last.replace(/\s*&\s*$/, "").replace(/\s*#.*$/, "");
-	const segments = stripped.split("|");
-	return (segments[segments.length - 1] ?? "").trim();
+	const stripped = last.replace(/\s*&\s*$/, "").replace(/(?:^|\s)#.*$/, "");
+	const statement = stripped.split(/&&|\|\||;/).pop() ?? "";
+	const segments = statement.split("|");
+	return { stage: (segments[segments.length - 1] ?? "").trim(), isPiped: segments.length > 1 };
 }

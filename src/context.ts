@@ -42,7 +42,7 @@ export const AGED_MARKER = "--- output, offsets aged out";
 
 /** The marker line, naming the command that still has the offsets while the capture lasts. */
 export function agedMarker(runId?: string): string {
-	const where = runId ? `; \`busybox log ${runId} --stream timeline\` has the offsets while the capture lasts` : "";
+	const where = runId ? `; \`busybox log ${runId} --stream timeline --lines 1:200\` has the offsets while the capture lasts` : "";
 	return `${AGED_MARKER} (\`err|\` marks a stderr line${where}) ---`;
 }
 

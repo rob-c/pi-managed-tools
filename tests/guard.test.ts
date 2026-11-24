@@ -14,7 +14,9 @@ describe("the tail-zone merge guard", () => {
 	test("catches the reflex shapes at the command's tail", () => {
 		for (const command of [
 			"cmd >srv.log 2>&1 &",
-			"cmd >/dev/null 2>&1",
+			"make > build.log 2>&1",
+			// stderr to the *original* stdout, which is the view: the order matters.
+			"cmd 2>&1 >/dev/null",
 			"make -j8 2>&1",
 			"python3 app.py |& grep ERROR",
 			"cmd &> out.txt",
@@ -24,6 +26,40 @@ describe("the tail-zone merge guard", () => {
 			assert.ok(hit, `${command} should be caught`);
 			assert.ok(hit.excerpt.length > 0);
 		}
+	});
+
+	test("a discard of both streams merges nothing, and is not refused", () => {
+		// `>/dev/null 2>&1` used to be refused "because the timeline loses the [err] tag":
+		// there is no line to lose it from. A real session lost a turn to the second of these.
+		for (const command of [
+			"cmd >/dev/null 2>&1",
+			"which gdb lldb > /dev/null 2>&1 && echo found",
+			"python3 -c 'x=1' >/dev/null 2>&1; python3 -c 'print(2)'",
+			"make &>/dev/null",
+			"make &>> /dev/null",
+			"if ! busybox test -x bin/x >/dev/null 2>&1; then echo missing; fi",
+		]) {
+			assert.equal(detectTailMerge(command), undefined, command);
+		}
+		// The result says what that cost: nothing the command printed is known.
+		assert.match(resultNotes("cmd >/dev/null 2>&1").join("\n"), /stdout and stderr were both discarded/);
+		assert.doesNotMatch(resultNotes("cmd >/dev/null 2>&1").join("\n"), /^stdout was discarded/m);
+	});
+
+	test("text that only mentions a merge is not one", () => {
+		for (const command of [
+			'grep -n "2>&1" src/guard.ts',
+			'git commit -m "ban 2>&1"',
+			"ls # was: ls 2>&1",
+			"rg -n '\\|&' src",
+			["cat > notes.md <<'EOF'", "never end a command with 2>&1", "EOF"].join("\n"),
+			["python3 -c \"", "import subprocess", "print(subprocess.run('ls 2>&1', shell=True))", '"'].join("\n"),
+		]) {
+			assert.equal(detectTailMerge(command), undefined, command);
+		}
+		// Nor is a quoted marker a declaration.
+		assert.equal(hasOverride('git commit -m "explain the # pitime-safe marker"'), false);
+		assert.equal(hasOverride("make 2>&1 # pitime-safe"), true);
 	});
 
 	test("catches a merge on the second-to-last line", () => {
@@ -119,7 +155,8 @@ describe("what the result must state about its own holes", () => {
 	});
 
 	test("an escaped call says exactly what it did not capture", () => {
-		const notes = resultNotes("command jq -r .a f.json", { escaped: true });
+		const notes = resultNotes("jq -r .a f.json # pitime-raw", { escaped: true });
+		assert.ok(notes.some((note) => /`# pitime-raw`/.test(note)), "it names what did it");
 		assert.ok(notes.some((note) => /no timeline, no stream tags/.test(note)));
 	});
 });

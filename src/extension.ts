@@ -81,7 +81,6 @@ import {
 	PERL_PRELUDE,
 	PERL_PRELUDE_NAME,
 	PIPESTATUS_FILE,
-	RAW_ESCAPE,
 	PTY_MODES,
 	readPtyMode,
 	readSwitch,
@@ -112,7 +111,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.23.0 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.24.0 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**
@@ -130,7 +129,7 @@ function envGuidelines(): string[] {
 	return [
 		"Invoke the packaged binaries by bare name (rg, fd, bat, jq, scc, busybox); never an absolute path such as /usr/bin/jq or /opt/homebrew/bin/gh.",
 		"Wrap multi-step shell logic as busybox sh -c '...' — loops, pipelines, several statements — and use plain bash only for arrays, ${v^^} or mapfile.",
-		`Every bash call comes back as a timeline: "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" per line (seconds since the command started), so ordering is real.${ditto} ${RAW_ESCAPE}`,
+		`Every bash call comes back as a timeline: "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" per line (seconds since the command started), so ordering is real.${ditto}`,
 		"Each bash call starts fresh in the session's cwd: `cd` does not persist between calls — `cd` within the call, or use absolute paths.",
 		"A command's stdin is empty here: a read returns end-of-file at once, so a prompt (`[y/N]`, a password) takes its default or fails instead of waiting — nobody can answer it. Give the answer in the command: `printf 'y\\n' | cmd`, `cmd < file`, a `<<'EOF'` heredoc, a `--yes` flag, or busybox_run's `stdin`.",
 		"Nobody can press a key or Ctrl-C either: a pager, an editor, `tail -f`, `watch` or a foreground server never ends here and is refused before it runs. Start anything that must keep running with busybox_job, and stop it when done.",
@@ -279,7 +278,9 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 	// (120s unless PI_MANAGED_TOOLS_TIMEOUT says otherwise), which is what stops a hang from
 	// costing the model minutes of silence.
 	const asked = typeof timeoutSeconds === "number" && timeoutSeconds > 0 ? timeoutSeconds : undefined;
-	const budget = asked ? Math.max(0, asked - 1) : wrap.timeoutSeconds > 0 ? wrap.timeoutSeconds : undefined;
+	// Never 0: `run --timeout 0` fires at once (measured: `timeout: 1` ended an `echo` at 2 ms
+	// with a TIMEOUT notice and no output).
+	const budget = asked ? Math.max(1, Math.ceil(asked - 1)) : wrap.timeoutSeconds > 0 ? wrap.timeoutSeconds : undefined;
 	const wrapped = wrapCommand(command, {
 		busybox: busyboxBinaryPath(BIN_DIR),
 		shell: piShell(),
@@ -489,9 +490,11 @@ function environmentSection(): string {
 	// is this build's own shape, and the terminal is only described if one was granted.
 	const shape = build?.stamp ?? DEFAULT_STAMP;
 	const hasPty = wrap.pty !== "off" && build?.pty !== false;
-	const terminal = hasPty
-		? " The child runs under a split pseudo-terminal (stdout a tty, stderr a pipe), so `isatty()` is true and line-buffered programs report real intervals."
-		: " The child's streams are plain pipes here (`isatty()` is false).";
+	const terminal = !hasPty
+		? " The child's streams are plain pipes here (`isatty()` is false)."
+		: wrap.pty === "split"
+			? " The child runs under a split pseudo-terminal (stdout a tty, stderr a pipe), so `isatty()` is true and line-buffered programs report real intervals."
+			: ` The child runs under one pseudo-terminal for both streams (pty mode \`${wrap.pty}\`): \`isatty()\` is true, and every line is tagged "out" — the tags do not tell stdout from stderr in this mode.`;
 	const buffering = wrap.unbuffer
 		? " Where a program's stdout is not the terminal — a stage inside a pipeline, output sent to a file — buffering is switched off through the environment for Python, Ruby, Perl and Lua (and for C-stdio programs on macOS); elsewhere such a stage may hold its lines until it flushes, so use `grep --line-buffered`, `sed -u` or `stdbuf -oL` when its timing matters."
 		: "";
@@ -502,7 +505,7 @@ function environmentSection(): string {
 				+ " read the offsets to tell a warning printed before a failure from one printed in a block at the end,"
 				+ ` and a burst sharing one offset is a writer that flushed at once.${compactStampsEnabled() ? ' Within such a burst the offset is printed once: "[= out]" means "the same offset as the line above".' : ""}${terminal}${buffering}`
 				+ " A result opens with what happened only when that is not the command's own exit (`TIMEOUT`, `IDLE`, `CANCELLED`, `KILLED`); a view marked `truncated=true` shows the head and the tail, and the line after it names the omitted range and how to read it."
-				+ " The `command` prefix runs one segment unwrapped for exact bytes (a checksum, a parser's input) — rarely worth it: it returns no timeline, no stream tags, no timing."
+				+ " What runs inside a command sees exact bytes already (a pipe, a redirect, a checksum); only the result you read carries the offsets."
 			: "";
 	// The applet directory is stated only when it exists: a claim that does not match
 	// the PATH is worse than no claim, and the model is told not to probe.
@@ -779,7 +782,7 @@ export default function (pi: ExtensionAPI) {
 	 */
 	pi.on("tool_call", (event) => {
 		if (!isToolCallEventType("bash", event)) return;
-		if (settings.rewritePaths) {
+		if (readSettings().rewritePaths) {
 			// Applet names count as ours once linked: `/usr/bin/xxd` bypasses the PATH
 			// order exactly like `/usr/bin/jq` does.
 			const names =
@@ -801,7 +804,7 @@ export default function (pi: ExtensionAPI) {
 			if (merge) return { block: true, reason: blockReason(merge) };
 			// The other thing that cannot work here: a command that only ends when somebody
 			// presses a key. It would sit until the deadline and come back as a TIMEOUT.
-			// Not for a direct `busybox …` call or the `command` escape: those are not ours.
+			// Not for a direct `busybox …` call or a `# pitime-raw` one: those are not ours.
 			if (!isWrapped(event.input.command) && !wantsRaw(event.input.command)) {
 				const endless = detectEndless(event.input.command);
 				if (endless) return { block: true, reason: endlessReason(endless) };
@@ -836,16 +839,27 @@ export default function (pi: ExtensionAPI) {
 		// wrapped view, its first lines — the `run=` header among them — are gone, and
 		// with them the run id, the exit status and every notice below. They are still in
 		// what pi kept aside, so they are put back, and the cut is said.
-		let header = parseHeader(text);
+		// A call that asked to run unwrapped has no header, whatever its output looks like.
+		const isRaw = wantsRaw(command);
+		let header = isRaw ? undefined : parseHeader(text);
+		let cutByPi = false;
 		const details = (event.details ?? undefined) as { truncation?: { truncated?: boolean }; fullOutputPath?: string } | undefined;
 		const structured = (event as { structuredContent?: { output?: unknown } }).structuredContent;
-		if (!header && details?.truncation?.truncated && parseTimeline(text).length > 0) {
+		// Not gated on timeline lines being left: one output line over 50 KB (minified JSON, a
+		// long log line) leaves none, and that result used to come back with no header, no
+		// TIMEOUT notice and no `piTime` at all.
+		if (!header && !isRaw && details?.truncation?.truncated) {
 			const full = typeof structured?.output === "string" ? structured.output.slice(0, 512) : details.fullOutputPath ? readHead(details.fullOutputPath) : "";
 			const lost = full.split("\n").filter((line) => /^(?:run=R\d+ |timeline_lines=)/.test(line));
 			if (lost.length > 0 && /^run=R\d+ /.test(lost[0] as string)) {
 				const runId = /^run=(R\d+) /.exec(lost[0] as string)?.[1];
-				text = `${lost.join("\n")}\n--- timeline ---\n${text}`;
+				// The counts line was written before pi cut the view: `shown=287 truncated=false`
+				// above 197 lines is false. It is restated for what is left.
+				const kept = parseTimeline(text).length;
+				const restated = lost.map((line) => line.replace(/^(timeline_lines=\d+) shown=\d+ truncated=(?:true|false)/, `$1 shown=${kept} truncated=true`));
+				text = `${restated.join("\n")}\n--- timeline ---\n${text}`;
 				header = parseHeader(text);
+				cutByPi = true;
 				extra.push(
 					`pi kept only the end of this view (its own 50 KB / 2000-line limit), so the lines above start partway through; the header was restored from the full output. The capture is complete: busybox log ${runId} --stream timeline --lines 1:40 reads the start, --match STR finds a literal.`,
 				);
@@ -854,11 +868,11 @@ export default function (pi: ExtensionAPI) {
 
 		// A one-liner is not a timing problem: only a run long enough to have shape earns
 		// the extra line.
-		const summary = summarizeTiming(parseTimeline(text), parseDurationMs(text));
+		const summary = header ? summarizeTiming(parseTimeline(text), parseDurationMs(text)) : undefined;
 		if (summary) extra.push(summary);
 		// A truncated view is only useful if the model can say what it wants next — and
 		// only honest if it says whether the part it lacks holds errors.
-		if (header?.truncated) {
+		if (header?.truncated && !cutByPi) {
 			const stderrTotal = await stderrLineCount(header.runId, ctx?.signal).catch(() => undefined);
 			const hint = truncationHint(text, { stderrTotal });
 			if (hint) extra.push(hint);
@@ -866,19 +880,24 @@ export default function (pi: ExtensionAPI) {
 		// How it ended, when that was not the command's own exit, goes FIRST: a timeout
 		// used to open with `exit_code=-1`, then up to 48 KB of output, and only then say
 		// that nothing had failed.
-		const notice = outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined);
+		const notice = header ? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined) : undefined;
 		if (notice) before.push(notice);
 		// What the command hid from its own result — or, where the run reported it, what
 		// actually happened: each pipeline stage's status, the directory it ended in.
 		const facts = header ? readRunFacts(header.runId, ctx?.cwd) : undefined;
-		extra.push(
-			...resultNotes(command, {
-				escaped: !header && wantsRaw(command),
-				seen: seenNotes,
-				facts,
-				exitCode: header?.exitCode,
-			}),
-		);
+		// A call pi itself aborted or timed out has no exit status to annotate: notes about
+		// "the exit_code shown" under `Command aborted` describe a number that is not there.
+		const isAborted = !header && (event as { isError?: boolean }).isError === true && /^Command (?:aborted|timed out)/m.test(text);
+		if (!isAborted) {
+			extra.push(
+				...resultNotes(command, {
+					escaped: !header && isRaw,
+					seen: seenNotes,
+					facts,
+					exitCode: header?.exitCode,
+				}),
+			);
+		}
 
 		const body = header && compactStampsEnabled() ? compactStamps(text) : text;
 		if (before.length === 0 && extra.length === 0 && body === text && !header) return;
@@ -981,7 +1000,13 @@ export default function (pi: ExtensionAPI) {
 					onView: ({ command, view, notice }) => {
 						if (event.excludeFromContext || !parseHeader(view)) return;
 						const digest = summarizeTiming(parseTimeline(view), parseDurationMs(view));
-						const shown = compactStampsEnabled() ? compactStamps(view) : view;
+						// The run id is taken out: this capture lived in a private folder that is already
+						// removed, and `busybox log R1` from the model would read some other run's `R1`
+						// (measured: it returned the session-start probe).
+						const unkept = view
+							.replace(/^run=R\d+ /, "run=(not-kept) ")
+							.replace(/; `log R\d+ --stream timeline' has them\]/, "; the capture of a `!` command is not kept]");
+						const shown = compactStampsEnabled() ? compactStamps(unkept) : unkept;
 						userViews.push({ command, endedAt: Date.now(), view: [shown.trimEnd(), ...(digest ? [digest] : []), ...(notice ? [notice] : [])].join("\n") });
 						if (userViews.length > 40) userViews.shift();
 					},
