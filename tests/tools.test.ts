@@ -7,30 +7,40 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import {
 	allowUnverified,
+	APPLET_DIRNAME,
+	chooseApplets,
+	CORE_APPLETS,
 	compareVersions,
+	ensurePathOrder,
 	fetchAssetDigest,
 	fetchLatestVersion,
 	installTool,
 	inspectTools,
 	MANAGED_TOOL_IDS,
 	MANAGED_TOOLS,
+	needsUpdate,
+	NEVER_APPLETS,
 	parseVersion,
+	readAppletPolicy,
 	readSettings,
 	readState,
 	readToolVersion,
+	resolveAsset,
 	findToolId,
 	releaseTarget,
 	rewriteToolPaths,
 	sha256File,
 	shouldCheck,
 	statePath,
+	syncBusyboxApplets,
 	targetFor,
+	type AppletPolicy,
 	type ToolId,
 	updateTools,
 	writeState,
@@ -46,7 +56,6 @@ const FIXTURE_VERSIONS: Record<string, string> = {
 	"BurntSushi/ripgrep": "15.2.0",
 	"sharkdp/bat": "0.26.1",
 	"j178/prek": "0.5.11",
-	"rtk-ai/rtk": "1.2.1",
 	"casey/just": "1.59.0",
 	"tomnomnom/gron": "0.7.1",
 	"koalaman/shellcheck": "0.11.0",
@@ -66,7 +75,7 @@ const FIXTURE_VERSIONS: Record<string, string> = {
 	"johnkerl/miller": "6.22.0",
 	"chmln/sd": "1.1.0",
 	"Wilfred/difftastic": "0.72.0",
-	"rob-c/busybox-static": "1.39.0-aac079e",
+	"rob-c/busybox-static": "0.4.0",
 };
 
 /** Installed version per tool, equal to FIXTURE_VERSIONS so nothing looks stale. */
@@ -656,9 +665,9 @@ describe("check cooldown and settings", () => {
 	test("a tool with no release for this platform never forces a check", () => {
 		const binDir = join(workDir, "bin");
 		seedAllBinaries(binDir, {}, "win32");
-		// rtk publishes no aarch64-pc-windows-msvc archive, so its absence there is
+		// sd publishes no aarch64-pc-windows-msvc archive, so its absence there is
 		// permanent. It must not make every Windows-on-ARM start hit the network.
-		rmSync(join(binDir, "rtk.exe"), { force: true });
+		rmSync(join(binDir, "sd.exe"), { force: true });
 		const now = Date.now();
 		assert.equal(shouldCheck({ checkedAt: now, latest: {} }, 12, binDir, "win32", "arm64", now), false);
 		assert.equal(shouldCheck({ checkedAt: now, latest: {} }, 12, binDir, "win32", "x64", now), true);
@@ -682,25 +691,23 @@ describe("check cooldown and settings", () => {
 describe("extended registry", () => {
 	test("asset names match each project's release page, including the version-less ones", () => {
 		assert.equal(MANAGED_TOOLS.bat.assetName("0.26.1", TARGET), "bat-v0.26.1-aarch64-apple-darwin.tar.gz");
-		// prek and rtk publish no version in the filename, so a version bump must
-		// not change the asset the plugin asks for.
+		// prek publishes no version in the filename, so a version bump must not change
+		// the asset the plugin asks for.
 		assert.equal(MANAGED_TOOLS.prek.assetName("0.5.11", TARGET), "prek-aarch64-apple-darwin.tar.gz");
-		// The plain rtk- build bundles a BUSL-1.1 engine; rtk-oss is the Apache-2.0 build.
-		assert.equal(MANAGED_TOOLS.rtk.assetName("1.2.1", TARGET), "rtk-oss-aarch64-apple-darwin.tar.gz");
 	});
 
 	test("only fd and ripgrep are consumed by a pi built-in tool", () => {
 		assert.deepEqual(MANAGED_TOOLS.fd.consumedBy, ["find"]);
 		assert.deepEqual(MANAGED_TOOLS.rg.consumedBy, ["grep"]);
-		for (const toolId of ["bat", "prek", "rtk"] as const) {
+		for (const toolId of ["bat", "prek"] as const) {
 			assert.deepEqual(MANAGED_TOOLS[toolId].consumedBy, []);
 		}
 	});
 
 	test("a tool's own platform gate overrides the shared one", () => {
-		assert.equal(targetFor(MANAGED_TOOLS.rtk, "win32", "arm64"), undefined);
-		assert.equal(targetFor(MANAGED_TOOLS.rtk, "win32", "x64"), "x86_64-pc-windows-msvc.zip");
-		assert.equal(targetFor(MANAGED_TOOLS.rtk, "darwin", "arm64"), TARGET);
+		assert.equal(targetFor(MANAGED_TOOLS.sd, "win32", "arm64"), undefined);
+		assert.equal(targetFor(MANAGED_TOOLS.sd, "win32", "x64"), "x86_64-pc-windows-msvc");
+		assert.equal(targetFor(MANAGED_TOOLS.sd, "darwin", "arm64"), "aarch64-apple-darwin");
 		// A tool without a gate still refuses an architecture with no prebuilt build.
 		assert.equal(targetFor(MANAGED_TOOLS.bat, "linux", "arm"), undefined);
 	});
@@ -752,17 +759,17 @@ describe("extended registry", () => {
 		assert.ok(existsSync(join(binDir, "sg")));
 	});
 
-	test("rtk is skipped rather than failed on windows arm64", async () => {
-		const { fetchImpl } = fakeFetch({ latest: { "rtk-ai/rtk": "1.2.1" } });
+	test("a tool with no release for windows arm64 is skipped, not failed", async () => {
+		const { fetchImpl } = fakeFetch({ latest: { "chmln/sd": "1.1.0" } });
 		const report = await inspectTools({
 			binDir: join(workDir, "bin"),
 			fetchImpl,
 			plat: "win32",
 			architecture: "arm64",
 		});
-		const rtk = report.tools.find((tool) => tool.tool === "rtk");
-		assert.equal(rtk?.supported, false);
-		assert.equal(rtk?.latest, undefined);
+		const sd = report.tools.find((tool) => tool.tool === "sd");
+		assert.equal(sd?.supported, false);
+		assert.equal(sd?.latest, undefined);
 		// Other tools on the same platform are still checked.
 		assert.equal(report.tools.find((tool) => tool.tool === "fd")?.supported, true);
 	});
@@ -1209,16 +1216,16 @@ describe("integrity", () => {
 	});
 
 	test("the update path marks an unsupported platform as skipped, not failed", async () => {
-		const { fetchImpl } = fakeFetch({ latest: { "rtk-ai/rtk": "1.2.1", "sharkdp/fd": "10.5.2" } });
+		const { fetchImpl } = fakeFetch({ latest: { "chmln/sd": "1.1.0", "sharkdp/fd": "10.5.2" } });
 		const report = await updateTools({
 			binDir: join(workDir, "bin-win-arm"),
 			fetchImpl,
 			plat: "win32",
 			architecture: "arm64",
 		});
-		const rtk = report.tools.find((tool) => tool.tool === "rtk");
-		assert.equal(rtk?.supported, false);
-		assert.equal(rtk?.action, "skipped");
+		const sd = report.tools.find((tool) => tool.tool === "sd");
+		assert.equal(sd?.supported, false);
+		assert.equal(sd?.action, "skipped");
 		// The global verdict stays true because other tools do have a release here.
 		assert.equal(report.supported, true);
 	});
@@ -1256,5 +1263,240 @@ describe("integrity", () => {
 			await fetchAssetDigest(MANAGED_TOOLS.fd, "10.5.2", "fd-v10.5.2-aarch64-apple-darwin.tar.gz", { fetchImpl }),
 			hex,
 		);
+	});
+});
+
+describe("busybox applets", () => {
+	/** A stand-in multicall binary: `--list` prints applets, anything else names argv[0]. */
+	function fakeBusybox(path: string, applets: string[], options: { empty?: boolean } = {}): string {
+		mkdirSync(join(path, ".."), { recursive: true });
+		if (options.empty) {
+			writeFileSync(path, "");
+			return path;
+		}
+		writeFileSync(
+			path,
+			[
+				"#!/bin/sh",
+				'if [ "$1" = "--list" ]; then',
+				`  printf '%s\\n' ${applets.join(" ")}`,
+				"  exit 0",
+				"fi",
+				'echo "applet $(basename "$0")"',
+				"",
+			].join("\n"),
+		);
+		chmodSync(path, 0o755);
+		return path;
+	}
+
+	function sync(applets: string[], options: { policy?: AppletPolicy; empty?: boolean } = {}) {
+		const binDir = join(workDir, "bin");
+		const appletDir = join(workDir, "agent", APPLET_DIRNAME);
+		const busybox = fakeBusybox(join(binDir, "busybox"), applets, options);
+		const result = syncBusyboxApplets({ binDir, appletDir, busyboxPath: busybox, policy: options.policy ?? "core" });
+		return { result, appletDir, binDir };
+	}
+
+	test("a linked applet name reaches the multicall binary", onlyOnPosix, () => {
+		const { result, appletDir } = sync(["xxd", "sha256sum", "nproc"]);
+		assert.deepEqual(result.linked, ["nproc", "sha256sum", "xxd"]);
+		// This is the whole point of the directory: argv[0] selects the applet.
+		const run = spawnSync(join(appletDir, "xxd"), [], { encoding: "utf-8" });
+		assert.equal(run.status, 0, run.stderr);
+		assert.equal(run.stdout.trim(), "applet xxd");
+	});
+
+	test("links point at the installed binary absolutely, so a symlinked parent cannot break them", onlyOnPosix, () => {
+		const { appletDir, binDir } = sync(["xxd"]);
+		// Relative targets are resolved from the real directory: under a symlinked
+		// parent (macOS /tmp → /private/tmp) `..` walks through the target side.
+		assert.equal(readlinkSync(join(appletDir, "xxd")), join(binDir, "busybox"));
+	});
+
+	test("the core policy leaves GNU-divergent names and shells out of the directory", onlyOnPosix, () => {
+		const available = ["awk", "sed", "grep", "find", "tar", "sh", "xxd", "hexdump", "timeout", "nproc"];
+		const { result } = sync(available);
+		assert.deepEqual(result.linked, ["hexdump", "nproc", "timeout", "xxd"]);
+		// busybox has no applet named after a dedicated tool, but the promise that a
+		// bare name runs the static build must not depend on that staying true.
+		for (const name of CORE_APPLETS) assert.ok(!MANAGED_TOOLS.busybox.provides?.includes(name));
+	});
+
+	test("the all policy exposes everything this build has except the never list", onlyOnPosix, () => {
+		const available = ["sed", "awk", "xxd", "sh", "mount", "httpd", "jq"];
+		const { result } = sync(available, { policy: "all" });
+		// `jq` is filtered because this package ships a dedicated jq.
+		assert.deepEqual(result.linked, ["awk", "sed", "xxd"]);
+		assert.ok(NEVER_APPLETS.includes("sh"));
+		assert.ok(NEVER_APPLETS.includes("mount"));
+		assert.ok(NEVER_APPLETS.includes("httpd"));
+	});
+
+	test("an applet the build was not compiled with is reported, not linked", onlyOnPosix, () => {
+		const { result, appletDir } = sync(["xxd"]);
+		assert.deepEqual(result.linked, ["xxd"]);
+		assert.ok(result.unavailable.includes("cpio"), "a core applet missing from the build is listed");
+		assert.deepEqual(readdirSync(appletDir), ["xxd"]);
+	});
+
+	test("an empty busybox is never linked: it runs on Linux and does nothing", onlyOnPosix, () => {
+		const { result, appletDir } = sync(["xxd"], { empty: true });
+		assert.match(result.error ?? "", /empty/);
+		assert.deepEqual(result.linked, []);
+		assert.equal(existsSync(appletDir), false);
+	});
+
+	test("a missing busybox reports why and removes links left behind", onlyOnPosix, () => {
+		const { appletDir, binDir } = sync(["xxd"]);
+		assert.deepEqual(readdirSync(appletDir), ["xxd"]);
+		rmSync(join(binDir, "busybox"));
+		const again = syncBusyboxApplets({ binDir, appletDir, policy: "core" });
+		assert.match(again.error ?? "", /not installed/);
+		assert.deepEqual(again.removed, ["xxd"]);
+		assert.deepEqual(readdirSync(appletDir), []);
+	});
+
+	test("off leaves no links at all", onlyOnPosix, () => {
+		const { result, appletDir } = sync(["xxd"], { policy: "off" });
+		assert.deepEqual(result.linked, []);
+		assert.match(result.error ?? "", /disabled/);
+		assert.equal(existsSync(appletDir), false);
+	});
+
+	test("a real file under an applet name is not this package's to delete", onlyOnPosix, () => {
+		const binDir = join(workDir, "bin");
+		const appletDir = join(workDir, "agent", APPLET_DIRNAME);
+		mkdirSync(appletDir, { recursive: true });
+		writeFileSync(join(appletDir, "xxd"), "mine");
+		const busybox = fakeBusybox(join(binDir, "busybox"), ["xxd"]);
+		const result = syncBusyboxApplets({ binDir, appletDir, busyboxPath: busybox, policy: "core" });
+		assert.equal(readFileSync(join(appletDir, "xxd"), "utf-8"), "mine");
+		assert.deepEqual(result.linked, []);
+		assert.deepEqual(result.removed, []);
+	});
+
+	test("ensurePathOrder puts the two directories first, in order, without duplicates", () => {
+		const bin = "/agent/bin";
+		const applets = "/agent/busybox-applets";
+		const separator = ":";
+		assert.equal(
+			ensurePathOrder(`/usr/bin:/bin:${bin}:/opt/homebrew/bin`, [bin, applets], { pathSeparator: separator }),
+			// A shell rc that appended the bin directory must not leave host binaries winning.
+			[bin, applets, "/usr/bin", "/bin", "/opt/homebrew/bin"].join(separator),
+		);
+		const once = ensurePathOrder("/usr/bin:/bin", [bin], { pathSeparator: separator });
+		// Repeated calls (every session start) cannot stack.
+		assert.equal(ensurePathOrder(once, [bin], { pathSeparator: separator }), once);
+		assert.equal(ensurePathOrder("", [bin], { pathSeparator: separator }), bin);
+	});
+
+	test("ensurePathOrder folds case where the platform does", () => {
+		assert.equal(
+			ensurePathOrder("C:\\Tools;c:\\agent\\bin", ["C:\\agent\\bin"], { pathSeparator: ";", caseInsensitive: true }),
+			"C:\\agent\\bin;C:\\Tools",
+		);
+	});
+
+	test("reads the applet policy from the environment", () => {
+		assert.equal(readAppletPolicy({}), "core");
+		assert.equal(readAppletPolicy({ PI_MANAGED_TOOLS_APPLETS: "all" }), "all");
+		assert.equal(readAppletPolicy({ PI_MANAGED_TOOLS_APPLETS: "OFF" }), "off");
+		// An unrecognised value is the default, not a silent opt-in to all 236.
+		assert.equal(readAppletPolicy({ PI_MANAGED_TOOLS_APPLETS: "yes-please" }), "core");
+	});
+});
+
+describe("busybox release naming", () => {
+	/**
+	 * Since 0.4.0 the busybox-static *project* version is the tag while the assets keep
+	 * the upstream build version, so nothing about the asset name can be built from the
+	 * version. These tests pin the resolution that makes the update possible at all.
+	 */
+	const ASSET = "busybox-static-1.39.0-aac079e-darwin-universal";
+	const URL_FOR = `https://github.com/rob-c/busybox-static/releases/download/v0.4.0/${ASSET}`;
+
+	/** A bare executable, the way busybox-static publishes it (`raw: true`). */
+	function buildBusyboxArtifact(): string {
+		const path = join(workDir, ASSET);
+		writeFileSync(path, '#!/bin/sh\necho "BusyBox v1.39.0.git (2026-11-22 19:16:25 GMT) multi-call binary."\n');
+		chmodSync(path, 0o755);
+		return path;
+	}
+
+	test("the asset is matched by pattern, and the -pure variant is not a candidate", async () => {
+		const artifact = buildBusyboxArtifact();
+		const { fetchImpl } = fakeFetch({ latest: {}, assets: { [URL_FOR]: artifact } });
+		// A -pure asset sorts first in a real release listing; the pattern must not take it.
+		const pattern = MANAGED_TOOLS.busybox.assetPattern?.("darwin-universal");
+		assert.ok(pattern);
+		assert.equal(pattern.test("busybox-static-1.39.0-aac079e-darwin-universal-pure"), false);
+		assert.equal(pattern.test("busybox-static-1.39.0-aac079e-darwin-universal"), true);
+		assert.equal(pattern.test("busybox-static-1.39.0-aac079e-darwin-amd64"), false);
+		assert.equal(await resolveAsset(MANAGED_TOOLS.busybox, "0.4.0", "darwin-universal", { fetchImpl }), ASSET);
+	});
+
+	test("a release with no matching asset fails loudly instead of guessing a name", async () => {
+		const { fetchImpl } = fakeFetch({ latest: {}, assets: { [URL_FOR]: buildBusyboxArtifact() } });
+		await assert.rejects(
+			() => resolveAsset(MANAGED_TOOLS.busybox, "0.4.0", "linux-arm64", { fetchImpl }),
+			/no release asset matching/,
+		);
+	});
+
+	test("installs 0.4.0 from the version-carrying asset name", onlyOnPosix, async () => {
+		const binDir = join(workDir, "bin-busybox");
+		const artifact = buildBusyboxArtifact();
+		const { fetchImpl } = fakeFetch({ latest: { "rob-c/busybox-static": "0.4.0" }, assets: { [URL_FOR]: artifact } });
+
+		const result = await installTool("busybox", "0.4.0", { binDir, fetchImpl, ...DARWIN_ARM });
+
+		assert.equal(result.path, join(binDir, "busybox"));
+		// The tag is what gets recorded: the build string can never match it.
+		assert.equal(result.version, "0.4.0");
+		assert.equal(result.verified, true);
+		assert.equal(result.digest, sha256File(artifact));
+	});
+
+	test("a version recorded under the old scheme is older than any release", () => {
+		const tool = MANAGED_TOOLS.busybox;
+		// 1.39.0-aac079e sorts above 0.4.0, so a plain compare would say "up to date".
+		assert.equal(compareVersions("1.39.0-aac079e", "0.4.0") > 0, true);
+		assert.equal(needsUpdate(tool, "1.39.0-aac079e", "0.4.0"), true);
+		assert.equal(needsUpdate(tool, "0.3.0-dev", "0.4.0"), true);
+		assert.equal(needsUpdate(tool, "0.4.0", "0.4.0"), false);
+		assert.equal(needsUpdate(tool, "0.4.0", "0.4.1"), true);
+		// Tools whose versions never changed scheme keep the plain comparison.
+		assert.equal(needsUpdate(MANAGED_TOOLS.fd, "10.5.2", "10.5.2"), false);
+		assert.equal(needsUpdate(MANAGED_TOOLS.fd, undefined, "10.5.2"), true);
+	});
+});
+
+describe("tools that leave the registry", () => {
+	test("a version recorded for a removed tool is pruned from the state", async () => {
+		const binDir = join(workDir, "bin-prune");
+		mkdirSync(binDir, { recursive: true });
+		// State written by 0.19.0, which still managed rtk.
+		writeFileSync(
+			statePath(binDir),
+			JSON.stringify({
+				checkedAt: Date.now(),
+				latest: { rtk: "1.2.1", fd: "10.5.2" },
+				installed: { rtk: "1.2.1", fd: "10.5.2" },
+				digests: { rtk: "abc", fd: "def" },
+			}),
+		);
+		const { fetchImpl } = fakeFetch({ latest: { "sharkdp/fd": "10.5.2" } });
+		await updateTools({ binDir, fetchImpl, ...DARWIN_ARM });
+		// ToolId no longer has "rtk", so the record is read as an index signature here.
+		const state = readState(binDir) as {
+			installed?: Record<string, string>;
+			latest?: Record<string, string>;
+			digests?: Record<string, string>;
+		};
+		assert.equal(state.installed?.rtk, undefined, "rtk must not survive in the state");
+		assert.equal(state.latest?.rtk, undefined);
+		assert.equal(state.digests?.rtk, undefined);
+		assert.equal(state.installed?.fd, "10.5.2", "managed tools are untouched");
 	});
 });

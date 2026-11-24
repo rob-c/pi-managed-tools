@@ -1,5 +1,336 @@
 # Changelog
 
+## [0.22.0]
+
+**Pi-Time: a default deadline for every wrapped command, and a timeout that says it is one.**
+The timestamps ("Pi-Time" — the wrapper's name for conveying time itself to the model:
+stream, offset, deadline) already carried which stream and when; this release adds the
+third fact, how long is too long.
+Without a deadline, a command that hangs — a loop, a server that never exits, a prompt
+waiting on stdin — held the model until pi's harness gave up, and the result read like a
+command failure: `exit_code=-1 timed_out=true` followed by pi's "Command exited with code 3",
+which invites a debugging detour instead of a retry.
+
+- **Every wrapped bash command now gets a 120s deadline by default.** A caller's own
+  `timeout` still wins (taken over one second earlier, as before); the default applies only
+  when nobody asked for one. `PI_MANAGED_TOOLS_TIMEOUT=<seconds>` changes it for a session,
+  and `PI_MANAGED_TOOLS_TIMEOUT=0` (or `off`) removes the deadline entirely.
+- **A timeout result now opens with `TIMEOUT — not a failure of the command`.** The notice
+  explains that `exit_code=-1` and "Command exited with code 3" are the kill status, points
+  at `busybox log <run>` for the partial capture, and names the recovery moves: raise
+  `timeout` on the call, narrow the command, or background it and poll with `waitfor`.
+  A cancellation gets its own `CANCELLED` notice, distinct from a deadline.
+- The `busybox_run` tool's own text got the same notices, and its default `timeout_s`
+  now shares the same constant (120) instead of a literal.
+- **`scripts/benchmark-pi.mjs`** — the model in the loop, not the testbench: six tasks
+  (two data fits, four site builds, one requiring a served-and-stopped HTTP check), each
+  with a seeded fixture and machine-graded outcome, every bash *and* `busybox_run` command
+  scanned for stream merges (`2>&1`, `|&`, `&>`), the `command` escape counted per call,
+  and pi's own crashes reported separately. Its first 12-session run found: a model
+  escaping **every** call via the `command` prefix (fixed by rewording the env-section
+  escape sentence from "when byte-exact output matters more than timing" to "rarely worth
+  it: no timeline, no stream tags, no timing" — escapes then dropped to near zero); three
+  `2>&1` idioms with no taught replacement (silencing noise, filtering stderr, server
+  logs — each replacement now in the skills, and violations fell 8 → 3 → 1 across
+  successive serve-task runs); and a TIMEOUT notice that named the session default even
+  when a caller-supplied deadline fired (now it cites a budget only when the run's own
+  duration says that budget killed it).
+- **busybox build 2026-11-24 09:42: `json` writes, and `run -x` reports side effects.**
+  `busybox json --set`/`--delete` landed — guarded JSON editing (`--value` strings,
+  `--json-value` typed, `--dry-run` preview, parses first, missing parent refused exit 1,
+  temp+rename) — the hand-rolled python-one-liner class for editing documents is now one
+  applet call, and the always-on skill's instead-of table says so. `json` moved from
+  read-only to write-on-`--set` in the busybox-applets classification (fourth caveat in
+  the R list). `run -x/--effects` reports files created/changed/removed under the run's
+  cwd; the JSON payload carries `effects: [{op, path, size}]` and the busybox_run tool
+  surfaces it as a compact `effects: +new.txt, -old.txt, ~mod.ts` line (capped at 8, the
+  scan's truncation named). Verified against the build: effects print in `--format json`
+  only — text mode has no effects section, an upstream gap recorded in the contract, so
+  the bash timeline path cannot see them yet. Also verified fixed upstream: `unzip -d`
+  extracts correctly now (the plugin's system-unzip-first extraction stays, on purpose).
+  Re-verified still open: the JSON payload lacks `idle`.
+- **The 120s silence watchdog** (`run -W`, adopted by default): a command that produces
+  no output at all is killed and reported `idle=true` — a *hang*, not slow work — even
+  when the deadline was raised. The result carries a third notice, `IDLE — not a
+  failure of the command and not a timeout`, naming the most common cause (a command
+  reading stdin gets no EOF under the pty) and pointing at the capture. Same budget
+  honesty as the deadline notice: the number it cites must match the run's duration.
+  `busybox_run` applies the same watchdog, and detects its signature in this build
+  (stopped, no exit code, no timeout — the JSON payload does not report `idle`; the text
+  header does — an upstream gap). `PI_MANAGED_TOOLS_IDLE=<seconds>` overrides; `0`/`off`
+  disables. No watchdog where there is no deadline: `!` commands and fully escaped calls
+  stay in their owner's hands.
+- **The view-correctness guard** (`src/guard.ts`): a stream merge at the command's
+  *tail* — the last two lines, the last ~24 characters of each, the reflex zone the
+  benchmark measured — is now refused *before the command runs*. The blocked call returns
+  the rewrite (`>/dev/null` for one stream, `[err]` lines or `busybox log --stream
+  stderr --match`, `>srv.log 2>srv.err &` for servers) and the override marker:
+  append `# pitime-safe` and say why, and the result then states that its `[out]`/`[err]`
+  tags are not evidence. A merge buried deep inside a script the model authored is out of
+  scope by design — a rule that nags on first-order scripting gets disabled by its users.
+  `busybox_run`'s `shell` argument gets the same guard. `PI_MANAGED_TOOLS_GUARD=off`
+  disables it.
+- **Results now state their own holes.** A command that discards stdout or stderr
+  (`>/dev/null`, `2>/dev/null`), leaves a process in the background, or runs fully
+  unwrapped via the `command` prefix earns a note on its result naming exactly what the
+  model cannot know from it — the timeline shows what arrived; it cannot show what was
+  thrown away, and saying so is what makes the remaining picture correct.
+- **busybox 0.6.0 (279 applets, up from 276): nanosecond stamps and command metadata.**
+  The wrapper now passes `--stamp-ns` — every timeline line is `[00000.005868042 out]`,
+  zero-padded, two same-microsecond events distinguishable — while the parser accepts both
+  ns (9-digit) and old µs (6-digit, leading-space) shapes, so captures re-read through
+  `busybox log` still parse. `run --format json` now reports what the command *did*:
+  `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary`, `dropped_bytes`, `final_newline`,
+  `cwd_start`, `argv`, `replay` — and `busybox_run` surfaces the interpretation-changing
+  ones (cwd, cpu, rss, idle, binary, dropped bytes, missing trailing newline) on a `meta`
+  line of its result. Three new agent applets, documented and classified: `mark NAME`
+  (named landmarks in a run's timeline, `busybox log <R> --marks`; its only write is the
+  run's own marks artifact), `outline FILE` (definitions with line, byte offset and
+  version — the index `peek`/`busybox_replace` work from), and `patchapply` (apply a
+  unified diff with every hunk verified first, `-c PATH=HASH` refuses on drift, `-n`
+  dry-run — the mutating partner of `patchcheck`). New `run` flags documented: `-W`
+  idle timeout, `-C` capture limit, `-d` child cwd. Installing a local build on macOS now
+  requires `codesign -f -s -` after the copy — an unsigned or stale-signature binary
+  gets SIGKILL at exec (this bit the session that installed it: re-signing fixed it).
+- **The human's `!` commands now run through the wrapper** (pi's `user_bash` hook,
+  option 2 from its documented contract: hand back `createLocalBashOperations()` with the
+  command wrapped inside). `-q --pty-split` passthrough: live streamed output, the
+  unbuffered environment, artifacts for `busybox log` — but no timeline, no run header,
+  no view budget and no deadline, because the reader is a person who owns the command.
+  The `command ` escape falls through to pi's plain path;
+  `PI_MANAGED_TOOLS_USER_WRAP=off` restores the plain path entirely.
+- **Common-sense nudges, each verified against the harness before being taught.** Two
+  environment facts now stated every turn: each bash call starts fresh in the session's
+  cwd (`cd` does not persist — checked), and a command that reads stdin gets no EOF here
+  because its stdin is an open pty (`head -1` sat until the deadline, zero bytes —
+  measured), so it must be fed (`cmd < file`, `printf … | cmd`, a heredoc).
+- **Three more ways an exit code lies, named on the result.** A pipeline's exit is the
+  *last stage's*: ending in `head`/`tail` means the command was SIGPIPE'd and its status
+  is unknowable; ending in `grep` means 1 is "no match", not failure; and a `|| true`
+  masks whichever segment it follows. Each earns a one-line note stating whose exit code
+  the header shows.
+- The one-second pre-emption of pi's deadline lives in the extension only now, emitted
+  verbatim by `wrap.ts`; it was being applied twice (`--timeout N-2`), found by the
+  testbench's new `timeout-default` scenario (18 scenarios, 104 checks).
+
+## [0.21.0]
+
+**A testbench, and the five bugs it found.** `npm run testbench` drives the installed
+extension through pi's real bash engine and the real busybox — no model in the loop — over
+17 scenarios (92 checks): quoting, pty buffering, truncation, parallel runs, cancellation,
+timeouts, verbosity, file reads/edits, extraction, retention and the PATH/applet wiring.
+Every scenario runs in its own process and its own scratch agent directory (with a space in
+the path, on purpose), so a failure is a bug and not a prompt misunderstanding.
+
+- **An empty busybox silenced every command.** `busyboxAvailable()` only checked that the
+  file existed, so a zero-length binary (a truncated download, a half-finished install) was
+  wrapped around every bash call: the wrapper could not execute, and every command returned
+  nothing at all. It now requires a non-empty file with the executable bit. This was the
+  worst failure mode in the package — silent, and total.
+- **Zip-based installs were broken by the applet directory.** `<agent dir>/busybox-applets`
+  links `unzip`, so the plugin's own `spawnSync("unzip", …)` resolved to the packaged
+  busybox — whose `unzip -d DIR` exits 0 having extracted nothing. Installing ast-grep,
+  ninja or gh therefore failed with "Binary not found in archive". Extraction now looks for
+  a system binary by absolute path (`/usr/bin/unzip`, then bsdtar, then the packaged busybox
+  by absolute path), never through the PATH this package rewrites.
+- **A truncated wrapper view gave no way back.** The wrapper's budget (48 KB) is below pi's
+  own (50 KB), so pi never truncates and never offers its temp file: the model saw
+  `truncated=true` and nothing else. The `tool_result` digest now names the exact command —
+  `busybox log R123 --lines 4960:5000` — because the view keeps the head and the verdict is
+  usually at the end.
+- **`busybox_run` lost two things.** Its runs recorded no timeline, so `--stream timeline`
+  answered NOT_FOUND; and a literal `match` searched stdout only, missing the diagnostic in
+  stderr. It now always records `--timestamps`, and a `match` with no stream named falls
+  back to stderr before reporting NOT_FOUND.
+- **Run artifacts grew without bound.** `run --prune N` is silently ignored when
+  `--timestamps` is set (measured: 30 runs with `-q --prune 5` leave 5 directories, the same
+  30 with `-t --prune 5` leave 30), and the wrapper always asks for the timeline. A session
+  left hundreds of directories behind. The extension now sweeps the artifact root itself at
+  session start and every 25 wrapped commands, keeping the newest 20 and never touching a
+  symlink or a directory that is not `R<number>`.
+
+Upstream reports for the busybox repository are in `BUSYBOX-CONTRACT.md`: `unzip -d DIR`
+extracting nothing, `--prune` being inert under `--timestamps`, and the timeline text view
+keeping only the head (the JSON view keeps head and tail).
+
+## [0.20.0]
+
+
+- **busybox-static 0.5.0**, which closes both defects the last release reported and adds
+  the missing half of "honest timing":
+  - `run`'s cancellation was dead code (`bb_signals()` takes `1 << signo`, and `run`
+    passed `1 << (signo - 1)`, so the handler sat on SIGHUP/SIGALRM). A SIGTERM now
+    records the cancellation and returns the documented exit 3 — verified: `exit 3`,
+    `cancelled=true`, no survivor.
+  - a watchdog in its own process group kills the command's group when the wrapper dies
+    for **any** reason, SIGKILL included. A `kill -9` of busybox no longer orphans the
+    work it started, which removes the one hole the plugin could not close.
+  - two concurrent runs in one artifact root no longer collide on a run id — relevant
+    because pi runs bash calls in parallel.
+- **Wrapped commands get a pseudo-terminal by default** (`--pty-split`: stdout on the
+  pty, stderr on a pipe). Buffering was the remaining lie in the timeline: Python, Node,
+  Ruby and Java block-buffer stdout on a pipe and flush at exit, so every line shared one
+  timestamp. On a terminal they line-buffer, and the offsets become real — a C program that
+  `printf`s three lines 1.2 s apart reported all three at `3.740564` on a pipe and at
+  `0.004561 / 1.209525 / 2.414571` on the pty. That is the case the env vars cannot
+  reach: Python and Ruby have switches (set anyway), C stdio, Java and Go's `bufio`
+  only have the terminal. stderr is unbuffered
+  either way, so it keeps its pipe and its `err` tag. `PI_MANAGED_TOOLS_PTY` selects
+  `split` (default), `merged`, `raw` or `off`, and `/managed-tools pty` (or the
+  `managed_tools` tool's `pty` action) changes it for a session. `isatty()` being true is
+  the one behavioural change, and `off` restores plain pipes.
+- **A `timing:` digest line** is appended to any bash result that ran longer than a second,
+  for the model: total, line count, where output began, the longest silence, and how many
+  pauses there were. It answers "where did the time go" without asking the model to diff
+  300 timestamps, and the bash renderer strips it for the human.
+- **`rtk` is removed.** It is no longer downloaded, updated, installed or advertised:
+  summarising output is a preference rather than a pinned binary, and a proxy that
+  rewrites what a command printed is the wrong default for a model that has to read diffs
+  and edit files. The always-on skill now leads with the packaged binaries and points at
+  `brief` for reduction; both skills lost every rtk reference (a test enforces that), and
+  an existing `<agent dir>/bin/rtk` is left untouched. The registry is 24 tools.
+- The wrapper keeps its deadline grace (`--timeout N-1`) even though 0.5.0 handles a
+  signal correctly: it costs nothing and makes the applet the owner of the deadline.
+
+## [0.19.0]
+
+
+- **The packaged busybox moves to busybox-static 0.4.0** (276 applets, was 269), which
+  brings the high-precision timeline, `brief`, deadline control and the fixes this
+  plugin had worked around. `busybox-static` now tags releases with its own version
+  (v0.4.0) while the assets keep the upstream build version
+  (`busybox-static-1.39.0-aac079e-darwin-universal`), so the busybox entry resolves its
+  asset from the release's own asset list (`assetPattern`) instead of constructing a
+  name from the tag. A version recorded under the old scheme (`1.39.0-aac079e`, which
+  sorts *above* 0.4.0) is treated as older by `legacyVersionPattern`, otherwise every
+  installed copy would look newer than the new release forever.
+- **Every bash command now runs through `busybox run --timestamps`.** The model reads
+  one interleaved line per record with a microsecond offset and its stream
+  (`[   0.066632 err]`), which is the ordering evidence a merged stdout/stderr block
+  destroys. pi's own bash runner is reused through `createBashToolDefinition` (the
+  documented override path), so exit status, cwd, shell, truncation and process-tree
+  killing are unchanged.
+- **The timeline is for the model only.** The re-registered `bash` tool supplies
+  `renderResult`, which strips the wrapper's header, markers and per-line prefixes for
+  the TUI and HTML export, keeping everything the command printed. The tool result —
+  what the model reads and the session stores — keeps the timeline.
+- The wrapped command carries the unbuffered environment it needs rather than exporting
+  it into pi's process: `PYTHONUNBUFFERED`, `NO_COLOR`, `TERM=dumb`, `PAGER`/`GIT_PAGER`,
+  `MAVEN_ARGS`, `GRADLE_OPTS`, and a generated Ruby prelude wired through `RUBYOPT` (the
+  only way to set `$stdout.sync` from outside). Go and Java have no such switch; the
+  timeline shows their flush boundaries instead. `PI_MANAGED_TOOLS_EXTRA_ENV` adds more.
+- **Session verbosity**: `managed_tools` gains a `verbosity` action and `/managed-tools`
+  a `verbosity` verb — `quiet` (6 KB view), `normal` (48 KB, default), `verbose`
+  (200 KB) or `brief` (repeats collapsed through `brief`, no timeline — this build
+  ignores `--brief` when `--timestamps` is set). `PI_MANAGED_TOOLS_WRAP=off` disables
+  the wrapper entirely.
+- Escape hatch for byte-exact output: a command (or any `&&`/`;` segment) prefixed with
+  `command` runs unwrapped — a leading-only check was not enough, because a model writes
+  `cd /repo && jq ...`.
+- `peek`, `waitfor`, `doctor`, `brief`, `why` and `patchcheck` are linked into
+  `<agent dir>/busybox-applets` (62 names). `replace`, `run`, `log`, `bench`, `check`,
+  `json` and `snapshot` stay out: they execute, write, or own a generic name.
+- Two of the defects recorded in `BUSYBOX-CONTRACT.md` are fixed upstream and the
+  document now says so: `run --format json` is valid when the view truncates (the
+  omission marker is inside the string), a zero-match `replace` answers `NOT_FOUND` with
+  a message, and `--sha256` accepts the 12-character prefix `peek` prints. One remains
+  and is documented with the fix: an external SIGTERM/SIGKILL to `run` leaves the child's
+  process group behind.
+
+## [0.18.1]
+
+
+- Add **`BUSYBOX-CONTRACT.md`**: every argv, JSON field, exit code and payload shape
+  this plugin depends on, captured from the real build and written for the
+  `busybox-static` repository to keep compatible. `scripts/capture-busybox-contract.sh`
+  re-captures all of it from any build (read-only, `BUSYBOX=/path` overrides the
+  binary), and a test fails if the document stops naming a flag the wrapper uses.
+- Three wrappers were wrong about the build, and the contract work is what found them:
+  - `peek`'s `next` is `{"from_byte":N}`, not a number, so the continuation hint for a
+    truncated read never rendered and the caller had to re-read from the start.
+  - A zero-match `replace` answers `INVALID_ARGUMENT` with an **empty** message, not
+    `NOT_FOUND`, so the text now says "(the build sent no message)" instead of
+    inventing "no change".
+  - A `--request` batch continues past `INVALID_ARGUMENT` and only stops on
+    `STALE_INPUT`/`NOT_FOUND`, so the batch summary says "check each result" rather
+    than promising that later edits were skipped.
+- Two defects reported upstream in the same document, both with reproductions:
+  `run --format json` is invalid JSON when the view is truncated (the head and tail
+  are printed as two adjacent strings), and a spawn failure comes back as
+  `exit_code:127` with no distinct wrapper status.
+
+## [0.18.0]
+
+- **The packaged BusyBox is now the agent-ops build: 269 applets on Darwin** (416 on
+  Linux), up from 236. It carries six applets that exist for a coding agent rather
+  than a shell, all sharing one contract (text by default, `--format json` with
+  `"schema":1`, explicit byte budgets, `shown_bytes`/`truncated`, exit 0/1/2/3 and
+  never 124 or 128+N): `peek` (numbered lines plus the file `sha256`, with a
+  `--from-byte` continuation), `replace` (literal, validated-before-write, atomic,
+  `--sha256` precondition, `--dry-run` diff), `run`/`log` (argv or `--shell`, separate
+  stdout/stderr artifacts, bounded view, own deadline and process-group cleanup,
+  retrieval by line range or literal match), `waitfor` (bounded file/TCP/unix/HTTP
+  readiness) and `doctor`. `busybox --caps --format json` reports the build's real
+  version, applet count and features. The other new applets (`chpst`, `column`,
+  `fallocate`, `fdisk`, `free`, `fuser`, `ifconfig`, `ip`, `lsblk`, `mount`, `pgrep`,
+  `pidof`, `ping`, `pkill`, `ps`, `pstree`, `readahead`, `reset`, `route`,
+  `setuidgid`, `softlimit`, `top`, `umount`, `uptime`, `watch`, ...) are classified in
+  the `busybox-applets` skill.
+- **Three model tools over those applets**, each chosen because the built-in it
+  resembles lacks exactly one property: `busybox_peek` (a read that returns the file
+  version), `busybox_replace` (`edit` with a `sha256` precondition, so a stale hash is
+  `STALE_INPUT` and nothing is written; `dry_run` returns a bounded diff),
+  `busybox_run` (`bash` with retrievable evidence: the capture is complete when the
+  view is trimmed, and a nonzero `exit_code` is the command's status, not a tool
+  failure). They spawn the packaged binary and format its JSON; no guarantee (byte
+  budget, `flock`, process-group cleanup, 0600 artifacts) is re-implemented in
+  TypeScript. Cancelling a call sends TERM then KILL, and the applet reaps its own
+  group. `read`, `edit` and `bash` remain the defaults.
+- `peek`, `waitfor` and `doctor` are linked into `<agent dir>/busybox-applets` (59
+  names now), so they are bare commands too. `replace`, `run` and `log` are left out:
+  two of those names are generic enough for a project script to own, and all three
+  mutate or execute.
+- **Worked around an upstream JSON bug**: this build prints `run --format json` with
+  the head and tail of a truncated view as two adjacent quoted strings, which no
+  parser accepts. The metadata is intact and the capture is complete, so the wrapper
+  recovers the fields from the text and points at `run_id` for the view — it never
+  re-runs the command, because that would repeat its side effects. Reported upstream
+  in the build repo; `peek` and `log` JSON are unaffected.
+- Tests: 130 (was 100). New `tests/agentops.test.ts` covers argv building, the text
+  the model reads, salvage of the broken payload, and cancellation against a stand-in
+  multicall binary; the extension tests drive the three tools through the same
+  stand-in. The skills test now checks the 269-applet roster.
+
+## [0.17.0]
+
+- **BusyBox applet names are now on `PATH`**, in a second directory after the bin
+  directory: `<agent dir>/busybox-applets` holds one symlink per applet, each
+  pointing at `<agent dir>/bin/busybox`, so `xxd`, `hexdump`, `sha256sum`, `unzip`,
+  `timeout` and 51 more run without the `busybox` prefix. BusyBox dispatches on
+  `argv[0]`, so a symlink is the only way to do this without renaming the binary.
+  The default list is curated (56 applets, `CORE_APPLETS` in `src/tools.ts`): names
+  where the host may lack the tool, or where the busybox flags are adequate.
+  `sed`, `grep`, `find`, `awk`, `tar`, `diff`, `ls`, `cp`, `rm`, `stat`, `date`,
+  `patch`, `tree` and the shells are deliberately **not** linked, so no working
+  command changes meaning; they stay reachable as `busybox <applet>`.
+  `PI_MANAGED_TOOLS_APPLETS=all` widens this to every applet except a never-list
+  (system administration, servers, package managers, shells); `off` disables it.
+- **The extension now sets `PATH` itself**, as
+  `<agent dir>/bin : <agent dir>/busybox-applets : rest`, dropping any earlier
+  occurrence of its own entries before prepending. pi's `getShellEnv()` prepends
+  the bin directory only when it is *absent* and offers no hook for a second
+  directory, so rewriting `process.env.PATH` at session start is the only way to
+  reach every `bash` spawn. This also fixes the documented case where a shell rc
+  appended `$HOME/.pi/agent/bin` and host binaries won for `bash`.
+- The system-prompt environment section now names both `PATH` entries and states
+  which names are not shadowed; `/managed-tools status` reports the applet links.
+- Absolute host paths to a linked applet (`/usr/bin/xxd`) are rewritten to the bare
+  name, as managed binary paths already were.
+- A relative symlink target was tried first and rejected: the kernel resolves a
+  relative link from the *real* directory, so under macOS `/tmp` (a symlink to
+  `/private/tmp`) `..` walks through the target side and the link dangles. Links
+  are absolute, and a moved agent directory is repaired by the next sync.
+
 ## [0.16.0]
 
 - Renamed the npm package to the scoped name **`@rob-c/pi-managed-tools`**; install

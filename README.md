@@ -14,7 +14,6 @@ tools:
 | `rg` (ripgrep) | [BurntSushi/ripgrep](https://github.com/BurntSushi/ripgrep) | the `grep` tool | `<agent dir>/bin/rg` (`rg.exe` on Windows) |
 | `bat` | [sharkdp/bat](https://github.com/sharkdp/bat) | `bash` only | `<agent dir>/bin/bat` |
 | `prek` | [j178/prek](https://github.com/j178/prek) | `bash` only | `<agent dir>/bin/prek` |
-| `rtk` | [rtk-ai/rtk](https://github.com/rtk-ai/rtk) `rtk-oss-*` build (Apache-2.0) | `bash` only | `<agent dir>/bin/rtk` |
 | `just` | [casey/just](https://github.com/casey/just) | `bash` only | `<agent dir>/bin/just` |
 | `gron` | [tomnomnom/gron](https://github.com/tomnomnom/gron) | `bash` only | `<agent dir>/bin/gron` |
 | `shellcheck` | [koalaman/shellcheck](https://github.com/koalaman/shellcheck) | `bash` only | `<agent dir>/bin/shellcheck` |
@@ -34,13 +33,19 @@ tools:
 | `miller` | [johnkerl/miller](https://github.com/johnkerl/miller) | `bash` only | `<agent dir>/bin/mlr` |
 | `sd` | [chmln/sd](https://github.com/chmln/sd) | `bash` only | `<agent dir>/bin/sd` |
 | `difftastic` | [Wilfred/difftastic](https://github.com/Wilfred/difftastic) | `bash` only | `<agent dir>/bin/difft` |
-| `busybox` | [rob-c/busybox-static](https://github.com/rob-c/busybox-static) | `bash` only | `<agent dir>/bin/busybox` (236 applets) |
+| `busybox` | [rob-c/busybox-static](https://github.com/rob-c/busybox-static) | **every `bash` call**, plus three model tools | `<agent dir>/bin/busybox` (276 applets on Darwin, 62 exposed by name in `<agent dir>/busybox-applets`) |
 
 That download logic lives in `dist/utils/tools-manager.js` of
 `@earendil-works/pi-coding-agent`: `ensureTool()` downloads the latest release
 **only when the file is missing**, and `getToolPath()` prefers `<agent dir>/bin`
 over anything on `PATH`. So a machine that installed pi a year ago keeps
 whatever `fd`/`rg` release it fetched then, however many newer releases exist.
+
+**`rtk` is no longer part of this package.** It is not downloaded, updated or
+advertised any more: summarising output is a preference, not a pinned binary, and a proxy
+that rewrites what a command printed is the wrong default for a model that must read
+diffs and edit files. An existing `<agent dir>/bin/rtk` is left alone — nothing reads it,
+and `managed_tools` will not mention it.
 
 This package fills that gap. On a session start (at most once per interval) it
 resolves the latest release of each project, compares it with the managed copy,
@@ -69,8 +74,10 @@ manages.
 
 ### Command shadowing
 
-pi searches `<agent dir>/bin` first, so these win over anything else on `PATH`.
-That is intended for `fd`/`rg`/`bat`. Two cases are worth knowing:
+pi searches `<agent dir>/bin` first, then `<agent dir>/busybox-applets` (the
+curated applet names, see *BusyBox applet names on PATH*), then the user's own
+`PATH` entries, so these win over anything else. That is intended for
+`fd`/`rg`/`bat`. Two cases are worth knowing:
 
 - `ast-grep` also installs its deprecated `sg` shim, which shadows util-linux's
   `/usr/bin/sg` on Linux (the group-switching helper used by `newgrp`). Delete
@@ -108,10 +115,12 @@ That is intended for `fd`/`rg`/`bat`. Two cases are worth knowing:
   here that deliberately manages a tool whose job is managing other versions.
 - **`busybox` is a multicall binary** that dispatches on `argv[0]`, so it is only
   installed under the name `busybox` — renaming or copying it breaks every applet.
-  Use it as `busybox <applet>`. **Never run `busybox --install -s <dir>`**: in pi's
-  bin directory, which is first on `PATH`, that would put 236 applets ahead of the
-  real coreutils, and busybox `sed`/`grep`/`find`/`tar` are not GNU-compatible.
-  Per-applet read-only vs mutating classification is in the `busybox-applets` skill.
+  Use it as `busybox <applet>`, or by the bare applet name for the 62 in the
+  curated list (below). **Never run `busybox --install -s <dir>`**: in pi's bin
+  directory, which is first on `PATH`, that would put 276 applets ahead of the real
+  coreutils, including `sh`, `rm`, `mount` and `init`. The package links a curated
+  set into its own directory instead. Per-applet read-only vs mutating
+  classification is in the `busybox-applets` skill.
 - **`sd` rewrites files in place.** With no file arguments it filters stdin to
   stdout, but `sd FIND REPLACE file...` edits those files. Use `-p` to preview.
   Its release binary also reports `sd 1.0.0` for tag `v1.1.0`; the tag is trusted
@@ -131,47 +140,94 @@ The package ships two skills:
 
 ## How it integrates with pi
 
-Three surfaces, in order of how reliably they reach the model:
+Four surfaces, in order of how reliably they reach the model:
 
 1. **`tool_call`** (deterministic) — an absolute host path for a managed binary is
    rewritten to its bare name before the command runs, so `/usr/bin/jq -r .a`
    executes as `jq -r .a` and the packaged build runs. Only command-position tokens
-   are touched and only names this package manages. `PI_MANAGED_TOOLS_REWRITE=off`
-   turns it off.
-2. **`before_agent_start`** (deterministic) — the two environment rules are appended
+   are touched and only names this package manages (or links as an applet name), so
+   `/usr/bin/tar` is untouched. `PI_MANAGED_TOOLS_REWRITE=off` turns it off.
+2. **PATH** (deterministic) — at session start the extension rebuilds
+   `process.env.PATH` as
+   `<agent dir>/bin : <agent dir>/busybox-applets : <user dirs> : <system dirs>`,
+   dropping any earlier occurrence of its own two entries first. pi's
+   `getShellEnv()` re-reads that value for every `bash` spawn and only prepends the
+   bin directory when it is *absent*, so this is the one hook that reaches every
+   command — including the case where a shell rc appended
+   `$HOME/.pi/agent/bin` to `PATH` and defeated pi's prepend.
+3. **`before_agent_start`** (deterministic) — the two environment rules are appended
    to `systemPromptOptions.promptGuidelines`, and a `managed_tools_environment`
    section states the facts outright: that the bin directory is first on `PATH`,
-   which packaged versions that means, and that no probing turn is needed.
-   Idempotent, and the section text is stable so pi does not re-patch it each turn.
-3. **Skills** (opportunistic) — name, description and path are always in the system
+   which packaged versions that means, that the busybox applet names are on `PATH`
+   as well, and that no probing turn is needed. Idempotent, and the section text
+   is stable so pi does not re-patch it each turn.
+4. **Skills** (opportunistic) — name, description and path are always in the system
    prompt; the body loads only when the model decides it is relevant, which it does
    not do for one-liners.
 
-`/managed-tools status` reports how many absolute paths were rewritten this session.
+`/managed-tools status` reports how many absolute paths were rewritten this session,
+how many applet names are linked (62 with the default policy), and what the installed
+build says about itself (`busybox --caps`: version, applet count, features) — which is
+the only honest answer when a binary was installed by hand ahead of a release.
+
+### BusyBox applet names on PATH
+
+`<agent dir>/busybox-applets` holds symlinks named after applets, each pointing at
+`<agent dir>/bin/busybox`, so `xxd`, `hexdump`, `sha256sum`, `unzip`, `timeout` and
+57 more run without the `busybox` prefix. The links live in a second directory, not
+in the bin directory, because PATH order is the only thing that decides which build
+a bare name runs and two names in one directory have no order. The dedicated static
+builds stay first.
+
+The default list is curated, not "all 276":
+
+- **In** when the host may not have the tool (`cpio`, `dpkg-deb`, `rpm2cpio`,
+  `nproc`, `setsid`, `sha3sum`, `uuidgen`, `ipcalc`, `wget`, ...), when the busybox
+  implementation accepts the flags anyone actually passes (`xxd`, `hexdump`, `od`,
+  `strings`, `gzip`, `unzip`, `timeout`, ...), or when it is an agent-facing applet
+  with a distinctive name and no side effects (`peek`, `waitfor`, `doctor`, `brief`,
+  `why`, `patchcheck`).
+- **Out** whenever a host build is near-universal and functionally richer, so no
+  working command changes meaning: `sed`, `grep`, `find`, `awk`, `tar`, `diff`,
+  `ls`, `cat`, `cp`, `mv`, `rm`, `ln`, `chmod`, `stat`, `df`, `du`, `ps`, `kill`,
+  `bc`, `mktemp`, `which`, `date`, `patch` and `tree` (busybox `tree` takes a
+  directory and no flags, so the usual `tree -L 2` fails). So do `replace`, `run`,
+  `log`, `bench`, `check`, `json` and `snapshot`: some run a command, some write a file,
+  and the rest are names a project script or another tool already owns. Everything left
+  out stays reachable as `busybox <applet>`, which is a deliberate act.
+- **Never**, under any policy: shells (`sh`, `ash`, `hush`, `login`, `su`), boot and
+  device administration (`init`, `mount`, `mdev`, `sysctl`, `insmod`), servers
+  (`httpd`, `telnetd`, `tftpd`) and package managers (`dpkg`, `rpm`).
+
+`PI_MANAGED_TOOLS_APPLETS` widens or disables it: `all` links every applet the
+build has minus the never-list (the aggressive version, where busybox `sed` and
+`grep` do win), `off` links nothing and leaves only the bin directory ahead. An
+unrecognised value is the default, never a silent opt-in to `all`.
 
 The always-on skill also pins two environment rules, because both are silent when
 broken: call the packaged binaries by **bare name** (an absolute path like
 `/usr/bin/jq` bypasses pi's `PATH` prepend and `getToolPath()`), and run multi-step
 shell logic through **`busybox sh -c '…'`** so the shell does not depend on which
 bash the host resolved. `busybox sh` covers `[[ ]]`, `<(…)`, `<<<`, `$'…'`, `local`
-and `pipefail`, but not arrays, `${v^^}`, `read -a`, `mapfile` or `coproc`.
+and `pipefail`, but not arrays, `${v^^}`, `read -a`, `mapfile` or `coproc`. The
+curated applet names are bare on `PATH` too; the names that are *not* linked need the
+`busybox` prefix.
 
 - **`managed-tools`** — always advertised. pi adds every skill's *name and
 description* to the system prompt and nothing else, so this description is the
-advert: it sets the preference order (rtk first, then these binaries over the
-system ones), names all twenty-five tools, and routes to the reference for flags.
-- **`busybox-applets`** — loaded on demand, only when busybox is in play. All 236
+advert: it sets the preference order (these binaries over the system ones), names all
+twenty-four tools, and routes to the reference for flags.
+- **`busybox-applets`** — loaded on demand, only when busybox is in play. All 276
   applets classified read-only / mutating / destructive / exec, with the flags that
-  cause a write.
+  cause a write, plus the contract the six agent-facing applets share.
 - **`managed-tools-reference`** — loaded on demand. The exact flag set and one
   or two worked examples per tool, transcribed from the binaries this package
   installs rather than from upstream docs, because the versions are pinned.
 
-Both skills are explicit about the trap in `rtk`: it summarises, so it is right
-for "did it pass" (`rtk test`, `rtk err`, `rtk deps`) and wrong for "show me what
-changed" — `rtk git diff` reduces a diff to a file list, and `rtk err` keeps
-stderr while dropping stdout. The rule is stated as verdict-versus-content, with
-plain commands as the fallback when unsure.
+Both skills say where reduction happens now that `rtk` is gone: `busybox brief -d`
+collapses identical records without cutting one in half, `-R` keeps a stack trace as a
+single record, and `busybox_run` retains the full capture in an artifact, so a reduced
+view never destroys the evidence. Nothing here summarises a diff behind your back.
 
 That pinning is the point: the tool surface is fully known at install time, so
 the skills can state flag names instead of telling the model to run `--help` and
@@ -179,6 +235,167 @@ spend the tokens anyway. `tests/skills.test.ts` keeps them honest — adding a t
 without documenting it in both skills fails the suite, as does a description over
 the Agent Skills 1024-character limit or a version list that disagrees between
 the two files.
+
+### Pi-Time: every bash call is a timeline
+
+**Pi-Time** is the name for what the wrapper gives the model: the concept of time, which a
+plain text capture of an execution does not carry — and which a hosted LLM needs to reason
+about a run instead of guessing. Three facts come back with every command, and each exists
+because its absence made the model misread an execution:
+
+- **Which stream.** Every line is tagged `out` or `err`, so a warning on stderr is never
+  misread as program output, and a tool's diagnostics keep their identity. A `2>&1` in the
+  command destroys exactly this — it merges stderr into stdout inside the child, before
+  the wrapper can tag anything — so the skills forbid it.
+- **When.** A microsecond offset on every line, and a `timing:` digest on slow runs, so
+  ordering, durations and silences are readable facts. A merged capture does not just
+  lack them — it lies: block buffering puts a 0s stdout burst after an 8s stderr line, and
+  the probe below shows a model repeating that inverted order.
+- **How long is too long.** A default deadline on every call, so a hang ends in a named
+  `TIMEOUT` state with its partial capture intact, instead of minutes of silence or an
+  exit code that reads like a failure.
+
+Mechanically: pi's `bash` tool is re-registered (the supported override path: pi's own
+runner with a spawn hook) so each command executes as
+`busybox run --timestamps ... -- /bin/bash -c '<command>'`.
+
+The **model** reads one interleaved line per record, with a microsecond offset and the
+stream it arrived on:
+
+```
+run=R134 exit_code=0 timed_out=false cancelled=false duration_ms=328
+timeline_lines=3 shown=3 truncated=false
+--- timeline ---
+[00000.011354789 out] ok 1
+[   0.066632 err] FAILED test_x
+[   0.128234 out] done
+timing: 8.42s total, 3 lines, output from 0.01s, pause 6.10s (2.32s → 8.42s)
+```
+
+The child gets a pseudo-terminal (`busybox run --pty-split`): stdout on the pty, stderr
+on a pipe. That is what makes the offsets honest: libc line-buffers when stdout is a
+terminal, so a program that buffers on a pipe emits each line as it happens. A C program
+printing three lines 1.2 s apart reported all three at `3.740564` on a pipe and at
+`0.004561 / 1.209525 / 2.414571` on the pty; Python and Ruby have environment switches
+(the wrapper sets them too), C stdio, Java and Go's `bufio` have only this. stderr is
+unbuffered either way, so it keeps its own pipe and its `err` tag. `isatty()` is now true for the child, which is the one behavioural
+change: programs take their terminal path (colours are suppressed by `NO_COLOR`/
+`TERM=dumb`, pagers by `PAGER=cat`). `PI_MANAGED_TOOLS_PTY=off` restores plain pipes;
+`merged` gives 0/1/2 one pty; `raw` adds `--pty-raw`.
+
+A run longer than a second also gets the **`timing:` digest** appended to the tool
+result, for the model only: total, line count, where output began, and the longest
+silence (or the silence after the last line). It is a derived line, not a replacement
+for the offsets, and the renderer strips it for the human.
+
+That is the ordering a merged stdout/stderr block destroys: the failure came after
+`ok 1` and before `done`, and lines sharing one timestamp are a writer that flushed at
+exit rather than streaming.
+
+The **human** sees the command's own lines: the bash renderer strips the wrapper's
+header, section markers and `[00000.012345789 out]` prefixes, and keeps everything the
+command printed — indentation, blank lines, a truncated view's `... [N bytes] ...`
+marker — plus pi's usual `(full output: …)` hint when pi truncates. The tool result is
+untouched, so the model's copy and the session transcript keep the timeline; only the
+rendering differs (TUI and HTML export).
+
+The wrapper is transparent in the ways that matter: the child's exit status, cwd and
+shell are unchanged (still `/bin/bash`, so `[[ ]]` and arrays keep working), and the
+unbuffered environment travels with the command rather than being exported into pi:
+`PYTHONUNBUFFERED=1`, `PYTHONIOENCODING=utf-8`, `PYTHONDONTWRITEBYTECODE=1`, `NO_COLOR=1`,
+`CLICOLOR=0`, `FORCE_COLOR=0`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`,
+`GIT_TERMINAL_PROMPT=0`, `CARGO_TERM_COLOR=never`, `DEBIAN_FRONTEND=noninteractive`,
+`MAVEN_ARGS=-B -ntp`, `GRADLE_OPTS=-Dorg.gradle.console=plain -Dorg.gradle.daemon=false`,
+and `RUBYOPT=-r<agent dir>/pi-unbuffer.rb` for Ruby's `$stdout.sync`. Where no switch
+exists — Go's `bufio.Writer`, Java's `System.out` — the timeline shows the flush: every
+line of a burst carries the same offset.
+
+Two escapes: `PI_MANAGED_TOOLS_WRAP=off` for the session, and `command <cmd>` for one
+call (accepted at the start of the command or of any `&&`/`;` segment), which runs it
+unwrapped for byte-exact output.
+
+The human's own `!` commands go through the wrapper too (pi's `user_bash` hook hands the
+local backend a wrapped command): pty line-buffering so output streams live, the
+unbuffered environment, and a captured run directory re-readable with `busybox log`.
+What they do **not** get is the timeline — the reader is a person in the TUI, so
+`busybox run -q` passthrough shows the command's own bytes, nothing else. No deadline is
+applied (a `!` command belongs to its owner, Ctrl-C included), the `command` escape falls
+through to pi's plain path, and `PI_MANAGED_TOOLS_USER_WRAP=off` turns it off.
+
+Every wrapped command gets a 120-second deadline by default, so a hang cannot hold the
+model in silence. A caller's own `timeout` still wins — the wrapper takes it over one
+second earlier (`--timeout N-1`) because the applet's deadline cancels the child's process
+group and still prints the timeline, while a SIGKILL from pi would print nothing at all.
+`PI_MANAGED_TOOLS_TIMEOUT=<seconds>` changes the default for a session; `0` or `off`
+removes it.
+
+When the deadline fires, the result opens with `TIMEOUT — not a failure of the command` and
+explains that the `exit_code=-1` / "Command exited with code 3" statuses are the kill, not
+the command's own exit code; the partial capture is retrievable with `busybox log <run>`.
+
+Stamps are nanosecond (`--stamp-ns`): `[00000.005868042 out]`, zero-padded — two events in
+the same microsecond stay distinguishable, and old µs-stamped captures still parse.
+
+A 120-second silence watchdog (`run -W`) rides with every deadline: a command producing no
+output at all is killed and reported `idle=true` — a hang, not slow work — even when the
+deadline was raised. The result's notice names it `IDLE`, distinct from `TIMEOUT`, and
+points at the most common cause (a command reading stdin, which gets no EOF under the
+pty). `PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0` disables it. And
+`busybox run --format json` now reports what the command *did*, not just what it printed:
+`cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary` (the output is not text), `dropped_bytes`,
+`final_newline`, `cwd_start` and a re-runnable `replay` line — the `busybox_run` tool
+surfaces the interpretation-changing ones on a `meta` line of its result.
+
+### Agent-facing applets and the three tools
+
+The packaged build carries fifteen applets that exist for a coding agent rather than a
+shell, and they share one contract: text by default, `--format json` with
+`"schema":1` on request, explicit byte budgets, `shown_bytes`/`truncated` always
+reported, and exit codes that never use 124 or 128+N.
+
+| applet | what it adds |
+|---|---|
+| `peek FILE -l A:B` | numbered lines **and** the file's `sha256` from the same bytes, a `--from-byte` continuation, merged `--around` windows, binary input flagged rather than dumped |
+| `replace FILE --old S --new S` | literal replacement validated against the whole file before any write, `--expect N`, `--sha256` precondition, atomic write, `--dry-run` diff, `flock` for cooperating writers |
+| `run -- CMD...` | exec argv verbatim or `--shell`, stdout/stderr captured to 0600 artifacts, bounded head+tail view, own deadline and process-group cleanup |
+| `log RUN` | re-read a capture by `--lines`, `--match` (literal), `--context`, `--stream`, `--meta` |
+| `waitfor` | bounded `--file`/`--tcp`/`--unix`/`--http` readiness with one deadline |
+| `doctor` | cwd, argv[0] resolution, shell, writable temp, `--deps a,b` paths — no environment dump |
+
+Three of them are wrapped as model tools, because the built-ins they resemble lack
+exactly one property each:
+
+- **`busybox_peek`** — a read that returns the file version, so the next edit can be
+  refused if the file moved underneath it. `read` is still the default for reading.
+- **`busybox_replace`** — `edit` with a `sha256` precondition: a stale hash is
+  `STALE_INPUT` and the file stays byte-identical, `dry_run` returns the diff, and
+  several edits are all validated before any is written. `edit` stays the default.
+- **`busybox_run`** — `bash` with retrievable evidence: the capture is complete even
+  when the view is trimmed, so `run_id` fetches the lines that were left out. A
+  nonzero `exit_code` is reported as the command's status, never as a tool failure.
+  `bash` stays the default.
+
+Each tool spawns the packaged binary and formats the JSON it prints; none of the
+guarantees (byte budget, `flock`, process-group cleanup, 0600 artifacts) is
+re-implemented in TypeScript, so the plugin and the binary cannot disagree about
+what "stale" or "truncated" means. Cancelling a tool call sends TERM to the applet
+and KILL after two seconds, and the applet cleans up its own process group.
+
+The exact argv, JSON field names, exit codes and payload shapes this plugin depends
+on are written down for the upstream repository in
+[`BUSYBOX-CONTRACT.md`](./BUSYBOX-CONTRACT.md), with
+`scripts/capture-busybox-contract.sh` to re-capture them from any build. Two shapes
+in that document differ from the binary's own design notes and are only right there
+because they were captured: `peek`'s `next` is `{"from_byte":N}`, not a number, and
+a zero-match `replace` answers `INVALID_ARGUMENT` with an empty message rather than
+`NOT_FOUND`.
+
+**Known build bug in the packaged binary:** `run --format json` prints an invalid
+payload when the view is truncated (the head and the tail become two adjacent quoted
+strings). The metadata is intact and the capture is complete, so `busybox_run`
+recovers the fields and points at `run_id` for the view; it never re-runs the
+command, because that repeats its side effects. `log --format json` and
+`peek --format json` are unaffected.
 
 ## Verification
 
@@ -283,11 +500,15 @@ export PATH="$HOME/.pi/agent/bin:$PATH"     # add to ~/.zshrc or ~/.bashrc
 
 Because pi searches that directory first, a managed copy **shadows** a copy you
 installed yourself with Homebrew, cargo, `uv`, or a version manager. That is the
-point for `fd`/`rg`/`bat`; if you deliberately pin `prek` or `rtk` to a specific
+point for `fd`/`rg`/`bat`; if you deliberately pin `prek` to a specific
 version, check `/managed-tools` before assuming which binary ran.
 
 ## What a session start does
 
+0. `PATH` is rebuilt as `<agent dir>/bin : <agent dir>/busybox-applets : rest`, and
+   the applet directory is re-synced against the installed busybox (one
+   `busybox --list`, a readdir, and only symlinks touched). Local, so it happens
+   even when no network check is due.
 1. A managed binary is missing, or the last check is older than the interval:
    resolve `https://github.com/<repo>/releases/latest` (the redirect, not the
    rate-limited API; the API is only a fallback).
@@ -304,9 +525,8 @@ Status lines are shown in the TUI only when something changed. Print mode
 (`pi -p`) still updates, silently.
 
 A tool with no release for the current platform is skipped and does **not**
-force a check on every start. `rtk` publishes no `aarch64-pc-windows-msvc`
-archive, so on Windows on ARM it is reported as unsupported while the other 20
-keep working. `sd` has no Windows arm64 build either, `busybox` has no Windows
+force a check on every start. `sd` publishes no `aarch64-pc-windows-msvc` archive, so
+on Windows on ARM it is reported as unsupported while the others keep working. `sd` has no Windows arm64 build either, `busybox` has no Windows
 build at all, and `difftastic` uses the gnu Linux build because it publishes no
 linux-arm64 musl asset.
 
@@ -318,6 +538,10 @@ linux-arm64 musl asset.
 | `PI_MANAGED_TOOLS_INTERVAL_HOURS` | `12` | Minimum hours between startup checks; `0` checks every start |
 | `PI_MANAGED_TOOLS_ALLOW_UNVERIFIED` | unset | `1`/`true`/`yes` installs an archive whose digest cannot be confirmed |
 | `PI_MANAGED_TOOLS_REWRITE` | on | `off`/`0`/`false` disables rewriting absolute tool paths in bash tool calls |
+| `PI_MANAGED_TOOLS_WRAP` | on | `off`/`0`/`false` stops wrapping bash commands (no timeline, no unbuffered environment) |
+| `PI_MANAGED_TOOLS_VERBOSITY` | `normal` | `quiet` (6 KB view), `normal` (48 KB), `verbose` (200 KB) or `brief` (repeats collapsed, no timeline); `/managed-tools verbosity` overrides it for one session |
+| `PI_MANAGED_TOOLS_EXTRA_ENV` | unset | Extra `NAME=VALUE,NAME2=VALUE2` pairs for wrapped commands, on top of the unbuffered defaults |
+| `PI_MANAGED_TOOLS_APPLETS` | `core` | BusyBox applet names to link into `<agent dir>/busybox-applets`: `core` (curated), `all` (every applet except the never-list), `off` (none) |
 | `GITHUB_TOKEN` / `GH_TOKEN` | unset | Optional. Raises the 60/hour anonymous quota used to read release digests |
 | `PI_OFFLINE` | unset | Same `1`/`true`/`yes` values pi itself honours; disables startup checks |
 
@@ -337,7 +561,6 @@ Rust triple convention and are handled per tool:
 
 | Tool | Asset scheme | Notable gaps |
 |---|---|---|
-| `rtk` | `rtk-oss-<rust triple>` | no Windows arm64 |
 | `gron` | `gron-<os>-<go arch>-<version>.tgz` (`.zip` on Windows) | no 32-bit arm |
 | `shellcheck` | `shellcheck-v<ver>.<os>.<arch>.tar.gz` | one arch-less `.zip` for Windows x64 only |
 | `ast-grep` | `app-<rust triple>.zip` (zip on every platform) | none |
@@ -363,8 +586,9 @@ Rust triple convention and are handled per tool:
 installed version is recorded in the state file rather than read back from the
 binary.
 
-`rtk` is installed from the **`rtk-oss-`** family. The plain `rtk-<target>`
-release bundles a BUSL-1.1 engine (`LICENSE-ENGINE`); `rtk-oss-` is the
+`rtk` is **no longer installed** by this package (see the note below the table). It
+used to come from the `rtk-oss-` family — the plain `rtk-<target>` release bundles a
+BUSL-1.1 engine (`LICENSE-ENGINE`), which is why the OSS build was used. `rtk-oss-` is the
 Apache-2.0-only build of the same tool, with the same binary name and version
 banner. Nothing here is redistributed — the binary is fetched from GitHub on the
 user's own machine — but the distinction is kept explicit so the default install
@@ -374,15 +598,71 @@ is not silently pulling a source-available component.
 
 ```
 package.json            pi manifest: loads src/extension.ts
-src/extension.ts        session_start check, /managed-tools command, managed_tools tool
-src/tools.ts            registry, release targets, digests, download/extract/install, cooldown
+src/extension.ts        session_start check, PATH + applet sync, command and tools
+src/tools.ts            registry, release targets, digests, download/extract/install, cooldown,
+                        busybox applet directory and PATH ordering
+src/agentops.ts         the agent-facing wrappers: argv, JSON, formatters, salvage, cancellation
+BUSYBOX-CONTRACT.md     what the binary must keep providing (handed to the busybox repo)
 skills/managed-tools/           always-advertised short skill
 skills/managed-tools-reference/ exact flags and examples per tool
 tests/tools.test.ts     offline tests: fixtures are real archives served by a fake fetch
 tests/extension.test.ts loads the extension against a stand-in pi and agent directory
+tests/agentops.test.ts  wrapper argv/formatters plus a stand-in multicall binary
 tests/skills.test.ts    keeps the two skills in step with the tool registry
 scripts/verify.sh       runs the installed plugin inside the pi on PATH
+scripts/capture-busybox-contract.sh  re-captures every invocation and payload
 ```
+
+## Does Pi-Time help the model?
+
+A paired probe answers it with numbers instead of opinion: `npm run measure:timing`
+(`-- --runs N`, `-- --keep`). One command (prints at 0 s, warns on stderr at 2 s, prints at
+8 s) plus five questions whose answers are known, run with the wrapper on and off, same
+model, alternating order.
+
+| fact | wrapped | plain capture |
+|---|---|---|
+| order of the stderr line vs the first stdout line | 3/3 | **0/3** — reports "before", truth is "after" |
+| which stream carried the warning | 3/3 | 3/3 (a lucky prior) |
+| seconds between first and last line | 3/3 | 0/3 |
+| where the longest silence was | 3/3 | 1/3 |
+| streamed or flushed at exit | 3/3 | 1/3 |
+| **total** | **15/15** | **5/15** |
+
+The plain arm is wrong rather than vague: block-buffered stdout only appears at exit, so
+the merged capture shows the stderr line first and a reader repeats that. The script prints
+the observed order for each arm (`on: phase1 first (true order)` / `off: deprecated first
+(inverted)`), so that claim is one command away rather than a claim about a temp file. The
+timing questions come back as "undetermined — no timestamps". Both arms used one bash call,
+so this is about the quality of one answer, not extra turns.
+
+n=3, one model, one prompt shape — it shows the direction and the mechanism, not an effect
+size. One trap for anyone re-running it: a probe launched from inside a wrapped bash call
+inherits `PYTHONUNBUFFERED=1` and the plain arm silently becomes unbuffered; the script
+strips the wrapper's variables first.
+
+## Testbench
+
+`npm test` covers the pure logic against stand-ins. `npm run testbench` drives the
+*installed* extension through pi's real bash engine and the real busybox — no model in the
+loop — so a failure is a bug rather than a prompt misunderstanding:
+
+```sh
+npm run testbench                    # 17 scenarios, ~30s
+npm run testbench -- --list
+npm run testbench -- --only pty      # scenarios whose name matches
+npm run testbench -- --verbose       # every check, not only the failures
+npm run testbench -- --keep          # keep the scratch dirs
+```
+
+Each scenario runs in its own process with its own scratch `<agent dir>` — containing a
+space, on purpose — and its own `TMPDIR`, so the wrapper's quoting, the applet symlinks and
+the run-artifact sweep are exercised the way a real install exercises them. The checks
+assert on tool results and exit codes, never on what a model said.
+
+It found: an empty busybox silently silencing every command, zip installs broken by the
+plugin's own `unzip` symlink, a truncated view with no way back, `busybox_run` losing its
+timeline and looking for a match in stdout only, and unbounded run artifacts.
 
 ## Tests
 

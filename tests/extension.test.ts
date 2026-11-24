@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,36 @@ const onlyOnDarwinArm: { skip?: string } =
 const PI_STUB = `export const VERSION = "test";
 export function getAgentDir() { return process.env.PI_CODING_AGENT_DIR; }
 export function isToolCallEventType(name, event) { return event?.toolName === name; }
+export function isBashToolResult(event) { return event?.toolName === "bash"; }
+// The user_bash hook wraps this backend with the busybox capture; a stand-in is enough
+// for the registration-level scenarios, which never call it.
+export function createLocalBashOperations() {
+  return {
+    exec(command, _cwd, options) {
+      options?.onData?.(Buffer.from("stub exec: " + command));
+      return Promise.resolve({ exitCode: 0, cancelled: false, truncated: false });
+    },
+  };
+}
+export function createBashToolDefinition(cwd, options) {
+  return {
+    name: "bash",
+    label: "Bash",
+    description: "stand-in bash tool",
+    parameters: {},
+    promptSnippet: "stand-in bash",
+    async execute(_id, params) {
+      return { content: [{ type: "text", text: "ran: " + params.command }], details: undefined };
+    },
+    options,
+  };
+}
+`;
+
+const TUI_STUB = `export class Text {
+  constructor(text) { this.text = text; }
+  render() { return [this.text]; }
+}
 `;
 
 const TYPEBOX_STUB = `const f = (...a) => ({ args: a });
@@ -82,6 +112,7 @@ afterEach(() => {
 function runScenario(code: string, options: { env?: NodeJS.ProcessEnv; agentDir?: string } = {}): Scenario {
 	const extDir = join(temp, "ext");
 	mkdirSync(join(extDir, "node_modules", "typebox"), { recursive: true });
+	mkdirSync(join(extDir, "node_modules", "@earendil-works", "pi-tui"), { recursive: true });
 	mkdirSync(join(extDir, "node_modules", "@earendil-works", "pi-coding-agent"), { recursive: true });
 	writeFileSync(
 		join(extDir, "node_modules", "typebox", "package.json"),
@@ -89,13 +120,19 @@ function runScenario(code: string, options: { env?: NodeJS.ProcessEnv; agentDir?
 	);
 	writeFileSync(join(extDir, "node_modules", "typebox", "index.js"), TYPEBOX_STUB);
 	writeFileSync(
+		join(extDir, "node_modules", "@earendil-works", "pi-tui", "package.json"),
+		JSON.stringify({ name: "@earendil-works/pi-tui", type: "module", main: "index.js" }),
+	);
+	writeFileSync(join(extDir, "node_modules", "@earendil-works", "pi-tui", "index.js"), TUI_STUB);
+	writeFileSync(
 		join(extDir, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"),
 		JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module", main: "index.js" }),
 	);
 	writeFileSync(join(extDir, "node_modules", "@earendil-works", "pi-coding-agent", "index.js"), PI_STUB);
 
-	copyFileSync(join(ROOT, "src", "extension.ts"), join(extDir, "extension.ts"));
-	copyFileSync(join(ROOT, "src", "tools.ts"), join(extDir, "tools.ts"));
+	for (const file of readdirSync(join(ROOT, "src"))) {
+		if (file.endsWith(".ts")) copyFileSync(join(ROOT, "src", file), join(extDir, file));
+	}
 
 	const agentDir = options.agentDir ?? join(temp, "agent");
 	mkdirSync(agentDir, { recursive: true });
@@ -114,7 +151,7 @@ function runScenario(code: string, options: { env?: NodeJS.ProcessEnv; agentDir?
 }
 
 describe("registration", () => {
-	test("registers the managed_tools tool and the /managed-tools command", () => {
+	test("registers the managed tools, the agent-facing tools and the command", () => {
 		const { result } = runScenario(`
 			out({
 				tools: Object.keys(tools),
@@ -124,10 +161,14 @@ describe("registration", () => {
 			});
 		`);
 		assert.deepEqual(result, {
-			tools: ["managed_tools"],
+			// One tool per agent-facing verb, not one per applet: the point of the
+			// integration is a small advertised surface over the binary contract.
+			// bash is re-registered so the timeline can be hidden from the human while the
+			// model still reads it; the rest is one tool per agent-facing verb.
+			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_run", "bash"],
 			commands: ["managed-tools"],
 			hasParameters: true,
-			description: "Show, update, or reinstall pi's managed binaries (fd, ripgrep, bat, prek, rtk, just, gron, shellcheck, ast-grep, ninja, jq, yq, fzf, uv, gh, bd, agent-browser, ruff, mise, scc, duckdb, miller, sd, difftastic, busybox)",
+			description: "Show, update, or reinstall pi's managed binaries (fd, ripgrep, bat, prek, just, gron, shellcheck, ast-grep, ninja, jq, yq, fzf, uv, gh, bd, agent-browser, ruff, mise, scc, duckdb, miller, sd, difftastic, busybox)",
 		});
 	});
 });
@@ -211,7 +252,6 @@ const SEEDED: Array<[name: string, banner: string, version: string, id?: string]
 	["rg", "ripgrep", "15.2.0"],
 	["bat", "bat", "0.26.1"],
 	["prek", "prek", "0.5.11"],
-	["rtk", "rtk", "1.2.1"],
 	["just", "just", "1.59.0"],
 	// gron's release build prints no version, so its version comes from state.
 	["gron", "gron version dev", ""],
@@ -233,7 +273,7 @@ const SEEDED: Array<[name: string, banner: string, version: string, id?: string]
 	["mlr", "mlr", "6.22.0", "miller"],
 	["sd", "sd", "1.1.0"],
 	["difft", "Difftastic", "0.72.0", "difftastic"],
-	["busybox", "BusyBox v1.39.0.git", "1.39.0-aac079e"],
+	["busybox", "BusyBox v1.39.0.git", "0.4.0"],
 ];
 
 /** State recording what is installed, including the tool that cannot self-report. */
@@ -265,9 +305,16 @@ describe("environment integration", () => {
 		);
 		const { first, second } = result as { first: string[]; second: string[] };
 		assert.equal(first[0], "existing rule", "existing guidelines are kept");
-		assert.equal(first.length, 3, "both rules are added once");
+		assert.equal(first.length, 6, "every environment rule is added once");
 		assert.match(first[1] ?? "", /never an absolute path/);
 		assert.match(first[2] ?? "", /busybox sh -c/);
+		// The timeline is now the shape of every bash result, so it is stated up front.
+		assert.match(first[3] ?? "", /timeline/);
+		assert.match(first[3] ?? "", /command `|with `command`/);
+		// Two facts about the shell, verified against the real harness: cwd resets per
+		// call, and stdin is an open pty, so a stdin-reading command gets no EOF.
+		assert.match(first[4] ?? "", /does not persist between calls/);
+		assert.match(first[5] ?? "", /no EOF/);
 		// Firing on every run must not stack duplicates: they are paid for every turn.
 		assert.deepEqual(second, first);
 	});
@@ -443,9 +490,6 @@ describe("startup check", () => {
 				if (href === "https://github.com/j178/prek/releases/latest") {
 					return new Response(null, { status: 302, headers: { location: "https://github.com/j178/prek/releases/tag/v0.5.11" } });
 				}
-				if (href === "https://github.com/rtk-ai/rtk/releases/latest") {
-					return new Response(null, { status: 302, headers: { location: "https://github.com/rtk-ai/rtk/releases/tag/v1.2.1" } });
-				}
 				if (href === "https://github.com/casey/just/releases/latest") {
 					return new Response(null, { status: 302, headers: { location: "https://github.com/casey/just/releases/tag/1.59.0" } });
 				}
@@ -504,7 +548,7 @@ describe("startup check", () => {
 					return new Response(null, { status: 302, headers: { location: "https://github.com/Wilfred/difftastic/releases/tag/0.72.0" } });
 				}
 				if (href === "https://github.com/rob-c/busybox-static/releases/latest") {
-					return new Response(null, { status: 302, headers: { location: "https://github.com/rob-c/busybox-static/releases/tag/v1.39.0-aac079e" } });
+					return new Response(null, { status: 302, headers: { location: "https://github.com/rob-c/busybox-static/releases/tag/v0.4.0" } });
 				}
 				if (href.startsWith("https://api.github.com/repos/sharkdp/fd/releases/tags/")) {
 					const { createHash } = await import("node:crypto");
@@ -547,3 +591,454 @@ function buildFixture(dir: string, tool: "fd" | "rg", version: string): string {
 	writeFileSync(fixture, readFileSync(archive));
 	return fixture;
 }
+
+describe("busybox applets on the PATH", () => {
+	const onlyOnPosix: { skip?: string } =
+		process.platform === "win32" ? { skip: "busybox has no Windows build" } : {};
+
+	/** Every managed binary, but busybox answers `--list` so the applet links can be built. */
+	function seedAgent(dir: string): { binDir: string; appletDir: string } {
+		const binDir = join(dir, "bin");
+		const appletDir = join(dir, "busybox-applets");
+		mkdirSync(binDir, { recursive: true });
+		for (const [name, banner, version] of SEEDED) {
+			const body =
+				name === "busybox"
+					? [
+							'if [ "$1" = "--list" ]; then',
+							"  printf '%s\\n' xxd sha256sum nproc sed sh",
+							"  exit 0",
+							"fi",
+							'echo "applet $(basename "$0")"',
+						].join("\n")
+					: `echo "${banner} ${version}"`;
+			writeFileSync(join(binDir, name), `#!/bin/sh\n${body}\n`);
+			chmodSync(join(binDir, name), 0o755);
+		}
+		for (const extra of ["sg", "uvx"]) {
+			writeFileSync(join(binDir, extra), '#!/bin/sh\necho "shim"\n');
+			chmodSync(join(binDir, extra), 0o755);
+		}
+		writeFileSync(join(binDir, ".pi-managed-tools.json"), JSON.stringify(seedState()));
+		return { binDir, appletDir };
+	}
+
+	test("session start reorders PATH and fills a second directory with applet names", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-applets");
+		const { binDir, appletDir } = seedAgent(agentDir);
+
+		const { result } = runScenario(
+			`
+			globalThis.fetch = () => { throw new Error("network used"); };
+			// A shell rc that appended the bin directory: pi's own prepend then does
+			// nothing, which is the case this ordering has to fix.
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const options = {};
+			await handlers.before_agent_start[0]({ messageType: "user", systemPromptOptions: options }, ctx);
+			out({ path: process.env.PATH, section: options.sections.managed_tools_environment });
+		`,
+			{ agentDir, env: { PATH: `/usr/bin:/bin:${binDir}` } },
+		);
+
+		const { path, section } = result as { path: string; section: string };
+		assert.equal(
+			path,
+			[binDir, appletDir, "/usr/bin", "/bin"].join(":"),
+			"the dedicated binaries win, then the applet names, then the host",
+		);
+		// The curated policy is what makes the first entry safe to put ahead of the host.
+		assert.deepEqual(readdirSync(appletDir).sort(), ["nproc", "sha256sum", "xxd"]);
+		const run = spawnSync(join(appletDir, "xxd"), [], { encoding: "utf-8" });
+		assert.equal(run.stdout.trim(), "applet xxd");
+		assert.match(section, /applet names/);
+	});
+
+	test("PI_MANAGED_TOOLS_APPLETS=off keeps only the bin directory ahead", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-applets-off");
+		const { binDir, appletDir } = seedAgent(agentDir);
+
+		const { result } = runScenario(
+			`
+			globalThis.fetch = () => { throw new Error("network used"); };
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			out({ path: process.env.PATH });
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_MANAGED_TOOLS_APPLETS: "off" } },
+		);
+
+		assert.equal((result as { path: string }).path, [binDir, "/usr/bin", "/bin"].join(":"));
+		assert.equal(existsSync(appletDir), false);
+	});
+
+	test("an absolute host path to a linked applet is rewritten to the bare name", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-applets-rewrite");
+		seedAgent(agentDir);
+
+		const { result } = runScenario(
+			`
+			globalThis.fetch = () => { throw new Error("network used"); };
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const event = { toolName: "bash", toolCallId: "c1", input: { command: "/usr/bin/xxd -l 16 f.bin && jq -r .a" } };
+			await handlers.tool_call[0](event, ctx);
+			out({ command: event.input.command });
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+		);
+
+		// The command is rewritten *and* wrapped: the wrapper carries the rewritten text.
+		const command = (result as { command: string }).command;
+		assert.match(command, /busybox.*run/);
+		assert.match(command, /xxd -l 16 f.bin && jq -r .a/);
+		assert.ok(!command.includes("/usr/bin/xxd"), "the host path must not survive inside the wrapper");
+	});
+});
+
+describe("the agent-facing tools", () => {
+	/**
+	 * A stand-in multicall binary that answers each applet with a recorded payload.
+	 * The payloads are captured from the real build, including the invalid JSON a
+	 * truncated `run` view produces, so the wrapper is tested against what it will
+	 * actually receive.
+	 */
+	function seedAgent(dir: string, options: { replaceCalled?: string } = {}): { binDir: string } {
+		const binDir = join(dir, "bin");
+		mkdirSync(binDir, { recursive: true });
+		const script = [
+			"#!/bin/sh",
+			'case "$1" in',
+			"  peek)",
+			options.replaceCalled ? "" : "",
+			`    printf '%s\\n' '{"schema":1,"results":[{"path":"a.ts","status":"ok","version":"sha256:aaaa","lines":[[2,2]],"content":[{"n":2,"text":"const timeout = 1000;"}],"shown_bytes":25,"truncated":false}]}'`,
+			"    exit 0",
+			"    ;;",
+			"  replace)",
+			`    ${options.replaceCalled ? `touch '${options.replaceCalled}'` : ":"}`,
+			`    printf '%s\\n' '{"schema":1,"path":"a.ts","status":"ok","dry_run":false,"changes":1,"changed":true,"new_version":"sha256:bbbb","diff":"@@ -2,1 +2,1 @@\\n-timeout = 1000\\n+timeout = 5000\\n","diff_truncated":false}'`,
+			"    exit 0",
+			"    ;;",
+			"  run)",
+			`    printf '%s\\n' '{"schema":1,"run":"R9","dir":"/tmp/x/R9","exit_code":1,"timed_out":false,"cancelled":false,"capture_complete":true,"duration_ms":42,"stdout_bytes":2590,"stderr_bytes":14,"view_truncated":true,"stdout_view":"ok\\nFAILED ""91\\n","stderr_view":""}'`,
+			"    exit 1",
+			"    ;;",
+			"  log)",
+			`    printf '%s\\n' '{"schema":1,"stream":"stdout","status":"ok","lines":[[2,2]],"content":[{"n":2,"text":"FAILED test_a"}],"shown_bytes":18,"truncated":false}'`,
+			"    exit 0",
+			"    ;;",
+			"esac",
+			"exit 2",
+			"",
+		].join("\n");
+		writeFileSync(join(binDir, "busybox"), script);
+		chmodSync(join(binDir, "busybox"), 0o755);
+		return { binDir };
+	}
+
+	test("peek renders numbered lines and the short version, without a continuation", onlyOnDarwinArm, () => {
+		const agentDir = join(temp, "agent-peek");
+		seedAgent(agentDir);
+		const { result } = runScenario(
+			`
+			const result = await tools.busybox_peek.execute("c1", { path: "a.ts", lines: "2:2" }, undefined, undefined, ctx);
+			out({ text: result.content[0].text, isError: result.isError });
+		`,
+			{ agentDir },
+		);
+		const { text, isError } = result as { text: string; isError: boolean };
+		assert.match(text, /a\.ts lines=2 version=sha256:aaaa shown_bytes=25 truncated=false/);
+		assert.match(text, /2 \| const timeout = 1000;/);
+		assert.equal(isError, false);
+	});
+
+	test("replace refuses a stale hash before the batch runs", onlyOnDarwinArm, () => {
+		const agentDir = join(temp, "agent-stale");
+		const marker = join(temp, "replace-called");
+		seedAgent(agentDir, { replaceCalled: marker });
+		const { result } = runScenario(
+			`
+			const result = await tools.busybox_replace.execute("c1", {
+				path: "a.ts",
+				edits: [{ old: "a", new: "A" }, { old: "b", new: "B" }],
+				sha256: "deadbeef",
+			}, undefined, undefined, ctx);
+			out({ text: result.content[0].text, isError: result.isError });
+		`,
+			{ agentDir },
+		);
+		const { text, isError } = result as { text: string; isError: boolean };
+		assert.match(text, /STALE_INPUT/);
+		assert.match(text, /No files changed/);
+		assert.equal(isError, true);
+		// The guard has to happen before the applet is spawned, not after it wrote.
+		assert.equal(existsSync(marker), false, "replace must not run when the hash is stale");
+	});
+
+	test("replace applies one edit through the guarded form", onlyOnDarwinArm, () => {
+		const agentDir = join(temp, "agent-replace");
+		seedAgent(agentDir);
+		const { result } = runScenario(
+			`
+			const result = await tools.busybox_replace.execute("c1", {
+				path: "a.ts", edits: [{ old: "timeout = 1000", new: "timeout = 5000" }], sha256: "aaaa",
+			}, undefined, undefined, ctx);
+			out({ text: result.content[0].text, isError: result.isError });
+		`,
+			{ agentDir },
+		);
+		const { text, isError } = result as { text: string; isError: boolean };
+		assert.match(text, /a\.ts changes=1 dry_run=false changed=true/);
+		assert.match(text, /\+timeout = 5000/);
+		assert.equal(isError, false);
+	});
+
+	test("a failing command is a result, not a tool failure", onlyOnDarwinArm, () => {
+		const agentDir = join(temp, "agent-run");
+		seedAgent(agentDir);
+		const { result } = runScenario(
+			`
+			const result = await tools.busybox_run.execute("c1", { argv: ["pytest", "-q"] }, undefined, undefined, ctx);
+			out({ text: result.content[0].text, isError: result.isError, salvaged: result.details.salvaged });
+		`,
+			{ agentDir },
+		);
+		const { text, isError, salvaged } = result as { text: string; isError: boolean; salvaged: boolean };
+		// exit_code=1 with timed_out=false is the command's status: the tool worked.
+		assert.match(text, /run=R9 exit_code=1 timed_out=false/);
+		assert.equal(isError, false);
+		// The view in that payload is the invalid two-string form; it is salvaged, and
+		// the hint points at the artifact rather than offering a re-run.
+		assert.equal(salvaged, true);
+		assert.match(text, /could not be parsed/);
+		assert.match(text, /busybox_run run_id=R9 lines="1:40"/);
+	});
+
+	test("run_id retrieves part of an earlier run instead of executing", onlyOnDarwinArm, () => {
+		const agentDir = join(temp, "agent-log");
+		seedAgent(agentDir);
+		const { result } = runScenario(
+			`
+			const result = await tools.busybox_run.execute("c1", { run_id: "R9", lines: "2:2" }, undefined, undefined, ctx);
+			out({ text: result.content[0].text, isError: result.isError });
+		`,
+			{ agentDir },
+		);
+		const { text, isError } = result as { text: string; isError: boolean };
+		assert.match(text, /stdout lines=2 shown_bytes=18/);
+		assert.match(text, /2 \| FAILED test_a/);
+		assert.equal(isError, false);
+	});
+
+	test("run refuses both argv and shell, and refuses neither", onlyOnDarwinArm, () => {
+		const agentDir = join(temp, "agent-run-args");
+		seedAgent(agentDir);
+		const { result } = runScenario(
+			`
+			const both = await tools.busybox_run.execute("c1", { argv: ["true"], shell: "true" }, undefined, undefined, ctx);
+			const neither = await tools.busybox_run.execute("c2", {}, undefined, undefined, ctx);
+			out({ both: both.content[0].text, neither: neither.content[0].text });
+		`,
+			{ agentDir },
+		);
+		const { both, neither } = result as { both: string; neither: string };
+		assert.match(both, /not both/);
+		assert.match(neither, /needs argv, shell or run_id/);
+	});
+});
+
+describe("the timeline wrapper on every bash call", () => {
+	const onlyOnPosix: { skip?: string } =
+		process.platform === "win32" ? { skip: "the wrapper shells out through bash" } : {};
+
+	/** Just a binary that exists: the wrapper only needs the path to be present. */
+	function seedBusybox(dir: string): string {
+		const binDir = join(dir, "bin");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(join(binDir, "busybox"), "#!/bin/sh\nexit 0\n");
+		chmodSync(join(binDir, "busybox"), 0o755);
+		return binDir;
+	}
+
+	/** Run one bash tool call through the registered hook and return the final command. */
+	function wrapOne(agentDir: string, command: string, extra: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = {}) {
+		const { result } = runScenario(
+			`
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const event = { toolName: "bash", toolCallId: "c1", input: ${JSON.stringify({ command, ...extra })} };
+			await handlers.tool_call[0](event, ctx);
+			out({ command: event.input.command });
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin", ...env } },
+		);
+		return (result as { command: string }).command;
+	}
+
+	test("a plain command is run through busybox run --timestamps", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-wrap");
+		const binDir = seedBusybox(agentDir);
+		const command = wrapOne(agentDir, "pytest -q tests/");
+		assert.ok(command.startsWith(`'${binDir}/busybox' run --timestamps`), command);
+		// The child keeps pi's shell, so [[ ]] and arrays still work.
+		assert.match(command, /-- '\/bin\/bash' -c 'pytest -q tests\/'$/);
+		// Python's buffering switch travels with the command, not with pi's own env.
+		assert.match(command, /--env PYTHONUNBUFFERED=1/);
+	});
+
+	test("a quote inside the command cannot break out of the wrapper", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-wrap-quote");
+		seedBusybox(agentDir);
+		const nasty = `echo "it's done" && printf '%s\\n' ok`;
+		const command = wrapOne(agentDir, nasty);
+		// One wrapper, one shell, and the original text still inside it byte for byte.
+		assert.equal(command.match(/busybox' run/g)?.length, 1);
+		assert.ok(command.includes(`'echo "it'\\''s done" && printf '\\''%s\\n'\\'' ok'`) || command.includes(nasty));
+	});
+
+	test("no packaged busybox, no wrapper: the command runs as written", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-wrap-none");
+		mkdirSync(join(agentDir, "bin"), { recursive: true });
+		assert.equal(wrapOne(agentDir, "ls -la"), "ls -la");
+	});
+
+	test("PI_MANAGED_TOOLS_WRAP=off and the `command` prefix both opt out", onlyOnPosix, () => {
+		const offDir = join(temp, "agent-wrap-off");
+		seedBusybox(offDir);
+		assert.equal(wrapOne(offDir, "ls -la", {}, { PI_MANAGED_TOOLS_WRAP: "off" }), "ls -la");
+
+		const rawDir = join(temp, "agent-wrap-raw");
+		seedBusybox(rawDir);
+		// Byte-exact output matters for JSON, checksums and anything a prefix corrupts.
+		assert.equal(wrapOne(rawDir, "command jq -r .a f.json"), "command jq -r .a f.json");
+	});
+
+	test("two passes over one event cannot nest two timelines", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-wrap-twice");
+		seedBusybox(agentDir);
+		const command = wrapOne(
+			agentDir,
+			"ls -la",
+			{},
+			{},
+		);
+		const { result } = runScenario(
+			`
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const event = { toolName: "bash", toolCallId: "c1", input: { command: ${JSON.stringify(command)} } };
+			await handlers.tool_call[0](event, ctx);
+			out({ command: event.input.command });
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+		);
+		assert.equal((result as { command: string }).command, command);
+	});
+
+	test("pi's timeout is taken over one second earlier so the applet cleans up", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-wrap-timeout");
+		seedBusybox(agentDir);
+		assert.match(wrapOne(agentDir, "sleep 90", { timeout: 30 }), /--timeout 29/);
+	});
+
+	test("the session verbosity changes the wrapper, and is reported back", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-wrap-verbosity");
+		seedBusybox(agentDir);
+
+		const { result } = runScenario(
+			`
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const call = async (command) => {
+				const event = { toolName: "bash", toolCallId: "c", input: { command } };
+				await handlers.tool_call[0](event, ctx);
+				return event.input.command;
+			};
+			const before = await call("ls");
+			const verbose = await tools.managed_tools.execute("c1", { action: "verbosity", verbosity: "verbose" }, undefined, undefined, ctx);
+			const afterVerbose = await call("ls");
+			const brief = await tools.managed_tools.execute("c2", { action: "verbosity", verbosity: "brief" }, undefined, undefined, ctx);
+			const afterBrief = await call("ls");
+			const bogus = await tools.managed_tools.execute("c3", { action: "verbosity", verbosity: "shouty" }, undefined, undefined, ctx);
+			out({ before, verbose: verbose.content[0].text, afterVerbose, brief: brief.content[0].text, afterBrief, bogus: bogus.isError });
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+		);
+
+		const got = result as {
+			before: string;
+			verbose: string;
+			afterVerbose: string;
+			brief: string;
+			afterBrief: string;
+			bogus: boolean;
+		};
+		assert.match(got.before, /--max-bytes 48000/);
+		assert.match(got.verbose, /verbosity: verbose/);
+		assert.match(got.afterVerbose, /--max-bytes 200000/);
+		assert.match(got.brief, /verbosity: brief/);
+		assert.match(got.afterBrief, /--brief both/);
+		// This build takes the timeline branch first, so the brief mode must not claim it.
+		assert.ok(!got.afterBrief.includes("--timestamps"));
+		assert.equal(got.bogus, true, "an unknown level is refused, not silently accepted");
+	});
+});
+
+describe("the bash renderer hides the timeline from the human", () => {
+	const onlyOnPosix: { skip?: string } =
+		process.platform === "win32" ? { skip: "the wrapper shells out through bash" } : {};
+
+	test("the tool result keeps the timeline; the rendered text does not", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-render");
+		mkdirSync(join(agentDir, "bin"), { recursive: true });
+		writeFileSync(join(agentDir, "bin", "busybox"), "#!/bin/sh\nexit 0\n");
+		chmodSync(join(agentDir, "bin", "busybox"), 0o755);
+
+		const { result } = runScenario(
+			`
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const event = { toolName: "bash", toolCallId: "c1", input: { command: "ls" } };
+			await handlers.tool_call[0](event, ctx);
+			// The wrapped command is what the model asked the tool to run.
+			const ran = await tools.bash.execute("c1", { command: event.input.command }, undefined, undefined, ctx);
+			// What the human sees is the renderer's output, from the same result.
+			const theme = { fg: (_color, text) => text, bold: (text) => text, dim: (text) => text };
+			const rendered = tools.bash.renderResult(
+				{ content: [{ type: "text", text: "run=R1 exit_code=0 timed_out=false cancelled=false duration_ms=5\\ntimeline_lines=2 shown=2 truncated=false\\n--- timeline ---\\n[   0.001000 out] first\\n[   0.002000 err] second\\n" }], details: {} },
+				{ isPartial: false },
+				theme,
+				{},
+			);
+			out({ wrapped: event.input.command, modelSees: ran.content[0].text, humanSees: rendered.text });
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin" } },
+		);
+
+		const got = result as { wrapped: string; modelSees: string; humanSees: string };
+		// Model side: the command went through the wrapper, so the offsets are in the result.
+		assert.match(got.wrapped, /busybox' run --timestamps/);
+		assert.match(got.modelSees, /busybox' run --timestamps/);
+		// Human side: the command's own lines, with no wrapper decoration at all.
+		assert.equal(got.humanSees, "first\nsecond");
+		assert.ok(!got.humanSees.includes("run=R1"));
+		assert.ok(!got.humanSees.includes("timeline_lines"));
+		assert.ok(!/\[\s*0\.\d+ (out|err)\]/.test(got.humanSees));
+	});
+
+	test("pi's truncated-output path is still pointed at, in dim text", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-render-trunc");
+		mkdirSync(join(agentDir, "bin"), { recursive: true });
+		writeFileSync(join(agentDir, "bin", "busybox"), "#!/bin/sh\nexit 0\n");
+		chmodSync(join(agentDir, "bin", "busybox"), 0o755);
+
+		const { result } = runScenario(
+			`
+			const theme = { fg: (_color, text) => text, bold: (text) => text, dim: (text) => text };
+			const rendered = tools.bash.renderResult(
+				{ content: [{ type: "text", text: "[   0.001000 out] tail line\\n" }], details: { fullOutputPath: "/tmp/full.txt" } },
+				{ isPartial: false },
+				theme,
+				{},
+			);
+			out({ text: rendered.text });
+		`,
+			{ agentDir },
+		);
+		const got = result as { text: string };
+		assert.equal(got.text, "tail line\n(full output: /tmp/full.txt)");
+	});
+});

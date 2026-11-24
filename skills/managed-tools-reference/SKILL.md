@@ -1,6 +1,6 @@
 ---
 name: managed-tools-reference
-description: "Exact flags and worked examples for the pinned fd, rg, bat, just, gron, shellcheck, ast-grep, ninja, prek and rtk binaries. Load before invoking any of them, especially for structural edits (ast-grep), build invocation (ninja, just) or output compression (rtk)."
+description: "Exact flags and worked examples for the pinned fd, rg, bat, just, gron, shellcheck, ast-grep, ninja, prek and busybox binaries. Load before invoking any of them, especially for structural edits (ast-grep), build invocation (ninja, just) or reducing a long log (brief)."
 ---
 
 # Managed tools — exact reference
@@ -9,26 +9,17 @@ Versions are fixed by `pi-managed-tools`; every flag listed exists in the
 installed build and nothing else is needed.
 
 fd 10.5.2 · rg 15.2.0 · bat 0.26.1 · just 1.59.0 · gron 0.7.1 ·
-shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.11 · rtk 1.2.1
+shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.11
 jq 1.8.2 · yq 4.54.3 · fzf 0.75.0 · uv 0.13.9 · gh 2.105.0 · bd 1.3.4
 agent-browser 0.43.0 · ruff 0.17.6 · mise 2026.11.11
 scc 4.1.0 · duckdb 2.0.1 · miller 6.22.0 · sd 1.1.0 · difftastic 0.72.0 · busybox 1.39.0
 
 ## Policy
 
-Token order: `rtk` to shrink output, then these binaries over the system ones,
-plain commands last.
-
-`rtk` decides *what you need*: the verdict, or the content.
-
-- **Verdict** — pass/fail, an error list, a shape. Use rtk: `rtk test <cmd>`,
-  `rtk err <cmd>`, `rtk deps`, `rtk env`, `rtk json f --keys-only`, `rtk ls`,
-  `rtk find`, `rtk git status`. It is aggressive: `rtk git diff` reduces a diff to
-  `a.txt | 1 +` plus a file list, and `rtk err` keeps stderr while discarding
-  stdout. Both are correct for "did it work" and wrong for "what changed".
-- **Content** — bytes you will edit, quote or reason about. Do not use rtk: plain
-  `git diff`, `bat --paging=never`, `rg`, `gron`, `ast-grep`.
-- When it matters, run plainly once rather than re-running a truncated result.
+Order: these binaries over the system ones, then `brief` when a log is long. Nothing
+here decides *for* you what to keep: `brief -d` collapses identical records and `-k` keeps
+the ones you name verbatim, and `busybox_run` keeps the full capture in an artifact, so a
+reduction never destroys the evidence.
 
 Precedence for every other task: `rg` over `grep`, `fd` over `find`, `bat` over
 `cat`, `ast-grep` over regex on code, `gron` over ad-hoc JSON parsing, `just -l`
@@ -94,7 +85,6 @@ Dry-run when unsure: `just -n` · `ninja -n` · `uv --dry-run` · `mise -n` ·
 | uv | `pip list`, `pip freeze`, `pip tree`, `pip check`, `lock --check`, `python list`, `tree`, `--dry-run` forms | ★`run`/`sync`/`add`/`remove`/`lock` modify env and lockfile with no flag; `pip install`/`pip uninstall`; ★`venv --clear`; `python install`; `tool install`; ★`publish` (remote, irreversible); ★`cache clean`; `auth login`/`auth logout` |
 | gh | subcommand decides; `gh api` is a GET unless `-f`/`-F`/`--input`/`-X` is given | `pr create`/`pr merge`, `issue`, `release`, `run rerun`, `secret set`, `auth login` (writes `hosts.yml`); ★`repo delete`, ★`release delete`, ★`cache delete`, ★`secret delete` |
 | bd | `list`, `show`, `query`, `status`, `count`, `graph`, `history`, `stale`, `lint`; `--readonly` blocks writes | write verbs: `create`, `q`, `update`, `close`, ★`delete`, `comment`, `dep`, `label`; ★`init` also rewrites `AGENTS.md`; writes auto-commit by default |
-| rtk | only-read proxies: `ls`, `tree`, `read`, `json`, `deps`, `env`, `diff` | **it is a proxy that runs the real command**: `test`, `err`, `git`, `gh`, `docker` do whatever you passed them; `init` writes hook files |
 | busybox | applet decides; R/M/M★ for all 236 are in `busybox-applets`. `busybox <applet>` only | ★`busybox --install -s DIR` (236 symlinks), ★`bb <mutating applet>` |
 | agent-browser | `snapshot`, `get`, `read`, `vitals`, `console`, `errors` | `open`/`click`/`fill`/`type`/`eval` drive the live page; ★`screenshot` writes a file even with no path; `pdf`, `download`, `state save`, ★`close --all`; starts a background daemon |
 
@@ -259,24 +249,6 @@ prek run ruff --files src/x.py
 
 `install` writes `.git/hooks` — confirm with the user before running it.
 
-## rtk — compress output before it reaches context
-
-`rtk <subcommand> [args]` → runs the real tool, returns condensed output.
-
-`ls` · `tree` · `read` · `smart` · `git` · `gh` · `glab` · `aws` · `psql` · `pnpm`
-`err CMD...` · `test CMD...` · `json` · `deps` · `env` · `find` · `diff`
-
-```bash
-rtk test cargo test           # failures only
-rtk err npm run build         # errors and warnings only
-rtk git diff                  # changed lines only
-rtk json data.json --keys-only
-rtk find -name '*.ts'
-```
-
-Use it when output is noisy and you only need the verdict. When you need exact
-bytes to edit or diff, run the command plainly.
-
 ## jq — JSON
 
 `jq [opts] FILTER [file...]` · input from stdin or files.
@@ -360,7 +332,7 @@ gh api repos/{owner}/{repo}/pulls --jq '.[].title'
 gh pr diff 123
 ```
 
-`gh pr diff` is content you must read — do not pipe it through `rtk`.
+`gh pr diff` is content you must read as written.
 
 ## bd — issue tracker
 
@@ -530,13 +502,13 @@ echo 'x=1' | sd 'x' 'y'
 
 Always preview with `-p` first: without it the matched files are rewritten.
 
-## busybox — 236 applets in one binary
+## busybox — 276 applets in one binary
 
 `busybox <applet> [args]` · v1.39.0, statically linked. Dispatches on **argv[0]**, so
 the installed file must stay named `busybox`.
 
 ```bash
-busybox --list                 # all 236 applet names
+busybox --list                 # all 276 applet names
 busybox hexdump -C file.bin
 busybox sha256sum file
 busybox unzip archive.zip
@@ -548,11 +520,207 @@ write, is in the `busybox-applets` skill — load it before running any applet t
 is not obviously an inspection command.
 
 **Do not run `busybox --install -s <dir>`.** In pi's bin directory (first on `PATH`)
-it would put 236 applets ahead of the real coreutils, and busybox `sed`, `grep`,
+it would put 276 applets ahead of the real coreutils, and busybox `sed`, `grep`,
 `find`, `tar` and `awk` are not GNU-compatible. Prefer this package's dedicated
 tools (`rg`, `fd`, `bat`, `jq`, `scc`, `difft`) and use busybox for what nothing
 else covers: `hexdump`, `xxd`, `unzip`, `gzip`, `patch`, `cpio`, `dpkg-deb`,
 `sha*sum`, `date`, `hostname`.
+
+### The three pi tools, and which applet each wraps
+
+The tools are registered by this package; `/managed-tools status` says whether the wrapper is
+on and at which verbosity/pty mode.
+
+| tool | wraps | use it when |
+|---|---|---|
+| `busybox_peek` | `peek PATH --lines/--around … --format json` | you need the file's `sha256` to guard an edit, lines around a literal match, or a byte-bounded read with a continuation cursor |
+| `busybox_replace` | `busybox replace` (single edit) or `busybox replace --request` (a batch) | you have a version from `busybox_peek` and want stale-input rejection, `dry_run` diffs, and all edits validated before any write |
+| `busybox_run` | `busybox run --timestamps --pty-split --format json`, and `busybox log RUN` when `run_id` is given | you need the structured record rather than the timeline: separate stdout/stderr, artifacts, `--stream timeline`, or a retrieval by `lines`/`match` |
+
+Both `--sha256` and the tools' `sha256` accept the 12-character prefix `peek` prints. A
+`match` with no `stream` searches stdout and then stderr before reporting NOT_FOUND.
+
+### brief — reduce a log to its shape, without cutting it
+
+`brief [OPTS] [FILE]` · stdin or a file · text by default, `-F json` for schema 1.
+It reduces **records**, and a record is one line — or, with `-R STR`, every line up to the
+next match, so a stack trace, a commit or a test failure is one record. A record is shown
+whole or not at all: the byte budget drops records, it never truncates one.
+
+| flag | effect |
+|---|---|
+| `-d` | group identical records, print `Nx <line>` |
+| `-s` | group records equal **after masking digits** (implies `-d`) — the flag that fires on real logs |
+| `-t N` | order groups by count, highest first |
+| `-m N` | only groups seen at least N times |
+| `-o STR` / `-x STR` | show only / drop records containing STR (repeatable, OR) |
+| `-R STR` | a record *starts* at each line containing STR — **literal, not a regex**; `-R '^FAILED'` matches nothing |
+| `-k STR` | keep records containing STR verbatim, never merged |
+| `-c LIST` | group by these 1-based fields (`1`, `3-4`) and count them |
+| `-f LIST` | show only these fields; `-i SEP` input separators, `-S SEP` join |
+| `-q` | bare records: no `Nx ` and no `+ ` prefix (for piping on) |
+| `-B N` | output budget, default 8000 bytes. Must exceed the body you want: `-B 0` shows **nothing** in this build, so use a number larger than the input for "everything" |
+| `-n N` | maximum distinct records kept, default 2000 |
+| `-a N` | samples per group, 1–8, printed with a `+ ` prefix so they cannot read as repeats |
+
+```bash
+brief -o error -o FAILED build.log      # the failures, whole, nothing merged
+brief -s -t 10 pytest.log               # the ten most frequent shapes
+brief -s -k FAILED pytest.log           # collapse repeats, keep failures verbatim
+brief -R FAILED pytest.log              # each failure with its traceback and summary (literal match)
+brief -o error -c 1 -t 10 -i : tsc.log  # ten files with the most errors
+brief -B 500000 -q build.log | sort -u  # hand the whole body to another command (note: -B 0 shows nothing)
+brief -s -F json pytest.log             # numbers, a summary sentence, and hints
+```
+
+Measured on a 646-line pytest log (33 500 B): `-s` returned 8 records in 381 B
+(`merged=638`); `-d` alone left 162 records and hit the budget, because every line had a
+different index. `-o error` returned the 40 diagnostic lines exactly (`truncated_by=selection`).
+
+Two build behaviours to know before trusting a number: `-R` matches **literal** text, so an anchored pattern reports `matched=1, shown_lines=0` and shows nothing, and `-B 0` is a *zero* budget — it prints the marker and no records, even though the JSON hint calls it "no limit". Verify with the marker rather than the hint.
+
+**The marker line is the honest part.** `[brief] lines_in=… records=… kept=… shown_lines=…
+merged=… dropped_records=… dropped_lines=… nul=… bytes=… truncated=… shown_groups=…
+projected=… bare=… top=… min=… matched=… in_bytes=… truncated_by=…`. Read `merged` (what
+collapsed), `dropped_records` (what was not shown, including records before the first `-R`
+match), and `truncated_by`: `budget` (raise `-B`), `selection` (that *is* everything that
+matched), `record_size` (a single record did not fit or had no match) or `-` (nothing cut).
+
+**`-F json`** adds `schema`, a one-sentence `summary` ("646 lines in, 8 records, all shown,
+381 of 33500 body bytes, complete"), `pct_of_input`, and `hints[]` that name the flag which
+would change the answer ("638 lines are repeats of a shown record: -t 10 ranks them first").
+Per-group objects are `items[]: {n, lines, kept, line}`; `records` is a count, not the list.
+
+Rules of thumb: `-s` before `-d`; `-t` when you want the shape rather than the list; `-k`
+for anything you must see verbatim; never reduce the only copy of the evidence; and never
+`brief` output you are about to parse or diff — that is what `command` and `busybox_run` are
+for.
+
+### The other agent-facing applets: waitfor, doctor, json, snapshot, patchcheck, bench, why, mark, outline, patchapply
+
+The six applets with a full section above (`peek`, `replace`, `run`, `log`, `brief`) and the
+three pi tools cover reads, edits and runs. These ten cover everything else a session
+tends to hand-roll:
+
+| applet | what it is for | example |
+|---|---|---|
+| `waitfor` | bounded readiness: `--file`, `--tcp host:port`, `--unix`, `--http url --expect 200`; `-T` deadline, `-i` poll interval | `busybox waitfor --tcp 127.0.0.1:8080 --timeout 20` |
+| `doctor` | what this CLI is: `platform`, `cwd`, `exe`, `shell`, `tmp` writability, `--deps a,b` paths | `busybox doctor --deps git,python3` |
+| `json` | query without `jq` (`-f FILE`, `-g '.a.b[2]'`, `-k`/`-t`/`-n`, `-c` validate) and now **edit guarded**: `-g PATH --set --value S` or `--json-value JSON`, `-g PATH --delete`, `--dry-run` previews; parses first, a missing parent is refused (exit 1), temp+rename | `busybox json -f pkg.json -g '.version' --set --json-value '"2.0.0"'`, `busybox json -f d.json -g '.stale' --delete --dry-run` |
+| `snapshot` | hash a tree in one pass (`<sha256> <bytes> <path>` per file), `-o FILE`, `--diff A B` | `busybox snapshot -d src -o before.txt`, then `--diff before.txt after.txt` |
+| `patchcheck` | every `*.patch` in a directory parses: `ok <file>` + `checked=N bad=M` | `busybox patchcheck -d patches` |
+| `bench` | time a command N times after warmup: `run=1 ms=5.530 status=0` + `min/median/max` | `busybox bench -n 5 -w 1 -- ./build.sh` |
+| `why` | is this applet in the binary, and which config line decided it (`-C .config`, `-p prune`) | `busybox why grep --format json` |
+| `mark` | name a moment inside the current run's timeline (`<run>/marks`, µs + name) | `busybox mark built-ok` inside a script, then `busybox log <R> --marks` |
+| `outline` | a file's definitions with line, byte offset and a version each — the index to `peek`/`busybox_replace` | `busybox outline -f json src/tools.ts` |
+| `patchapply` | apply a unified diff with every hunk verified first; `-c PATH=HASH` refuses on drift; `-n` dry-run | `busybox patchapply -c src/a.ts=<sha256> fix.patch` |
+
+Each takes `--format json` (schema 1) and follows the same exit codes (0 ok, 1 refused, 2
+usage, 3 timeout). Details worth knowing before trusting an answer:
+
+- `busybox json -c` prints nothing on success and `INVALID_JSON at byte N: …` with exit 1 on
+  failure — validation, not a parse-then-report.
+- `snapshot --diff` reports `added` / `removed` / `changed` counts and the paths; it compares
+  content hashes, so it cannot say *what* changed inside a file.
+- `patchcheck` checks that each patch **parses**. A patch that parses but would conflict
+  still reports `ok`, so use it as a format gate, not an apply test.
+- `bench` discards the command's output and reports timing only; `-w` warmup runs are not
+  counted.
+- `why` needs a `.config` (`-C`). With none it answers `unknown <applet>` plus `symbol=…` and
+  `config: (no <APPLET> entry in .config)`, and exits **0** even though the JSON payload
+  carries `"status":"error","code":"NOT_FOUND"` — read the payload, not the exit code.
+- `waitfor --tcp` proves the port accepts connections, not that the application behind it is
+  ready; `--http` is implemented for `http://` only.
+
+### Agent-facing applets: peek, replace, run, log, waitfor, doctor
+
+Six applets with one contract: text by default, `--format json` (`"schema":1`) on
+request, byte budgets, and `shown_bytes`/`truncated` reported. Exit codes are the
+same everywhere: **0** ok (truncation is still 0), **1** refused/failed, **2** usage,
+**3** timeout or cancellation. Error codes in the payload decide the message
+(`STALE_INPUT`, `AMBIGUOUS_MATCH`, `NOT_FOUND`, `INVALID_ARGUMENT`, `TIMEOUT`,
+`CANCELLED`, `CAPTURE_INCOMPLETE`, `UNSUPPORTED`). Exit 3 from a kill is **not** the
+command failing: every wrapped bash call has a 120s default deadline, and when it fires the
+result says `TIMEOUT — not a failure of the command` and points at `busybox log <R>` for
+the partial capture — recover (extend `timeout`, narrow the command) rather than debug.
+
+`peek` — numbered lines plus the file's version; ranges are 1-based and inclusive:
+
+```bash
+busybox peek src/server.ts --lines 120:180          # 120 through 180
+busybox peek src/server.ts --around handleConnection --context 20
+busybox peek src/server.ts --around 'def \w+' --regex --context 5
+busybox peek big.log --from-byte 2841 --max-bytes 16000   # continue a truncated read
+busybox peek --request reads.json --format json     # batch, one shared budget
+```
+
+`replace` — literal, validated-before-write, atomic; `--expect` defaults to 1 and a
+mismatch leaves the file byte-identical:
+
+```bash
+busybox replace a.ts --old 'const timeout = 1000;' --new 'const timeout = 5000;' --dry-run
+busybox replace a.ts --old 'timeout = 1000' --new 'timeout = 5000' --sha256 <hex from peek>
+busybox replace a.ts --old 'x' --new 'y' --expect 3
+busybox replace --request edits.json --format json  # {"edits":[{"path","old","new","expect"}]}
+```
+
+`run`/`log` — argv is exec'd verbatim, or `--shell` for a shell line; stdout and
+stderr are separate 0600 artifacts and the view is a bounded head+tail. `-t` is the
+timeline (`[00000.011354789 out] line`, ns stamps, interleaved by arrival), `-q` drops the summary,
+`-b WHICH` reduces a stream through `brief`, `-e NAME=VALUE` sets one variable for the
+child, `-P` prints the child's process group, `-i FILE` feeds stdin, `-r N` prunes old runs, `-W SECS` is an idle timeout (kill after silence; the wrapper always applies 120s), `-C N` bounds capture bytes per stream, `-d DIR` sets the child's cwd, `-x/--effects` reports files created/changed/removed under the run's cwd (**JSON output only** — text mode does not print it in this build), and `--format json` reports what the command *did*: `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary`, `dropped_bytes`, `final_newline`, `cwd_start`, `argv`, `effects` and a re-runnable `replay` line
+runs. `--timestamps` overrides `--brief` in this build. **Do not use `2>&1` in any command
+here**: it points the child's fd 2 at stdout before the wrapper ever sees the bytes, so
+stderr arrives tagged `[out]` and the timeline cannot tell a warning from program output
+(`echo err >&2` alone is fine — that is a *demonstration* of the `err` tag; it is the merge
+that destroys the fact). The two reflexes and their replacements, benchmarked on real
+sessions: silencing noise → `cmd >/dev/null` or `cmd 2>/dev/null` (drop one stream, keep
+the other tagged) instead of `cmd >/dev/null 2>&1`; filtering stderr → run plainly, read
+the `[err]` lines, or `busybox log <R> --stream stderr --match <literal>` instead of
+`cmd 2>&1 | grep …`; a background server's logs — `cmd >srv.log 2>srv.err &`, never
+`>srv.log 2>&1 &`, so a crash read back from the log still reads as what it is:
+
+The wrapper blocks a merge found in the command's *tail* (last two lines, ~24 chars each)
+before running it — the blocked call returns the rewrite guidance above. Deep scripting is
+out of its scope by design; declare a deliberate merge with `# pitime-safe` and the result
+will say its tags are not evidence. Results also state their own holes: a discarded
+stream, a backgrounded process, or a fully `command`-escaped call each earn a note saying
+what is unknowable from them:
+
+```bash
+busybox run --timeout 120 -- python -m pytest -q
+busybox run -t --pty-split --max-bytes 48000 -- sh -c 'make -j8; echo done >&2'
+busybox run -q -t --env PYTHONUNBUFFERED=1 -- python3 app.py
+busybox run --brief both --max-bytes 12000 -- pytest -q   # one call, both streams reduced
+busybox run --format json -- sh -c 'echo out; echo err >&2'
+busybox log R7 --stream timeline
+busybox log R7 --match FAILED --context 8
+busybox log R7 --lines 200:280 --stream stderr
+busybox log R7 --meta
+busybox log --diff R7:R8
+busybox brief -d -t 5 -- less /tmp/build.log
+```
+
+`waitfor` — one deadline, poll interval backing off 20 ms → 200 ms; TCP means the
+port accepts connections, not that the app is ready:
+
+```bash
+busybox waitfor --tcp 127.0.0.1:8080 --timeout 20
+busybox waitfor --http http://127.0.0.1:8080/health --expect 200 --timeout 20
+busybox waitfor --file /tmp/ready --timeout 5
+```
+
+`doctor` and `--caps` — what this build actually is, without dumping secrets:
+
+```bash
+busybox --caps --format json
+busybox doctor --deps git,make,python3
+```
+
+**Known build bug:** `run --format json` prints an invalid payload when the view is
+truncated (head and tail become two adjacent quoted strings). The metadata is intact
+and the capture is complete — read the fields, then `busybox log RUN` for the view.
+Never re-run the command to get a parseable answer.
 
 ## difftastic — structural diffs
 

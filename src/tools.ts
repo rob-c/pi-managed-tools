@@ -38,12 +38,15 @@ import {
 	createWriteStream,
 	existsSync,
 	linkSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	readdirSync,
+	readlinkSync,
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { arch, platform } from "node:os";
@@ -56,7 +59,6 @@ export type ToolId =
 	| "rg"
 	| "bat"
 	| "prek"
-	| "rtk"
 	| "just"
 	| "gron"
 	| "shellcheck"
@@ -88,6 +90,23 @@ export interface ManagedTool {
 	tagPrefix: string;
 	/** Asset name, which differs between the projects. */
 	assetName(version: string, target: string): string;
+	/**
+	 * Asset selection for a project whose asset names do not follow its release version.
+	 *
+	 * busybox-static tags releases with the project version (v0.4.0) while the assets
+	 * keep the upstream build version
+	 * (busybox-static-1.39.0-aac079e-darwin-universal), so there is nothing to construct
+	 * from the tag: the matching name comes from the release's own asset list. Must not
+	 * be a global regex.
+	 */
+	assetPattern?(target: string): RegExp;
+	/**
+	 * Versions recorded under a superseded naming scheme, older than any release of the
+	 * current one. busybox-static shipped 1.39.0-aac079e and 0.3.0-dev before settling
+	 * on 0.4.0, and 1.39.0 sorts *above* 0.4.0, so without this a stored 1.39.0-aac079e
+	 * looks newer than every future release and is never replaced.
+	 */
+	legacyVersionPattern?: RegExp;
 	/** Names to look for when only a system copy exists. */
 	systemBinaryNames: string[];
 	/**
@@ -177,23 +196,10 @@ export const MANAGED_TOOLS: Record<ToolId, ManagedTool> = {
 		systemBinaryNames: ["prek"],
 		consumedBy: [],
 	},
-	rtk: {
-		id: "rtk",
-		name: "rtk",
-		repo: "rtk-ai/rtk",
-		binaryName: "rtk",
-		tagPrefix: "v",
-		// `rtk-oss-<target>`, no version. The plain `rtk-<target>` build bundles a
-		// BUSL-1.1 engine (LICENSE-ENGINE); `rtk-oss-` is the Apache-2.0-only build
-		// with the same binary name and version banner. Do not switch to `rtk-`
-		// without changing the licence note in the README.
-		assetName: (_version, target) => `rtk-oss-${target}`,
-		systemBinaryNames: ["rtk"],
-		// No aarch64-pc-windows-msvc archive is published for any rtk variant.
-		resolveTarget: (plat, architecture) =>
-			plat === "win32" && architecture === "arm64" ? undefined : releaseTarget(plat, architecture),
-		consumedBy: [],
-	},
+	// rtk used to be installed here. It is no longer downloaded or updated by this
+	// package: it summarises output, which is a preference rather than a managed binary,
+	// and it is not part of the toolkit the skills advertise any more. An existing
+	// <agent dir>/bin/rtk is left alone; nothing reads or refreshes it.
 	just: {
 		id: "just",
 		name: "just",
@@ -503,8 +509,17 @@ export const MANAGED_TOOLS: Record<ToolId, ManagedTool> = {
 			}
 			return undefined;
 		},
-		// No v in the asset name despite the v-prefixed tag.
+		// No v in the asset name despite the v-prefixed tag, and since 0.4.0 the asset
+		// carries the *busybox* version rather than the project version, so the name comes
+		// from the release's asset list (see assetPattern).
 		assetName: (version, target) => `busybox-static-${version}-${target}`,
+		assetPattern: (target) => {
+			// busybox-static-1.39.0-aac079e-darwin-universal. The -pure variants are
+			// deliberately not matched: they drop nslookup, which the curated set uses.
+			const suffix = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			return new RegExp(`^busybox-static-\\d+\\.\\d+\\.\\d+(-[0-9a-f]+)?-${suffix}$`);
+		},
+		legacyVersionPattern: /^\d+\.\d+\.\d+-[0-9a-f]{7,}$/,
 		systemBinaryNames: ["busybox"],
 		raw: true,
 		// The binary reports "BusyBox v1.39.0.git" while the tag carries the commit
@@ -520,7 +535,6 @@ export const MANAGED_TOOL_IDS: ToolId[] = [
 	"rg",
 	"bat",
 	"prek",
-	"rtk",
 	"just",
 	"gron",
 	"shellcheck",
@@ -902,12 +916,12 @@ export function sha256File(path: string): string {
  * publishing sidecar checksums - fd and bat publish none at all. Returns
  * undefined when the release or the asset is not visible to the API.
  */
-export async function fetchAssetDigest(
+/** The release's asset list, so a name can be matched instead of constructed. */
+export async function releaseAssets(
 	tool: ManagedTool,
 	version: string,
-	asset: string,
 	options: NetworkOptions = {},
-): Promise<string | undefined> {
+): Promise<Array<{ name?: unknown; digest?: unknown }>> {
 	const tag = `${tool.tagPrefix}${version}`;
 	const url = `https://api.github.com/repos/${tool.repo}/releases/tags/${encodeURIComponent(tag)}`;
 	// The anonymous quota is 60 requests/hour per IP, shared with everything else
@@ -918,7 +932,17 @@ export async function fetchAssetDigest(
 	const response = await fetchWithRetries(url, { headers }, options);
 	if (!response.ok) throw new HttpError(response.status, `HTTP ${response.status} for ${url}`);
 	const payload = (await response.json()) as { assets?: Array<{ name?: unknown; digest?: unknown }> };
-	const match = payload.assets?.find((entry) => entry?.name === asset);
+	return payload.assets ?? [];
+}
+
+export async function fetchAssetDigest(
+	tool: ManagedTool,
+	version: string,
+	asset: string,
+	options: NetworkOptions = {},
+): Promise<string | undefined> {
+	const assets = await releaseAssets(tool, version, options);
+	const match = assets.find((entry) => entry?.name === asset);
 	if (!match || typeof match.digest !== "string") return undefined;
 	const separator = match.digest.indexOf(":");
 	if (separator < 0) return undefined;
@@ -988,6 +1012,26 @@ export async function verifyArchive(
 // Archives
 // =============================================================================
 
+/**
+ * Absolute paths for helpers, deliberately outside the PATH this package rewrites.
+ *
+ * `<agent dir>/busybox-applets` links an `unzip` (and, under PI_MANAGED_TOOLS_APPLETS=all,
+ * a `tar`), so a bare `spawnSync("unzip")` resolves to the packaged busybox — and this
+ * build's `unzip -d DIR` exits 0 having extracted nothing, which silently breaks every
+ * zip-based install. Extraction therefore looks for a system binary first and never
+ * trusts PATH order it controls itself.
+ */
+const SYSTEM_BIN_DIRS = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+
+function systemToolPath(name: string): string | undefined {
+	if (process.platform === "win32") return undefined;
+	for (const dir of SYSTEM_BIN_DIRS) {
+		const candidate = join(dir, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return undefined;
+}
+
 function runExtraction(command: string, args: string[]): string | null {
 	const result = spawnSync(command, args, { encoding: "utf-8", windowsHide: true });
 	if (!result.error && result.status === 0) return null;
@@ -1005,7 +1049,7 @@ function windowsTar(): string {
 	return "tar.exe";
 }
 
-function extractZip(archivePath: string, extractDir: string): void {
+function extractZip(archivePath: string, extractDir: string, binDir?: string): void {
 	const failures: string[] = [];
 	if (process.platform === "win32") {
 		const tarFailure = runExtraction(windowsTar(), ["xf", archivePath, "-C", extractDir]);
@@ -1027,12 +1071,37 @@ function extractZip(archivePath: string, extractDir: string): void {
 		if (!powershellFailure) return;
 		failures.push(powershellFailure);
 	} else {
-		const unzipFailure = runExtraction("unzip", ["-q", archivePath, "-d", extractDir]);
-		if (!unzipFailure) return;
-		failures.push(unzipFailure);
-		const tarFailure = runExtraction("tar", ["xf", archivePath, "-C", extractDir]);
-		if (!tarFailure) return;
-		failures.push(tarFailure);
+		// Order matters: a system unzip, then bsdtar (which reads zip; GNU tar does not),
+		// then the packaged busybox as an absolute path. A bare name would pick up our own
+		// applet symlink instead of the host tool.
+		for (const unzip of [systemToolPath("unzip"), "unzip"].filter((path): path is string => Boolean(path))) {
+			const failure = runExtraction(unzip, ["-q", archivePath, "-d", extractDir]);
+			if (!failure) return;
+			failures.push(failure);
+		}
+		for (const tar of [systemToolPath("tar"), "tar"].filter((path): path is string => Boolean(path))) {
+			const failure = runExtraction(tar, ["xf", archivePath, "-C", extractDir]);
+			if (!failure) return;
+			failures.push(failure);
+		}
+		if (binDir) {
+			// Last resort: the multicall binary by absolute path, whose unzip needs no -d
+			// because it extracts into the working directory.
+			const busybox = join(binDir, "busybox");
+			if (existsSync(busybox)) {
+				const failure = runExtraction(busybox, ["unzip", "-q", archivePath], );
+				if (!failure) {
+					// Move the result into place: the applet writes into cwd.
+					for (const entry of readdirSync(process.cwd())) {
+						const from = join(process.cwd(), entry);
+						const to = join(extractDir, entry);
+						if (!existsSync(to) && entry !== archivePath) renameSync(from, to);
+					}
+					return;
+				}
+				failures.push(failure);
+			}
+		}
 	}
 	throw new Error(`Failed to extract ${archivePath}: ${failures.join("; ")}`);
 }
@@ -1209,6 +1278,31 @@ export interface InstallResult {
  * non-atomic copy could leave a truncated binary where pi expects a working
  * one.
  */
+/**
+ * The asset to download for a release.
+ *
+ * Constructed from the version when the project names assets predictably, matched
+ * against the release's own list when it does not (busybox-static keeps the upstream
+ * build version in its asset names across project releases).
+ */
+export async function resolveAsset(
+	tool: ManagedTool,
+	version: string,
+	target: string,
+	options: NetworkOptions = {},
+): Promise<string> {
+	if (!tool.assetPattern) return tool.assetName(version, target);
+	const pattern = tool.assetPattern(target);
+	const names = (await releaseAssets(tool, version, options))
+		.map((entry) => entry?.name)
+		.filter((name): name is string => typeof name === "string");
+	const match = names.find((name) => pattern.test(name));
+	if (!match) {
+		throw new Error(`${tool.name}: no release asset matching ${pattern} in ${tool.tagPrefix}${version}`);
+	}
+	return match;
+}
+
 export async function installTool(
 	toolId: ToolId,
 	version: string,
@@ -1222,7 +1316,7 @@ export async function installTool(
 		throw new Error(`${tool.name}: no prebuilt release for ${plat}/${architecture}`);
 	}
 
-	const asset = tool.assetName(version, target);
+	const asset = await resolveAsset(tool, version, target, options);
 	const url = downloadUrl(tool, version, asset);
 	const binDir = options.binDir;
 	mkdirSync(binDir, { recursive: true });
@@ -1251,10 +1345,10 @@ export async function installTool(
 		} else {
 			mkdirSync(extractDir, { recursive: true });
 			if (asset.endsWith(".tar.gz") || asset.endsWith(".tgz")) {
-				const failure = runExtraction("tar", ["xzf", archivePath, "-C", extractDir]);
+				const failure = runExtraction(systemToolPath("tar") ?? "tar", ["xzf", archivePath, "-C", extractDir]);
 				if (failure) throw new Error(`Failed to extract ${asset}: ${failure}`);
 			} else if (asset.endsWith(".zip")) {
-				extractZip(archivePath, extractDir);
+				extractZip(archivePath, extractDir, binDir);
 			} else {
 				throw new Error(`Unsupported archive format: ${asset}`);
 			}
@@ -1498,12 +1592,7 @@ export async function updateTools(
 		// A damaged binary is never "up to date", whatever version it claims. The
 		// state fallback supplies a version for a tool that cannot self-report, so
 		// without this check a broken gron would compare equal and never be fixed.
-		if (
-			!forced &&
-			!wasDamaged &&
-			report.version &&
-			compareVersions(report.version, report.latest) >= 0
-		) {
+		if (!forced && !wasDamaged && !needsUpdate(tool, report.version, report.latest)) {
 			continue;
 		}
 
@@ -1629,7 +1718,20 @@ export function writeState(binDir: string, report: Report, options: { advance?: 
 		// that cannot install a tool stops retrying it, but it must not move
 		// checkedAt: that would defer the next real attempt for a whole interval.
 		const checkedAt = options.advance === false ? (previous?.checkedAt ?? report.checkedAt) : report.checkedAt;
-		const state: CheckState = { checkedAt, latest, installed, failures, digests, unverified };
+		// A tool that left the registry (rtk) must not linger in the state: the record is
+		// what a later release would compare against, and "installed 1.2.1" for a tool this
+		// package no longer manages is simply wrong.
+		const known = new Set<string>(MANAGED_TOOL_IDS);
+		const prune = <T,>(record: Partial<Record<ToolId, T>>): Partial<Record<ToolId, T>> =>
+			Object.fromEntries(Object.entries(record).filter(([id]) => known.has(id))) as Partial<Record<ToolId, T>>;
+		const state: CheckState = {
+			checkedAt,
+			latest: prune(latest),
+			installed: prune(installed),
+			failures: prune(failures),
+			digests: prune(digests),
+			unverified: prune(unverified),
+		};
 		const path = statePath(binDir);
 		const temporary = `${path}.${process.pid}.tmp`;
 		writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
@@ -1640,7 +1742,19 @@ export function writeState(binDir: string, report: Report, options: { advance?: 
 }
 
 /**
- * Whether to look for newer releases now. A missing managed binary always
+ * Whether the installed copy is older than the release.
+ *
+ * A version recorded under a superseded naming scheme is older than every release of
+ * the current one, whatever the numbers say.
+ */
+export function needsUpdate(tool: ManagedTool, installed: string | undefined, latest: string | undefined): boolean {
+	if (!latest) return false;
+	if (!installed) return true;
+	if (tool.legacyVersionPattern?.test(installed)) return true;
+	return compareVersions(installed, latest) < 0;
+}
+
+/** Whether to look for newer releases now. A missing managed binary always
  * triggers a check: pi would otherwise download it itself with no version
  * comparison at all.
  */
@@ -1737,4 +1851,373 @@ export function readSettings(env: NodeJS.ProcessEnv = process.env): ToolSettings
 		intervalHours: Number.isFinite(interval) && interval >= 0 ? interval : DEFAULT_INTERVAL_HOURS,
 		rewritePaths: !rewriteOff,
 	};
+}
+
+// =============================================================================
+// BusyBox applet names
+// =============================================================================
+
+/**
+ * BusyBox dispatches on `argv[0]`: a symlink named `xxd` pointing at the
+ * multicall binary runs the `xxd` applet. That is the only way to reach an
+ * applet by bare name while the installed file keeps the name `busybox`, which
+ * every other applet invocation depends on.
+ *
+ * The links live in their own directory rather than in the bin directory, for one
+ * reason: PATH order is the only thing that decides which build a bare name runs,
+ * and two names in the same directory cannot have an order. `<agent dir>/bin`
+ * (one file per dedicated static tool) is listed first, this directory second, and
+ * only then the user's and the system's directories.
+ *
+ * `busybox --install -s <dir>` is deliberately not used: it links all 236 applets,
+ * including `sh`, `rm`, `mount` and `init`.
+ */
+export const APPLET_DIRNAME = "busybox-applets";
+
+/** `core` (default) = the curated list below; `all` = every applet the build has; `off` = no links. */
+export type AppletPolicy = "core" | "all" | "off";
+
+/**
+ * Applets exposed by default, grouped by why they are here.
+ *
+ * The rule for this list: an applet belongs here when the host may not have the
+ * tool at all, or when the busybox implementation is a safe substitute for the
+ * flags anyone actually passes. A name where a host build is both near-universal
+ * and functionally richer stays out, so that no working command changes meaning:
+ * `grep`, `sed`, `find`, `awk`, `tar`, `diff`, `ls`, `cat`, `cp`, `mv`, `rm`,
+ * `ln`, `chmod`, `chown`, `mkdir`, `touch`, `stat`, `df`, `du`, `ps`, `kill`,
+ * `bc`, `mktemp`, `which`, `env`, `nohup`, `date` and `patch` are all reached via
+ * `busybox <applet>` instead. `sh`/`ash`/`hush` are never linked: a bare `sh`
+ * resolving to busybox would change every `sh -c` on the machine, and the rule in
+ * this package is to write `busybox sh -c '...'` where a known shell is wanted.
+ */
+export const CORE_APPLETS: readonly string[] = [
+	// Hashes, encoders and checksums: macOS ships no sha3sum, crc32, base32,
+	// uuencode or uuidgen, and these never appear in a pipeline needing host flags.
+	"base32",
+	"base64",
+	"cksum",
+	"crc32",
+	"md5sum",
+	"sha1sum",
+	"sha256sum",
+	"sha384sum",
+	"sha512sum",
+	"sha3sum",
+	"sum",
+	"uuencode",
+	"uudecode",
+	"uuidgen",
+	// Binary and hex inspectors. These read stdin or a file and print.
+	"hd",
+	"hexdump",
+	"od",
+	"strings",
+	"xxd",
+	// Text shaping where the busybox flags are additive, not a subset.
+	"cmp",
+	"comm",
+	"expand",
+	"factor",
+	"fold",
+	"join",
+	"nl",
+	"paste",
+	"rev",
+	"seq",
+	"tac",
+	"ts",
+	"tsort",
+	"unexpand",
+	// Archives and compression: cpio, dpkg-deb and rpm2cpio have no macOS build,
+	// and the gzip family is used for its flags, not for host-specific output.
+	"bzcat",
+	"bunzip2",
+	"bzip2",
+	"cpio",
+	"dpkg-deb",
+	"gunzip",
+	"gzip",
+	"lzcat",
+	"lzma",
+	"rpm2cpio",
+	"unlzma",
+	"unxz",
+	"unzip",
+	"xzcat",
+	"zcat",
+	// Agent-facing applets, linked by bare name: read-only, distinctive and not a
+	// name any host tool claims. `replace`, `run`, `log`, `bench`, `check`, `json`,
+	// `snapshot` and `brief` are NOT linked: some run a command, some write a file, and
+	// the rest are words a project script or another tool already owns. They are
+	// reached as `busybox <applet>` or through the plugin's own tools.
+	"peek",
+	"waitfor",
+	"doctor",
+	"why",
+	"patchcheck",
+	"brief",
+	// Process, network and path helpers a host commonly does not provide.
+	"ipcalc",
+	"nproc",
+	"readlink",
+	"realpath",
+	"setsid",
+	"timeout",
+	"usleep",
+	"wget",
+	// Out on purpose despite fitting the rule: busybox `tree` takes a directory and
+	// no flags at all, so the near-universal `tree -L 2` fails. It stays reachable
+	// as `busybox tree`.
+];
+
+/**
+ * Names never linked, whatever the policy: shells, anything that changes the
+ * machine, anything that serves the network, and every package manager. These
+ * stay reachable as `busybox <applet>`, which is a deliberate act.
+ */
+export const NEVER_APPLETS: readonly string[] = [
+	// Shells and session tools: a bare `sh` or `login` must stay the host's.
+	"add-shell",
+	"ash",
+	"chpasswd",
+	"cttyhack",
+	"hush",
+	"login",
+	"nologin",
+	"passwd",
+	"remove-shell",
+	"sh",
+	"su",
+	// Boot, kernel, device and filesystem administration.
+	"chroot",
+	"devmem",
+	"fdformat",
+	"flashcp",
+	"flash_erase",
+	"fbset",
+	"freeramdisk",
+	"fsck",
+	"halt",
+	"hwclock",
+	"init",
+	"insmod",
+	"ip",
+	"ifconfig",
+	"losetup",
+	"makedevs",
+	"mdev",
+	"mkfs.ext2",
+	"mkfs.minix",
+	"mkfs.vfat",
+	"mkswap",
+	"modprobe",
+	"mount",
+	"pivot_root",
+	"poweroff",
+	"raidautorun",
+	"reboot",
+	"rmmod",
+	"route",
+	"rtcwake",
+	"setconsole",
+	"setkeycodes",
+	"swapoff",
+	"swapon",
+	"switch_root",
+	"sysctl",
+	"udhcpc",
+	"udhcpd",
+	"umount",
+	"watchdog",
+	// Servers and remote shell endpoints.
+	"fakeidentd",
+	"ftpd",
+	"ftpput",
+	"ftpget",
+	"httpd",
+	"inetd",
+	"ssl_server",
+	"tcpsvd",
+	"telnetd",
+	"tftpd",
+	"udpsvd",
+	// Package managers: a busybox `dpkg` would install into the live root.
+	"dpkg",
+	"rpm",
+];
+
+/** A bare name on PATH has to be a usable filename; this also drops `[` and `[[`. */
+const APPLET_NAME = /^[A-Za-z0-9._+-]+$/;
+
+/** Policy from `PI_MANAGED_TOOLS_APPLETS`: `off`, `all`, or unset/`core`. */
+export function readAppletPolicy(env: NodeJS.ProcessEnv = process.env): AppletPolicy {
+	const raw = (env.PI_MANAGED_TOOLS_APPLETS ?? "").trim().toLowerCase();
+	if (raw === "0" || raw === "off" || raw === "false" || raw === "no" || raw === "none") return "off";
+	if (raw === "all" || raw === "shadow") return "all";
+	return "core";
+}
+
+/** Every applet the installed build was compiled with, or undefined when it will not run. */
+export function listBusyboxApplets(busyboxPath: string): string[] | undefined {
+	const result = spawnSync(busyboxPath, ["--list"], { encoding: "utf-8", timeout: 10_000, windowsHide: true });
+	if (result.error || result.status !== 0 || typeof result.stdout !== "string") return undefined;
+	const names = result.stdout
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+	return names.length > 0 ? [...new Set(names)].sort() : undefined;
+}
+
+/** Names a policy asks for, before asking what this build actually has. */
+function policyWanted(policy: AppletPolicy, available: readonly string[]): string[] {
+	if (policy === "off") return [];
+	return policy === "all" ? [...available] : [...CORE_APPLETS];
+}
+
+/**
+ * The names to link: wanted by the policy, present in this build, and neither a
+ * NEVER_APPLETS name, a dedicated tool, nor blocked by the caller.
+ *
+ * A managed name is filtered even under `all`. Busybox has no applet that shadows
+ * one today, but the promise this directory makes is that a bare name runs the
+ * dedicated static build, and that must not depend on upstream applet additions.
+ */
+export function chooseApplets(
+	available: readonly string[],
+	policy: AppletPolicy,
+	blocked: readonly string[] = [],
+): string[] {
+	const present = new Set(available);
+	const skip = new Set<string>([...NEVER_APPLETS, ...blocked, ...managedBinaryNames()]);
+	return [...new Set(policyWanted(policy, available))]
+		.filter((name) => present.has(name) && !skip.has(name) && APPLET_NAME.test(name))
+		.sort();
+}
+
+/**
+ * Put `first` at the front of a PATH value, in order, removing any earlier
+ * occurrence so repeated calls cannot stack duplicates.
+ *
+ * This exists because pi's `getShellEnv()` prepends the bin directory only when it
+ * is *absent*: if a shell rc appended it (`PATH="$PATH:$HOME/.pi/agent/bin"`) the
+ * order is left alone and host binaries win, and no second directory can be added
+ * that way at all.
+ */
+export function ensurePathOrder(
+	currentPath: string,
+	first: readonly string[],
+	options: { pathSeparator?: string; caseInsensitive?: boolean } = {},
+): string {
+	const separator = options.pathSeparator ?? delimiter;
+	const fold = (value: string) => (options.caseInsensitive ?? platform() === "win32" ? value.toLowerCase() : value);
+	const wanted = [...new Set(first.filter(Boolean))];
+	const wantedFolded = new Set(wanted.map(fold));
+	const rest = currentPath
+		.split(separator)
+		.filter(Boolean)
+		.filter((entry) => !wantedFolded.has(fold(entry)));
+	return [...wanted, ...rest].join(separator);
+}
+
+export interface AppletSyncOptions {
+	binDir: string;
+	appletDir: string;
+	/** Defaults to `readAppletPolicy()`. */
+	policy?: AppletPolicy;
+	/** Defaults to `<binDir>/busybox`; injectable so a test needs no real build. */
+	busyboxPath?: string;
+	plat?: string;
+	/** Extra names to leave out, on top of NEVER_APPLETS and the dedicated tools. */
+	blocked?: readonly string[];
+}
+
+export interface AppletSync {
+	dir: string;
+	policy: AppletPolicy;
+	/** Names that now resolve to the multicall binary. */
+	linked: string[];
+	/** Stale links left by an earlier run, now removed. */
+	removed: string[];
+	/** Applets the policy wants that this build was not compiled with. */
+	unavailable: string[];
+	/** Why nothing is linked, when nothing is. */
+	error?: string;
+}
+
+/**
+ * Make the applet directory match the installed busybox and the policy.
+ *
+ * Idempotent and cheap enough to run on every session start: one `busybox --list`
+ * spawn and a readdir. Only symlinks are ever created or deleted — a real file in
+ * the applet directory is not this package's to remove.
+ */
+export function syncBusyboxApplets(options: AppletSyncOptions): AppletSync {
+	const plat = options.plat ?? platform();
+	const policy = options.policy ?? readAppletPolicy();
+	const busyboxPath =
+		options.busyboxPath ?? join(options.binDir, "busybox" + (plat === "win32" ? ".exe" : ""));
+	const result: AppletSync = { dir: options.appletDir, policy, linked: [], removed: [], unavailable: [] };
+
+	let desired: string[] = [];
+	if (policy === "off") {
+		result.error = "applet names disabled (PI_MANAGED_TOOLS_APPLETS=off)";
+	} else if (plat === "win32") {
+		result.error = "no busybox build for Windows";
+	} else if (!existsSync(busyboxPath)) {
+		result.error = "busybox is not installed";
+	} else if (statSync(busyboxPath).size === 0) {
+		// An empty binary "runs" on Linux (the loader falls back to /bin/sh), so
+		// linking it would replace working names with a no-op.
+		result.error = "busybox is empty";
+	} else {
+		const available = listBusyboxApplets(busyboxPath);
+		if (!available) {
+			result.error = "busybox --list failed";
+		} else {
+			desired = chooseApplets(available, policy, options.blocked);
+			const present = new Set(available);
+			result.unavailable = [...new Set(policyWanted(policy, available))]
+				.filter((name) => !present.has(name))
+				.sort();
+		}
+	}
+
+	const wanted = new Set(desired);
+	// Absolute target, deliberately: a relative link is resolved by the kernel from
+	// the *real* directory, so a parent that is itself a symlink (macOS /tmp →
+	// /private/tmp, many /home setups) walks through the target side and misses.
+	// If the agent directory ever moves, the next sync sees a stale link and
+	// replaces it, because the target is compared on every run.
+	const target = busyboxPath;
+
+	if (existsSync(options.appletDir)) {
+		for (const entry of readdirSync(options.appletDir, { withFileTypes: true })) {
+			if (!entry.isSymbolicLink() || wanted.has(entry.name)) continue;
+			rmSync(join(options.appletDir, entry.name), { force: true });
+			result.removed.push(entry.name);
+		}
+	}
+
+	if (desired.length > 0) {
+		mkdirSync(options.appletDir, { recursive: true });
+		for (const name of desired) {
+			const linkPath = join(options.appletDir, name);
+			const existing = lstatSync(linkPath, { throwIfNoEntry: false });
+			if (existing?.isSymbolicLink()) {
+				if (readlinkSync(linkPath) === target) {
+					result.linked.push(name);
+					continue;
+				}
+				rmSync(linkPath, { force: true });
+			} else if (existing) {
+				// A regular file or directory under an applet name: leave it alone.
+				continue;
+			}
+			symlinkSync(target, linkPath);
+			result.linked.push(name);
+		}
+	}
+
+	return result;
 }

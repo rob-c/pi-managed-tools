@@ -1,0 +1,381 @@
+/*
+ * pi-managed-tools — keep a set of developer binaries at their latest upstream release.
+ * Copyright (C) 2026 Robert Currie
+ *
+ * This program is free software; you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation; version 2 of the License only.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ * PARTICULAR PURPOSE. See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with this
+ * program; if not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.
+ */
+/**
+ * The three model tools over the packaged busybox's agent applets.
+ *
+ * They live in their own module so the extension's own concerns (update checks, PATH
+ * and applet wiring) stay readable, and so a test can load the tools without the
+ * session start machinery. Every guarantee they expose belongs to the binary; this
+ * module only builds argv, parses JSON and renders text.
+ */
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { blockReason, detectTailMerge, guardEnabled, hasOverride } from "./guard.ts";
+import { DEFAULT_TIMEOUT_SECONDS, readIdleTimeout } from "./wrap.ts";
+import { Type } from "typebox";
+import {
+	contentVersion,
+	describeAppletFailure,
+	formatLog,
+	formatPeek,
+	formatReplace,
+	formatRun,
+	logArgs,
+	type LogPayload,
+	peekArgs,
+	type PeekPayload,
+	replaceOneArgs,
+	replaceRequestBody,
+	replaceRequestArgs,
+	type ReplaceEdit,
+	type ReplacePayload,
+	resolveVersion,
+	runAppletJson,
+	runArgs,
+	type RunPayload,
+	salvageRunPayload,
+	writeRequestFile,
+} from "./agentops.ts";
+
+/** One result shape: the details payload differs per tool, so it is typed loosely. */
+interface ToolOutcome {
+	content: { type: "text"; text: string }[];
+	details: Record<string, unknown> | undefined;
+	isError?: boolean;
+}
+
+export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
+	pi.registerTool({
+		name: "busybox_peek",
+		label: "BusyBox Peek",
+		description:
+			"Read a file through the packaged `busybox peek`: numbered lines, an explicit byte budget, and the file's sha256 version " +
+			"taken from the same bytes that were printed. " +
+			"'lines' takes a 1-based inclusive range (120:180, 7, :40); 'around' takes a literal string (or a regex with regex=true) and merges overlapping windows; " +
+			"'max_bytes' caps the returned bytes and a truncated answer carries a 'next' byte offset to continue from, so nothing is skipped. " +
+			"Binary files are reported, not dumped. Use it instead of read when the version must guard a later busybox_replace, or when the answer must fit a byte budget.",
+		promptSnippet: "Read a file with a version hash, line range and byte budget (busybox peek)",
+		promptGuidelines: [
+			"Use busybox_peek when you need a file's sha256 version to guard an edit, when you want lines around a literal match, or when output must stay inside a byte budget; plain reading is fine with read.",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "File to read." }),
+			lines: Type.Optional(Type.String({ description: "1-based inclusive range: 'A:B', 'A' or ':B'." })),
+			around: Type.Optional(Type.String({ description: "Show windows around each match of this literal string." })),
+			context: Type.Optional(Type.Number({ description: "Context lines for around (default 10)." })),
+			regex: Type.Optional(Type.Boolean({ description: "Treat 'around' as a POSIX extended regex." })),
+			from_byte: Type.Optional(
+				Type.Number({ description: "Continue at this byte offset (the 'next' value of a truncated read)." }),
+			),
+			max_bytes: Type.Optional(Type.Number({ description: "Byte budget for the printed content (default 16384)." })),
+		}),
+		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			const result = await runAppletJson<PeekPayload>({
+				binDir,
+				applet: "peek",
+				args: peekArgs(params),
+				signal,
+				timeoutMs: 30_000,
+			});
+			const failure = describeAppletFailure(result);
+			const payload = result.json;
+			return {
+				content: [{ type: "text", text: failure ?? (payload ? formatPeek(payload) : "peek printed no result") }],
+				details: { peek: payload ?? undefined, exit: result.status },
+				isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "busybox_replace",
+		label: "BusyBox Replace",
+		description:
+			"Replace exact text in one file through `busybox replace`: all edits are validated before anything is written, the write is atomic, " +
+			"and a mismatched 'sha256' (from busybox_peek: the full hash or the short prefix it printed) is refused as stale rather than applied. " +
+			"Each edit states how many matches it expects (default 1); fewer or more matches leaves the file byte-identical and reports the candidate lines. " +
+			"Literal matching only. 'dry_run' prints a bounded diff and writes nothing. " +
+			"Use it over edit when you have a version hash to guard against, or when several edits must all be checked first.",
+		promptSnippet: "Guarded, all-or-nothing literal replacement with stale-input rejection (busybox replace)",
+		promptGuidelines: [
+			"Prefer busybox_replace over edit when a sha256 version from busybox_peek is available: a stale input is refused instead of applied, and dry_run gives a diff without writing.",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "File to edit." }),
+			edits: Type.Array(
+				Type.Object({
+					old: Type.String({ description: "Exact text to replace." }),
+					new: Type.String({ description: "Replacement text (empty deletes)." }),
+					expect: Type.Optional(Type.Number({ description: "Required match count (default 1)." })),
+				}),
+				{ description: "Edits validated against the file before any write." },
+			),
+			sha256: Type.Optional(
+				Type.String({
+					description:
+						"Content version from busybox_peek: the full hash or the short prefix it printed. A mismatch is STALE_INPUT and nothing is written.",
+				}),
+			),
+			dry_run: Type.Optional(Type.Boolean({ description: "Print the diff, change nothing." })),
+			follow: Type.Optional(Type.Boolean({ description: "Allow editing through a symlink (refused by default)." })),
+			max_diff_bytes: Type.Optional(Type.Number({ description: "Cap the printed diff (default 4096)." })),
+		}),
+		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			const edits = params.edits ?? [];
+			if (edits.length === 0) {
+				return { content: [{ type: "text", text: "replace needs at least one edit" }], details: undefined, isError: true };
+			}
+			let wanted = params.sha256?.replace(/^sha256:/, "");
+			// `peek` prints a shortened version, so a copied prefix has to work: it is
+			// resolved against the file as it stands now, and the applet then compares the
+			// full value under its own lock.
+			if (wanted && wanted.length < 64) {
+				const current = await contentVersion({ binDir, path: params.path, signal });
+				if (current.error) {
+					return {
+						content: [{ type: "text", text: `${params.path}: ${current.error}\nNo files changed.` }],
+						details: undefined,
+						isError: true,
+					};
+				}
+				const resolved = resolveVersion(wanted, current.version);
+				if (!resolved.ok) {
+					return {
+						content: [
+							{
+								type: "text",
+								text:
+									`${params.path}: STALE_INPUT: content version is ${current.version ?? "unknown"}` +
+									"\nNo files changed. Re-read it with busybox_peek to get the current version.",
+							},
+						],
+						details: { currentVersion: current.version },
+						isError: true,
+					};
+				}
+				wanted = resolved.full;
+			}
+			let request: { path: string; cleanup: () => void } | undefined;
+			try {
+				let argsOut: string[];
+				if (edits.length === 1) {
+					argsOut = replaceOneArgs({ ...params, path: params.path, edit: edits[0] as ReplaceEdit, sha256: wanted });
+				} else {
+					// Several edits go through --request, which re-reads the file per edit; the
+					// hash therefore has to be checked here, before the batch starts.
+					if (wanted) {
+						const current = await contentVersion({ binDir, path: params.path, signal });
+						if (current.error) {
+							return {
+								content: [{ type: "text", text: `${params.path}: ${current.error}\nNo files changed.` }],
+								details: undefined,
+								isError: true,
+							};
+						}
+						if (current.version?.replace(/^sha256:/, "") !== wanted) {
+							return {
+								content: [
+									{
+										type: "text",
+										text:
+											`${params.path}: STALE_INPUT: content version is ${current.version}` +
+											"\nNo files changed. Re-read it with busybox_peek to get the current version.",
+									},
+								],
+								details: { currentVersion: current.version },
+								isError: true,
+							};
+						}
+					}
+					request = writeRequestFile(replaceRequestBody(params.path, edits));
+					argsOut = replaceRequestArgs({ ...params, requestPath: request.path });
+				}
+				const result = await runAppletJson<ReplacePayload>({
+					binDir,
+					applet: "replace",
+					args: argsOut,
+					signal,
+					timeoutMs: 60_000,
+				});
+				const failure = describeAppletFailure(result);
+				const payload = result.json;
+				return {
+					content: [{ type: "text", text: failure ?? (payload ? formatReplace(payload) : "replace printed no result") }],
+					details: { replace: payload ?? undefined, exit: result.status },
+					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
+				};
+			} finally {
+				request?.cleanup();
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "busybox_run",
+		label: "BusyBox Run",
+		description:
+			"Run a command through `busybox run` and keep the evidence, or read that evidence back with 'run_id'. " +
+			"stdout and stderr are captured separately into artifacts and only a bounded head-and-tail view is returned; " +
+			"'view_truncated' means the view was cut while the capture is complete, so busybox_run run_id=... lines=\"200:280\" or match=<literal> retrieves the rest. " +
+			"Exit codes: the command's own status when it finished, 3 when this wrapper timed out or was cancelled, 1 when it could not start - check timed_out/cancelled in the text rather than the number alone. " +
+			"Give 'argv' to exec directly, or 'shell' for pipelines and shell syntax, never both. " +
+			"bash calls are already wrapped in a timestamped `busybox run`, so use this tool when you need the structured record instead of the timeline. The child gets the same split pseudo-terminal (stdout line-buffered, stderr piped), so a program that buffers on a pipe still reports when each line happened.",
+		promptSnippet: "Run a command with captured artifacts, or retrieve part of an earlier run's output (busybox run/log)",
+		promptGuidelines: [
+			"Use busybox_run when a command's output may need re-reading after truncation, or when stdout and stderr must be inspected separately: the capture is kept, so a second call with run_id retrieves lines the view left out. A nonzero exit_code is the command's status, not a failure of the tool.",
+		],
+		parameters: Type.Object({
+			argv: Type.Optional(Type.Array(Type.String(), { description: "Program and arguments, exec'd verbatim." })),
+			shell: Type.Optional(Type.String({ description: "Command line run through sh -c, for pipelines and redirection." })),
+			cwd: Type.Optional(Type.String({ description: "Working directory for the child." })),
+			timeout_s: Type.Optional(Type.Number({ description: "Kill the process group after this many seconds." })),
+			max_bytes: Type.Optional(Type.Number({ description: "Byte budget for the returned view (default 12000)." })),
+			run_id: Type.Optional(Type.String({ description: "Retrieve part of this earlier run instead of executing anything." })),
+			lines: Type.Optional(Type.String({ description: "For run_id: 1-based inclusive line range of the artifact." })),
+			match: Type.Optional(Type.String({ description: "For run_id: show artifact lines containing this literal string." })),
+			context: Type.Optional(Type.Number({ description: "For match: context lines (default 3)." })),
+			stream: Type.Optional(
+				Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both"), Type.Literal("timeline")], {
+					description: "For run_id: which captured stream to read (default stdout). timeline interleaves both by timestamp.",
+				}),
+			),
+			meta: Type.Optional(Type.Boolean({ description: "For run_id: print the run's metadata only." })),
+		}),
+		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			const retrieving = params.run_id !== undefined;
+			if (retrieving && (params.argv !== undefined || params.shell !== undefined)) {
+				return {
+					content: [{ type: "text", text: "give either run_id (retrieve) or argv/shell (execute), not both" }],
+					details: undefined,
+					isError: true,
+				};
+			}
+			if (!retrieving && params.argv === undefined && params.shell === undefined) {
+				return { content: [{ type: "text", text: "run needs argv, shell or run_id" }], details: undefined, isError: true };
+			}
+			if (!retrieving && params.argv !== undefined && params.shell !== undefined) {
+				return {
+					content: [{ type: "text", text: "give either argv (exec) or shell (sh -c), not both" }],
+					details: undefined,
+					isError: true,
+				};
+			}
+
+			if (retrieving) {
+				const query = { ...params, run_id: params.run_id as string };
+				const run = (stream?: string) =>
+					runAppletJson<LogPayload>({
+						binDir,
+						applet: "log",
+						// `--stream both` emits two JSON objects rather than one, so the streams are
+						// asked for one at a time and the answer that matched is the one shown.
+						args: logArgs(stream ? { ...query, stream } : query),
+						signal,
+						timeoutMs: 60_000,
+					});
+
+				let result = await run();
+				// A literal match with no stream named means "find this line": stderr is where
+				// most diagnostics live, and answering NOT_FOUND on stdout alone costs a call.
+				if (params.match !== undefined && params.stream === undefined && result.json?.code === "NOT_FOUND") {
+					const onErr = await run("stderr");
+					if (onErr.json?.code !== "NOT_FOUND") result = onErr;
+				}
+				const failure = describeAppletFailure(result);
+				const payload = result.json;
+				return {
+					content: [{ type: "text", text: failure ?? (payload ? formatLog(payload) : "log printed no result") }],
+					details: { log: payload ?? undefined, exit: result.status },
+					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
+				};
+			}
+
+			// The same view-correctness guard as bash calls: a stream merge at the tail of
+			// the `shell` script is refused before running, so the capture never lies.
+			if (guardEnabled() && params.shell !== undefined) {
+				const merge = detectTailMerge(params.shell);
+				if (merge && !hasOverride(params.shell)) {
+					return {
+						content: [{ type: "text", text: blockReason(merge) }],
+						details: { blocked: merge.label },
+						isError: true,
+					};
+				}
+			}
+			// Always give the applet a deadline: it kills the child process group, and this
+			// wrapper only sends a single signal to the applet itself.
+			const budget = params.timeout_s ?? DEFAULT_TIMEOUT_SECONDS;
+			// The same silence watchdog as bash calls: `idle=true` is a hang signature.
+			const idle = readIdleTimeout();
+			const result = await runAppletJson<RunPayload>({
+				binDir,
+				applet: "run",
+				args: runArgs({ ...params, timeout_s: budget, idle_s: idle }),
+				signal,
+				// The applet owns the real deadline; this one is only a backstop so a wedged
+				// wrapper cannot hold the tool open forever.
+				timeoutMs: (budget + 15) * 1000,
+			});
+			// A truncated view is emitted as two adjacent quoted strings by this build, so
+			// the payload has to be recovered from the text rather than re-run.
+			const payload = result.json ?? salvageRunPayload(result.stdout);
+			const failure = payload ? undefined : describeAppletFailure(result);
+			// A nonzero child exit is the command's result, not a tool failure: the whole
+			// point is that a failing test suite still reports its output and status.
+			const wrapperFailed =
+				failure !== undefined ||
+				payload?.timed_out === true ||
+				payload?.cancelled === true ||
+				payload?.error !== undefined ||
+				// An idle kill stopped the command. Reaching this clause already means the
+				// timeout and cancellation clauses were false: no exit code is the tell.
+				payload?.exit_code === -1;
+			return {
+				content: [{ type: "text", text: failure ?? (payload ? formatRun(payload) : "run printed no result") }],
+				details: { run: payload ?? undefined, exit: result.status, salvaged: result.json === undefined && payload !== undefined },
+				isError: wrapperFailed,
+			};
+		},
+	});
+}
+
+/** Re-exported so the extension can report the wrappers' own paths in status output. */
+export function busyboxBinaryPath(binDir: string, plat: string = process.platform): string {
+	return join(binDir, "busybox" + (plat === "win32" ? ".exe" : ""));
+}
+
+/**
+ * True when the packaged binary can actually be executed.
+ *
+ * Existence is not enough: a zero-length file "runs" on Linux (the loader falls back to
+ * /bin/sh) and fails with ENOEXEC on macOS, and a truncated download or a half-written
+ * install produces exactly that. Wrapping a command in a binary that cannot run turns
+ * every bash call into silent empty output — the worst possible failure mode — so the
+ * check is size and the executable bit, not just presence.
+ */
+export function busyboxAvailable(binDir: string, plat: string = process.platform): boolean {
+	const path = busyboxBinaryPath(binDir, plat);
+	if (!existsSync(path)) return false;
+	try {
+		const stats = statSync(path);
+		if (stats.size === 0) return false;
+		// Windows has no executable bit; the file extension is the only signal there.
+		return plat === "win32" ? true : (stats.mode & 0o111) !== 0;
+	} catch {
+		return false;
+	}
+}

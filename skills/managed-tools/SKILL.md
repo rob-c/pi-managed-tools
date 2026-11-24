@@ -1,16 +1,16 @@
 ---
 name: managed-tools
-description: "Prefer rtk to shrink command output, then this toolkit over system binaries. rtk returns the verdict or failures only (rtk test/err/git diff/ls/find/json/deps/env) — use it whenever you need the result, not the content. Every multi-step shell command must be wrapped: `busybox sh -c '...'` — wrap it before writing the loop, pipeline or `for` — with plain bash only for arrays, ${v^^} or mapfile. Ground yourself once with `command -v rg jq bat` before exploring. Otherwise prefer rg over grep, fd over find, bat over cat (bat -n -r A:B reads a line range), jq to read or query JSON, gron to explore it, ast-grep over regex edits, just/ninja over guessed builds, shellcheck for shell, prek for hooks. Applies to one-liners too. Call them by bare name, never by absolute path (/usr/bin/jq): the packaged copy is first on PATH. Exact flags and which of them write: managed-tools-reference. Per-applet busybox safety: busybox-applets."
+description: "Prefer this toolkit over the system binaries: it is the pinned set, first on PATH. Wrap multi-step shell logic as `busybox sh -c '...'`; plain bash only for arrays, ${v^^} or mapfile. Every bash result is a `[00000.012345789 out]`-prefixed ns timeline, and a slow run gets a `timing:` digest line; prefix a command with `command` for byte-exact output. BusyBox applet names are bare on PATH (`xxd`, `hexdump`, `brief`, `peek`, `waitfor`, `json`, `snapshot`); `sed`/`grep`/`find`/`awk`/`tar` are not. Versioned reads: busybox_peek. Guarded edits: busybox_replace. Captured runs: busybox_run. Prefer rg over grep, fd over find, bat over cat (bat -n -r A:B reads a line range), jq for JSON, gron to explore it, ast-grep over regex edits, just/ninja over guessed builds, shellcheck for shell, prek for hooks. Never `2>&1` — it merges the streams before the timeline can tag them. Call them by bare name: the packaged copy is first on PATH. Flags and which write: managed-tools-reference. Busybox safety: busybox-applets."
 ---
 
 # Managed tools
 
-Twenty-five binaries on `PATH`, installed and version-tracked by `pi-managed-tools`.
+Twenty-four binaries on `PATH`, installed and version-tracked by `pi-managed-tools`.
 Their flags are fully known — load `managed-tools-reference` instead of running
 `--help`.
 
 fd 10.5.2 · rg 15.2.0 · bat 0.26.1 · just 1.59.0 · gron 0.7.1 ·
-shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.11 · rtk 1.2.1
+shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.11
 jq 1.8.2 · yq 4.54.3 · fzf 0.75.0 · uv 0.13.9 · gh 2.105.0 · bd 1.3.4
 agent-browser 0.43.0 · ruff 0.17.6 · mise 2026.11.11
 scc 4.1.0 · duckdb 2.0.1 · miller 6.22.0 · sd 1.1.0 · difftastic 0.72.0
@@ -32,17 +32,19 @@ Read it as three facts, then continue:
    not, say so once (see *Which binary runs*) and keep using bare names anyway.
 2. **Every tool resolves under `<agent dir>/bin`** → versions are the ones in the
    version list above, not the host's.
-3. **`busybox` is present** → multi-step shell logic can use `busybox sh -c '…'`.
+3. **`busybox` is present** → multi-step shell logic can use `busybox sh -c '…'`,
+   and the applet names listed under *Which binary runs* are bare on `PATH`.
 
 Do not re-derive this per step: once at the start is enough, and re-checking it
 mid-task is how a session drifts back to `awk`/`python3 -c`.
 
 ## Order of preference
 
-1. **`rtk <cmd>` first** for any command whose output you only need to *judge*.
-2. **These binaries over system ones** — they are the same tools, newer, and
-   already on `PATH` ahead of `/usr/bin`.
-3. Plain commands only when you need the bytes.
+1. **These binaries over system ones** — they are the same tools, newer, and already on
+   `PATH` ahead of `/usr/bin`.
+2. **`brief` when output is long** — `busybox brief -d` collapses repeats without cutting
+   a record in half, and `busybox_run` keeps the full capture so nothing is lost.
+3. Plain commands only when you need the bytes exactly as written.
 
 This holds for one-liners as much as for whole tasks: a 25-line excerpt is still
 read with `bat`, a single JSON field is still extracted with `jq`, a directory
@@ -59,13 +61,19 @@ resolves to it; an absolute path is how you silently pick the host's older build
 
 Check rather than assume: `command -v jq` should print `<agent dir>/bin/jq`.
 
-If it prints a host path, the user's shell rc has the agent bin *appended* rather
-than prepended, and pi leaves `PATH` alone when the directory is already present.
-Do not work around it with an absolute path, and do not `export PATH=…` in a
-command — each bash call is a fresh shell, so it fixes nothing beyond that one call.
-Report it instead: the durable fix is
-`export PATH="$HOME/.pi/agent/bin:$PATH"` in the shell rc, followed by a pi restart
-(the running process keeps the env it started with).
+This package sets `PATH` itself at session start —
+`<agent dir>/bin : <agent dir>/busybox-applets : everything else` — so it holds even
+when a shell rc appended the agent bin instead of prepending it. If `command -v jq`
+still prints a host path, do not work around it with an absolute path and do not
+`export PATH=…` in a command (each bash call is a fresh shell): report it and show
+`/managed-tools status`.
+
+BusyBox applet names are bare on `PATH` too — `xxd`, `hexdump`, `od`, `strings`,
+`sha256sum` and the other `sha*sum`s, `base64`, `gzip`/`gunzip`/`unzip`, `cpio`,
+`dpkg-deb`, `rpm2cpio`, `timeout`, `setsid`, `nproc`, `realpath`, `seq`, `nl`,
+`paste`, `ts`. `sed`, `grep`, `find`, `awk`, `tar`, `diff`, `ls`, `cp`, `rm`,
+`stat`, `date`, `patch` and `sh` are **not** shadowed, so those keep the host
+build: write `busybox sed …` when you want busybox.
 
 One exception: an absolute path is correct when the task is to *inspect* the host
 copy ("is `/usr/bin/jq` older?"). That is a deliberate comparison, not a choice of
@@ -110,16 +118,151 @@ mutate with **no flag at all** (`sd`, `ruff format`, `just`, `ninja`, `uv run`,
 `uv --dry-run`, `mise -n`, `prek run --dry-run`, `bd --readonly`,
 `duckdb -readonly`, `sd -p`, `ast-grep` without `-U`.
 
-## Verdict vs content
+## Every command comes back as a timeline
 
-`rtk` summarises. It will happily replace a diff with `a.txt | 1 +`, and
-`rtk err` keeps stderr while discarding stdout. That is the point for "did it
-pass?" and dangerous for "show me what changed".
+This is **Pi-Time**: the wrapper attaches time itself — stream, offset, deadline — to
+every execution, because a plain capture cannot say which stream a line came from, when it
+arrived, or how long is too long.
 
-- Need the **verdict**: `rtk test <cmd>`, `rtk err <cmd>`, `rtk deps`, `rtk env`,
-  `rtk json f --keys-only`, `rtk ls`, `rtk find`.
-- Need the **content**: plain `git diff`, `bat --paging=never`, `rg`, `gron`.
-- Unsure? Run it plainly. A re-run costs more than the tokens saved.
+pi's `bash` tool is re-registered so each command runs through
+`busybox run --timestamps`: one interleaved line per record, with a microsecond offset and
+the stream it arrived on.
+
+```
+[00000.011354789 out] ok 1
+[   0.066632 err] FAILED test_x
+[   0.128234 out] done
+```
+
+That is the ordering information a merged stdout/stderr block throws away: the failure
+came *after* `ok 1` and *before* `done`, and a burst of lines sharing one timestamp means
+the writer flushed at exit rather than streaming. Read the offsets before concluding
+anything about causality.
+
+- The child gets a split pseudo-terminal: stdout is a tty, so Python, Node, Ruby, C
+  stdio and Java line-buffer and their lines carry real intervals; stderr stays a pipe
+  and keeps its `err` tag. `isatty()` is therefore **true** — a program that takes a
+  different path when interactive will take it here.
+- The timeline is for you. The human watching sees the same output with the prefixes
+  stripped, so do not strip or re-print them yourself. A run over a second also gets a
+  `timing:` line (total, where output began, the longest silence) — that is the quickest
+  way to see where the time went.
+- **Byte-exact output, rarely**: prefix one `&&`/`;` segment with `command`
+  (e.g. `command sha256sum f`) and it runs unwrapped — no timeline, no stream tags, no
+  timing. That is the point, so do not do it by reflex: keep the timeline unless a
+  consumer genuinely needs exact bytes.
+- The wrapper keeps the child's exit status, cwd, shell and environment; it adds
+  `PYTHONUNBUFFERED=1`, `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `MAVEN_ARGS=-B -ntp`,
+  `GRADLE_OPTS=...console=plain` and a Ruby prelude through `RUBYOPT`, so runtimes stream
+  what they can and draw no progress bars.
+- A truncated view is retrievable: `busybox_run run_id=<R> match=<literal>` or
+  `busybox log <R> --stream timeline`.
+- **Never `2>&1`** (nor `>&2 2>&1`, `|&`, `2>&1 |`). It merges stderr into stdout *inside
+  the child*, before the wrapper can tag anything, so every line arrives `[out]` and the
+  warning you needed to see as `[err]` loses its identity — it defeats Pi-Time. The two
+  streams are captured separately already: keep them separate and read the tags. Use the
+  replacement, not the reflex: to silence noise, drop only the stream you do not want
+  (`cmd >/dev/null` keeps stderr tagged; `cmd 2>/dev/null` keeps stdout); to filter
+  stderr, run the command plainly and read the `[err]` lines, or re-read a past run with
+  `busybox log <R> --stream stderr --match <literal>`; to log a background server, two
+  files — `cmd >srv.log 2>srv.err &` — never `>srv.log 2>&1 &`, so a crash report in the
+  log keeps its identity as stderr when you read it back. For a quiet test of a command's
+  exit status, `cmd >/dev/null` is enough (its stderr stays tagged); for "is a port
+  ready", `waitfor --tcp host:port` — not `lsof >/dev/null 2>&1`.
+- **The guard enforces the tail reflex.** A merge at the very end of a command (last
+  couple of lines) is refused *before running*: the call comes back blocked with the
+  rewrite, so write the replacement instead of retrying the same text. A merge buried
+  deep inside a script you authored is left alone; if you genuinely want a merge and will
+  not read that output back as evidence, append `# pitime-safe` and the result will say
+  its tags are not evidence.
+- **What a result cannot show, it says.** A command that discards a stream
+  (`>/dev/null`, `2>/dev/null`), leaves a process in the background, or ran unwrapped
+  via `command` gets a line on its result naming exactly what you cannot know from it.
+  A pipeline ending in `grep`, `head`/`tail`, or a `|| true` mask gets a line saying whose
+  exit code the header shows (grep's 1 = "no match"; `head` SIGPIPEs the command).
+- **Two facts about the shell, worth knowing before they bite**: each bash call starts
+  fresh in the session's cwd — `cd` does not persist between calls; and a command that
+  reads stdin gets no EOF here (its stdin is a pty): feed it (`cmd < file`,
+  `printf … | cmd`, a heredoc) or it will sit until the deadline.
+- Every command has a **120s default deadline**, plus a **120s silence watchdog**: a
+  command that produces *no output* for 120s is killed even under a raised deadline, and
+  its result says `IDLE — not a failure of the command and not a timeout … this was a
+  hang, not slow work` — most often a command reading stdin, which gets no EOF here.
+  When the deadline fires the result says `TIMEOUT — not a failure of the command`: the
+  command was killed for overrunning, it did not error. Genuinely long work? Raise
+  `timeout` (seconds) on the bash call, narrow the command, or background it and poll
+  with `waitfor`. The partial capture is complete — read it with `busybox log <R>` before
+  deciding.
+
+Verbosity is per session: `managed_tools` with action `verbosity` (or
+`/managed-tools verbosity`) takes `quiet` (6 KB view), `normal` (48 KB, the default),
+`verbose` (200 KB) or `brief` (repeats collapsed, no timeline). `PI_MANAGED_TOOLS_WRAP=off`
+turns the wrapper off entirely.
+
+## Guarded reads, edits and runs
+
+Three tools wrap the packaged busybox agent applets. Each exists because the built-in
+it resembles cannot do one thing:
+
+| need | tool | why not the built-in |
+|---|---|---|
+| read a file you are about to edit | `busybox_peek` | returns the file sha256 with the lines, so a later edit can be refused if the file moved |
+| edit with a version guard | `busybox_replace` | a stale sha256 is `STALE_INPUT` and the file stays byte-identical; `dry_run` prints the diff; every edit is validated before anything is written |
+| run something whose output you may need twice | `busybox_run` | stdout and stderr go to artifacts, so `run_id` retrieves lines the bounded view left out; a nonzero `exit_code` is the command status, not a tool failure |
+
+Read with `read`, edit with `edit`, run with `bash` when none of those three things
+matter - they are the defaults, and a versioned read costs a call you may not need.
+
+The same applets are bare commands for shell work: `peek file -l 20:40`,
+`waitfor --tcp 127.0.0.1:8080`, `doctor`. `replace`, `run`, `log`, `json`, `bench`,
+`snapshot` and `check` are reached as `busybox <applet>` because those words are too generic
+to put ahead of the host.
+
+Seven more applets exist for jobs that otherwise become a `python3 -c` one-liner — reach for
+them before writing a script:
+
+| instead of | use | what it gives you back |
+|---|---|---|
+| `sleep 5` and hope the server is up | `waitfor --tcp 127.0.0.1:8080 -T 20` | ready/not-ready as an exit code (0 ready, 3 deadline) |
+| `python3 -c 'import json…'` | `busybox json -f pkg.json -g '.deps.react'` (`-k` keys, `-t` type, `-n` count, `-c` validate) | one value on stdout, or `INVALID_JSON at byte N` |
+| `find … -newer` / a manual tree checksum | `busybox snapshot -d src -o before.txt`, later `busybox snapshot --diff before.txt after.txt` | `added=1 removed=0 changed=0` plus the paths |
+| "does this patch series still parse?" | `patchcheck -d patches` | `ok <file>` lines + `checked=N bad=M` (format only, not apply) |
+| timing a command by hand | `busybox bench -n 5 -w 1 -- ./build.sh` | `min_ms/median_ms/max_ms` and a status per run |
+| "why is this applet missing from my build?" | `why grep --format json` | `state`, `decided_by`, and the config/prune line that decided it |
+| "what CLI am I on?" | `doctor --deps git,python3` | platform, cwd, exe, shell, writable temp, dep paths — no environment dump |
+
+Full flags and one worked example per applet: `managed-tools-reference`.
+
+## Long output: timing first, reduction second
+
+Every bash result is already a timeline, so a long run comes with its own order and
+offsets; a run that took more than a second also gets a `timing:` line saying where the
+time went (`3.2s total, silent 2.8s after the last line`). Read that before concluding a
+command "hung" or "was slow": the silence usually names the phase.
+
+When the *volume* is the problem, `brief` reduces a log to its shape without cutting a
+record in half. Pick by the question you are asking:
+
+| you want | command | why that flag |
+|---|---|---|
+| what failed | `brief -o error -o FAILED log` | selection only: every matching record, whole, nothing merged |
+| what dominates this noise | `brief -s -t 10 log` | `-s` masks digits so lines that differ only by id/percent collapse (646 lines → 8 records, 33 500 B → 381 B on a pytest log); `-d` alone merges only *identical* lines and rarely fires |
+| which file has the most errors | `brief -o error -c 1 -t 10 -i : log` | count instead of list; `-i :` for `path:line: error` output |
+| one failure with its traceback | `brief -R FAILED log` | `-R` is a *literal* substring (no regex): the record starts at each match and runs to the next, so the trace and its summary stay one record |
+| these lines verbatim | `brief -s -k FAILED log` | `-k` records are never merged |
+
+Read the `[brief] …` marker line before trusting the view: `merged=N` is what collapsed,
+`dropped_records` is what was not shown, `truncated_by=budget|selection|record_size` is
+*why*, and `in_bytes` vs `bytes` is the saving. `-F json` returns the same numbers plus a
+one-sentence `summary` and `hints[]` naming the flag that would change the answer.
+
+- **Never reduce the only copy.** Keep the capture (`busybox_run`, `busybox log RUN`) and
+  reduce a view of it; a reduction is a lens, not the evidence.
+- **Need exact bytes** (a diff you will edit, JSON you will parse, a checksum): no `brief`.
+  Use `bat --paging=never`, `git diff`, `rg`, or prefix the command with `command`.
+- **One call for a run**: `busybox run --brief both` pipes both streams through `brief -d`.
+  `--timestamps` silently wins over `--brief` in this build, so choose one.
+- **Unsure**: run it plainly. A re-run costs more than the tokens saved.
 
 ## Tool choice
 
@@ -129,12 +272,13 @@ pass?" and dangerous for "show me what changed".
 | `grep -r` | `rg` (add `--hidden -I` when hidden or gitignored files matter) |
 | `cat` | `bat --paging=never` |
 | regex edit of code | `ast-grep run -p '<pattern>'` (preview, then `-r`) |
-| ad-hoc JSON poking | `gron`, or `rtk json` |
+| ad-hoc JSON poking | `gron`, or `jq -c` |
 | guessing a task command | `just -l` then `just -n` |
 | guessing a build | `ninja -t targets`, then `ninja -n` |
 | eyeballing shell bugs | `shellcheck -f gcc` (advisory; never rewrite) |
 | reading a line range of a file | `bat --paging=never -n -r 900:925 file` — not awk/sed/head |
 | reading or querying JSON | `jq -r '.path'`, `jq -c 'select(...)'` — not python3 -c or grep |
+| editing a JSON document | `busybox json -f f.json -g '.a.b' --set --json-value 42` (or `--delete`, `--dry-run` first) — guarded, no python one-liner |
 | exploring an unknown JSON document | `gron file.json \| rg 'users'` |
 | hand-run hooks | `prek run` (`install` mutates `.git/hooks` — confirm first) |
 | a JSON/YAML fishing trip | `gron`, `jq -r`, or `yq -o json` |
@@ -149,4 +293,5 @@ pass?" and dangerous for "show me what changed".
 | awk-ing CSV or joining tables | `mlr --csv ...` or `duckdb -c "select ..."` |
 | regex rewrite of many files | `sd -p` first, then `sd` (it edits in place) |
 | reading a big diff | `difft --display inline` (structural, falls back to lines) |
-| an applet this package lacks (`hexdump`, `unzip`, `patch`, `sha256sum`) | `busybox <applet>` — never `busybox --install -s` |
+| an applet this package links by bare name (`xxd`, `hexdump`, `sha256sum`, `unzip`, `timeout`, `nproc`, `cpio`) | just the name — it is on `PATH` |
+| an applet it does not (`sed`, `grep`, `find`, `awk`, `tar`, `patch`, `tree`) | `busybox <applet>` — never `busybox --install -s` |

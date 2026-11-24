@@ -1,6 +1,6 @@
 {
 	"name": "@rob-c/pi-managed-tools",
-	"version": "0.16.0",
+	"version": "0.22.0",
 	"description": "Keeps pi's managed binaries, and a few PATH-only extras, at the latest upstream release",
 	"keywords": [
 		"pi-package",
@@ -10,7 +10,6 @@
 		"ripgrep",
 		"bat",
 		"prek",
-		"rtk",
 		"just",
 		"gron",
 		"shellcheck",
@@ -47,15 +46,19 @@
 		"src/",
 		"skills/",
 		"README.md",
+		"BUSYBOX-CONTRACT.md",
 		"CHANGELOG.md"
 	],
 	"scripts": {
-		"test": "node --test tests/tools.test.ts tests/extension.test.ts tests/skills.test.ts",
+		"test": "node --test tests/tools.test.ts tests/agentops.test.ts tests/wrap.test.ts tests/display.test.ts tests/timing.test.ts tests/extension.test.ts tests/skills.test.ts",
 		"typecheck": "tsc -p .",
-		"verify": "./scripts/verify.sh"
+		"verify": "./scripts/verify.sh",
+		"testbench": "node scripts/testbench.mjs",
+		"measure:timing": "node scripts/measure-timing-value.mjs"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*",
 		"typebox": "*"
 	},
 	"devDependencies": {
