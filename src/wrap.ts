@@ -676,6 +676,28 @@ export const DEFAULT_IDLE_TIMEOUT_SECONDS = 120;
  * A caller's own timeout always wins (pi passes one as the bash tool's \`timeout\`
  * parameter); this is only the default when nobody asked for one.
  */
+/**
+ * The silence watchdog for one call, or undefined to leave it off.
+ *
+ * `run --idle-timeout` first meant "no output for N seconds" and nothing else (read in
+ * run.c: the deadline is pushed back only when bytes arrive from the child). So silent work
+ * died like a hang — measured, a loop that had used 2961 ms of CPU in 3038 ms was killed as
+ * idle, and so was a command whose output went to a file. A build with the `idle-cpu`
+ * feature also reads the process group's CPU time and leaves anything that is computing
+ * alone; there the watchdog is always safe to arm.
+ *
+ * On a build without it, a caller who asked for a deadline longer than the watchdog's
+ * window has said the command is long, and silence inside that window is not evidence of
+ * anything: the watchdog stays off and the deadline alone decides. With no deadline asked
+ * for, the default deadline is no longer than the window, so arming it changes nothing.
+ */
+export function idleSecondsFor(options: { idleSeconds: number; askedSeconds?: number; isCpuAware: boolean }): number | undefined {
+	if (!(options.idleSeconds > 0)) return undefined;
+	if (options.isCpuAware) return options.idleSeconds;
+	if (options.askedSeconds !== undefined && options.askedSeconds > options.idleSeconds) return undefined;
+	return options.idleSeconds;
+}
+
 /** `PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0`/`off` removes the watchdog. */
 export function readIdleTimeout(env: NodeJS.ProcessEnv = process.env): number {
 	const raw = (env.PI_MANAGED_TOOLS_IDLE ?? "").trim().toLowerCase();

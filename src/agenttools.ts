@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { blockReason, detectTailMerge, guardEnabled, hasOverride } from "./guard.ts";
 import { liveEnabled, liveHandshake, startLiveFeed } from "./live.ts";
-import { DEFAULT_TIMEOUT_SECONDS, readIdleTimeout } from "./wrap.ts";
+import { DEFAULT_TIMEOUT_SECONDS, idleSecondsFor, readIdleTimeout } from "./wrap.ts";
 import { Type } from "typebox";
 import {
 	contentVersion,
@@ -61,6 +61,21 @@ interface ToolOutcome {
 }
 
 export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
+	// Whether this build's silence watchdog reads CPU use (`idle-cpu`): asked of the binary,
+	// and asked again after ten minutes in case it was updated meanwhile.
+	let cpuAware: { at: number; answer: Promise<boolean> } | undefined;
+	const isCpuAware = (): Promise<boolean> => {
+		if (!cpuAware || Date.now() - cpuAware.at > 600_000) {
+			cpuAware = {
+				at: Date.now(),
+				answer: runAppletJson<{ features?: unknown }>({ binDir, applet: "--caps", args: ["--format", "json"], timeoutMs: 10_000 }).then(
+					(caps) => Array.isArray(caps.json?.features) && caps.json.features.includes("idle-cpu"),
+					() => false,
+				),
+			};
+		}
+		return cpuAware.answer;
+	};
 	pi.registerTool({
 		name: "busybox_peek",
 		label: "BusyBox Peek",
@@ -368,7 +383,8 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			// `run --timeout 0` fires before the command starts, and a negative one is refused.
 			const budget = params.timeout_s !== undefined && params.timeout_s > 0 ? Math.max(1, Math.ceil(params.timeout_s)) : DEFAULT_TIMEOUT_SECONDS;
 			// The same silence watchdog as bash calls: `idle=true` is a hang signature.
-			const idle = readIdleTimeout();
+			// Only where it cannot kill a command that is working: see `idleSecondsFor`.
+			const idle = idleSecondsFor({ idleSeconds: readIdleTimeout(), askedSeconds: params.timeout_s !== undefined && params.timeout_s > 0 ? budget : undefined, isCpuAware: await isCpuAware() });
 			// `run` prints its JSON at exit and nothing before: the person watching gets the
 			// command’s output as it arrives from the capture instead (live.ts). The guest says
 			// which run folder is its own through one line in front of the script — for argv, a

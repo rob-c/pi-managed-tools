@@ -86,6 +86,7 @@ import {
 	readSwitch,
 	RUN_MIN_AGE_MS,
 	RUN_RETENTION,
+	idleSecondsFor,
 	STDBUF_LIBS,
 	wantsRaw,
 	readStdinTimeout,
@@ -111,7 +112,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.24.0 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.24.1 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**
@@ -291,7 +292,11 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 		timeoutSeconds: budget,
 		// The silence watchdog rides with any deadline: idle=true is the hang signature.
 		// Only for a build that has it (asked at session start; assumed before that).
-		idleSeconds: budget !== undefined && build?.idleTimeout !== false ? wrap.idleSeconds : undefined,
+		// Armed only where it cannot kill a command that is working (see `idleSecondsFor`).
+		idleSeconds:
+			budget !== undefined && build?.idleTimeout !== false
+				? idleSecondsFor({ idleSeconds: wrap.idleSeconds, askedSeconds: asked, isCpuAware: build?.idleCpu === true })
+				: undefined,
 		stampNs: build ? build.stampNs : true,
 		reportShell: true,
 		livePrelude,
@@ -434,7 +439,7 @@ function wrapLine(): string {
 	}
 	const pty = build && !build.pty && wrap.pty !== "off" ? `${wrap.pty} wanted but refused here, so plain pipes` : wrap.pty;
 	const flags = build
-		? `; this build: ${build.stampNs ? "ns stamps" : "us stamps"}, ${build.idleTimeout ? "silence watchdog" : "no silence watchdog"}, ${build.logQuery ? "log queries" : "basic log"}`
+		? `; this build: ${build.stampNs ? "ns stamps" : "us stamps"}, ${build.idleTimeout ? (build.idleCpu ? "silence watchdog (counts CPU use as activity)" : "silence watchdog (output only: off when a call asks for a longer deadline)") : "no silence watchdog"}, ${build.logQuery ? "log queries" : "basic log"}`
 		: "";
 	const buffering = wrap.unbuffer
 		? `; buffering switched off for Python, Ruby, Perl, Lua and (macOS) C stdio${wrap.preload ? (findStdbufLib() ? ", and by preload for C stdio on Linux" : "; preload asked for but no libstdbuf.so found") : ""}`
@@ -880,7 +885,7 @@ export default function (pi: ExtensionAPI) {
 		// How it ended, when that was not the command's own exit, goes FIRST: a timeout
 		// used to open with `exit_code=-1`, then up to 48 KB of output, and only then say
 		// that nothing had failed.
-		const notice = header ? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined) : undefined;
+		const notice = header ? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined, { isCpuAware: build?.idleCpu === true }) : undefined;
 		if (notice) before.push(notice);
 		// What the command hid from its own result — or, where the run reported it, what
 		// actually happened: each pipeline stage's status, the directory it ended in.

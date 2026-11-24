@@ -484,7 +484,7 @@ output at all is killed and reported `idle=true` — a hang, not slow work — e
 deadline was raised. The result's notice names it `IDLE`, distinct from `TIMEOUT`, and
 rules stdin out as the cause (stdin is empty under pi, so a read returns end-of-file at
 once) in favour of a socket, a lock or a child that never exits.
-`PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0` disables it. And
+`PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0` disables it. What counts as silence is the binary’s to say: a build with the `idle-cpu` feature treats CPU use as activity, so a compile or a test that prints nothing while it works is left alone; an older build reads output alone, and there the watchdog is armed only when the call asked for no deadline longer than its window, so that it cannot end a long, quiet command that is working. And
 `busybox run --format json` now reports what the command *did*, not just what it printed:
 `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary` (the output is not text), `dropped_bytes`,
 `final_newline`, `cwd_start` and a re-runnable `replay` line — the `busybox_run` tool

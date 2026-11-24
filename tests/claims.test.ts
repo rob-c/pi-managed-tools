@@ -11,7 +11,7 @@ import { describe, test } from "node:test";
 import { formatReplace, formatRun } from "../src/agentops.ts";
 import { detectEndless, detectTailMerge, hasOverride, resultNotes } from "../src/guard.ts";
 import { describeIdle, describeTimeout, outcomeNotice, parseHeader } from "../src/timing.ts";
-import { isWrapped, readDefaultTimeout, readIdleTimeout } from "../src/wrap.ts";
+import { idleSecondsFor, isWrapped, readDefaultTimeout, readIdleTimeout } from "../src/wrap.ts";
 
 const notes = (command: string) => resultNotes(command).join("\n");
 
@@ -79,6 +79,29 @@ describe("statements that must be true", () => {
 		assert.equal(readIdleTimeout({ PI_MANAGED_TOOLS_IDLE: "0.5" }), 1);
 		assert.equal(readDefaultTimeout({ PI_MANAGED_TOOLS_TIMEOUT: "0" }), 0);
 		assert.equal(readDefaultTimeout({ PI_MANAGED_TOOLS_TIMEOUT: "90.2" }), 91);
+	});
+});
+
+describe("a command that is working is not killed for being quiet", () => {
+	test("a watchdog that reads CPU use is always armed; one that reads output alone is not, under a longer deadline", () => {
+		// The binary's own watchdog decides what "inactive" means. With `idle-cpu` it is
+		// "no output and no CPU use", which silent work never meets.
+		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 600, isCpuAware: true }), 120);
+		assert.equal(idleSecondsFor({ idleSeconds: 120, isCpuAware: true }), 120);
+		// Without it, it is "no output": a ten-minute build that says nothing for two would die.
+		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 600, isCpuAware: false }), undefined);
+		// No deadline asked for, or one no longer than the window: the deadline fires first anyway.
+		assert.equal(idleSecondsFor({ idleSeconds: 120, isCpuAware: false }), 120);
+		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 60, isCpuAware: false }), 120);
+		// Off is off.
+		assert.equal(idleSecondsFor({ idleSeconds: 0, askedSeconds: 600, isCpuAware: true }), undefined);
+	});
+
+	test("the IDLE notice says what the watchdog measured", () => {
+		assert.match(describeIdle({ seconds: 120, linesTotal: 0, isCpuAware: true }), /after 120s with no output at all and no CPU use: it was waiting, not working/);
+		assert.match(describeIdle({ seconds: 120, linesTotal: 3, isCpuAware: true }), /with no new output and no CPU use \(what is above came before\)/);
+		// An output-only watchdog cannot say the command was not computing.
+		assert.doesNotMatch(describeIdle({ seconds: 120, linesTotal: 3 }), /CPU/);
 	});
 });
 

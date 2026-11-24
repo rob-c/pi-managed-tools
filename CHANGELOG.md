@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.24.1]
+
+- **A command that is working is not killed for being quiet.** The silence watchdog is
+  `busybox run --idle-timeout`, and "inactive" there meant one thing: no bytes from the
+  command's stdout or stderr for N seconds. CPU was not looked at, and output sent to a file
+  did not count. Measured: a loop that had used 2961 ms of CPU in 3038 ms was killed as idle,
+  and so was a command writing to a log file. That only bit when a call asked for a deadline
+  longer than the 120 s window (the default deadline is the same 120 s) — which is exactly
+  the long build or test run. Two changes: busybox-static gains a watchdog that also reads
+  the process group's CPU time (feature `idle-cpu`, patch 0023 there, not yet released), and
+  this package arms the watchdog on a build without that feature only when no longer
+  deadline was asked for (`idleSecondsFor`). With `idle-cpu` it is always armed, and the
+  IDLE notice says "no output and no CPU use".
+
 ## [0.24.0]
 
 **A running command is on screen while it runs, and `command` no longer switches the

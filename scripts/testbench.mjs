@@ -865,7 +865,7 @@ const SCENARIOS = {
 
 		// The binary was asked what it is, by running it.
 		const status = await pi.tools.managed_tools.execute("c", { action: "status", check_latest: false }, undefined, undefined, ctx);
-		check.match("status reports what the build said about itself", status.content[0]?.text ?? "", /this build: ns stamps, silence watchdog, log queries/);
+		check.match("status reports what the build said about itself", status.content[0]?.text ?? "", /this build: ns stamps, silence watchdog \([^)]*\), log queries/);
 
 		// The prompt's example line has the shape a real line has.
 		const options = {};

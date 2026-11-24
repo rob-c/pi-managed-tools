@@ -307,12 +307,15 @@ export function describeTimeout(options: { seconds?: number; runId?: string; par
 }
 
 /** The sentence for an idle kill: a hang, not slow work, and not a timeout either. */
-export function describeIdle(options: { seconds?: number; runId?: string; linesTotal?: number } = {}): string {
+export function describeIdle(options: { seconds?: number; runId?: string; linesTotal?: number; isCpuAware?: boolean } = {}): string {
 	const budget = options.seconds ? `the ${options.seconds}s silence watchdog` : "the silence watchdog";
 	// "No output at all … a hang" is only true of a run that printed nothing. After
 	// `compiling 2/3` and then silence, it may be a hang or a step that works quietly.
-	const what =
-		options.linesTotal === undefined || options.linesTotal === 0
+	const spell = options.seconds ? `${options.seconds}s` : "that long";
+	const what = options.isCpuAware
+		? // This build's watchdog reads the process group's CPU time too: silence alone does not fire it.
+			`killed it after ${spell} with no ${options.linesTotal ? "new output" : "output at all"} and no CPU use${options.linesTotal ? " (what is above came before)" : ""}: it was waiting, not working. A hang, not slow work.`
+		: options.linesTotal === undefined || options.linesTotal === 0
 			? "killed it for producing no output at all. This was a hang, not slow work."
 			: `killed it after ${options.seconds ? `${options.seconds}s` : "that long"} with no new output (what is above came before). A hang, or a step that works silently for longer than that: give it a longer \`timeout\` only if the last line says it was still working.`;
 	const lines = [
@@ -339,7 +342,7 @@ export function describeCancellation(runId?: string): string {
  * Read off the run's own header line and nowhere else — a command that prints
  * `timed_out=true` in its output has not timed out.
  */
-export function outcomeNotice(text: string, seconds?: number, idleSeconds?: number): string | undefined {
+export function outcomeNotice(text: string, seconds?: number, idleSeconds?: number, options: { isCpuAware?: boolean } = {}): string | undefined {
 	const header = parseHeader(text);
 	if (!header) return undefined;
 	if (header.timedOut) {
@@ -353,7 +356,7 @@ export function outcomeNotice(text: string, seconds?: number, idleSeconds?: numb
 		// The hang signature: no output at all until the silence watchdog fired. Same
 		// budget honesty as the deadline notice, against the idle number.
 		const budget = parseBudgetFromDuration(text, idleSeconds);
-		return describeIdle({ seconds: budget, runId: header.runId, linesTotal: header.linesTotal });
+		return describeIdle({ seconds: budget, runId: header.runId, linesTotal: header.linesTotal, isCpuAware: options.isCpuAware });
 	}
 	if (header.cancelled) return describeCancellation(header.runId);
 	// No deadline, no silence, no request — and still no status: the shell was ended by a

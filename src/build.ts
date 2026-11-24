@@ -55,6 +55,8 @@ export interface BuildProbe {
 	features: string[];
 	stampNs: boolean;
 	idleTimeout: boolean;
+	/** The silence watchdog reads CPU use as well as output, so it cannot mistake work for a hang. */
+	idleCpu: boolean;
 	logQuery: boolean;
 	/** False when a pseudo-terminal was wanted and refused: commands run on plain pipes. */
 	pty: boolean;
@@ -100,7 +102,7 @@ export async function probeBuild(options: { binDir: string; wantPty: boolean; si
 	const features = Array.isArray(caps.json?.features) ? caps.json.features.filter((item): item is string => typeof item === "string") : [];
 	const stampNs = features.includes("stamp-ns");
 	const idleTimeout = features.includes("idle-timeout");
-	const base = { features, stampNs, idleTimeout, logQuery: features.includes("log-query") };
+	const base = { features, stampNs, idleTimeout, idleCpu: features.includes("idle-cpu"), logQuery: features.includes("log-query") };
 
 	const attempt = async (pty: boolean) => {
 		const result = await runApplet({
