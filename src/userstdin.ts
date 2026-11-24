@@ -44,7 +44,7 @@
  * `exec` that ties them to pi's backend.
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -204,6 +204,13 @@ export function followRun(root: string | (() => string | undefined), onData: (da
 				}
 				if (!runDir) return;
 			}
+			// The stream written to longest ago is read first. The two captures are separate
+			// files, so within one poll that is all there is to say which came first — and it
+			// matters for the commonest pair: a warning on stderr, then a prompt on stdout with
+			// no newline. Read stdout-first, the screen showed `Proceed? [y/N] warning: …` and
+			// the last byte seen was the warning's newline, so the call did not look like one
+			// waiting at a prompt. Equal times (a coarse filesystem clock) keep stdout first.
+			const order: { stream: (typeof streams)[number]; writtenAt: bigint }[] = [];
 			for (const stream of streams) {
 				if (stream.fd === undefined) {
 					try {
@@ -212,6 +219,17 @@ export function followRun(root: string | (() => string | undefined), onData: (da
 						continue;
 					}
 				}
+				let writtenAt = 0n;
+				try {
+					writtenAt = fstatSync(stream.fd, { bigint: true }).mtimeNs;
+				} catch {
+					// Unreadable times leave the old order.
+				}
+				order.push({ stream, writtenAt });
+			}
+			order.sort((a, b) => (a.writtenAt < b.writtenAt ? -1 : a.writtenAt > b.writtenAt ? 1 : 0));
+			for (const { stream } of order) {
+				if (stream.fd === undefined) continue;
 				for (;;) {
 					let read = 0;
 					try {

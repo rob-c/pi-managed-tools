@@ -112,7 +112,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.24.1 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.25.0 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**

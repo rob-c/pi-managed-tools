@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { liveEnabled, liveHandshake, LiveTail, startLiveFeed } from "../src/live.ts";
+import { followRun } from "../src/userstdin.ts";
 import { wrapCommand } from "../src/wrap.ts";
 
 let temp: string;
@@ -149,6 +150,32 @@ describe("the feed", () => {
 		appendFileSync(join(runDir, "stdout"), "after\n");
 		await wait(40);
 		assert.doesNotMatch(shown.at(-1) ?? "", /after/, "stopped means stopped");
+	});
+
+	test("two streams that grew between two reads are shown in the order they were written", () => {
+		// Seen in a real session: `echo warn >&2; printf 'Proceed? [y/N] '` drew
+		// "Proceed? [y/N] warn" while it ran, stdout always being read first.
+		const read = (name: string, stderrAt: number, stdoutAt: number) => {
+			const runDir = join(temp, name);
+			mkdirSync(runDir);
+			writeFileSync(join(runDir, "stdout"), "Proceed? [y/N] ");
+			writeFileSync(join(runDir, "stderr"), "warn\n");
+			utimesSync(join(runDir, "stderr"), stderrAt, stderrAt);
+			utimesSync(join(runDir, "stdout"), stdoutAt, stdoutAt);
+			const seen: string[] = [];
+			const follower = followRun(() => runDir, (data, stream) => seen.push(`${stream}:${data.toString()}`));
+			follower.poll();
+			const midLine = follower.isMidLine();
+			follower.close();
+			return { seen, midLine };
+		};
+		const warnedFirst = read("R5", 1_700_000_000, 1_700_000_000.5);
+		assert.deepEqual(warnedFirst.seen, ["stderr:warn\n", "stdout:Proceed? [y/N] "]);
+		assert.equal(warnedFirst.midLine, true, "the call is waiting at a prompt, and looks it");
+		const askedFirst = read("R6", 1_700_000_000.5, 1_700_000_000);
+		assert.deepEqual(askedFirst.seen, ["stdout:Proceed? [y/N] ", "stderr:warn\n"]);
+		// A clock too coarse to tell them apart: stdout first, as it always was.
+		assert.deepEqual(read("R7", 1_700_000_000, 1_700_000_000).seen, ["stdout:Proceed? [y/N] ", "stderr:warn\n"]);
 	});
 
 	test("a view that throws stops the feed, not the command", async () => {

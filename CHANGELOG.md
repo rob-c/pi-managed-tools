@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.25.0]
 
 **The token bill, `rg`'s pty behaviour, and a guard that stops arguing with searches.**
 
