@@ -36,6 +36,8 @@
  */
 
 const FULL_OR_DITTO = /^\[(?:\s*\d+\.\d{1,9}|=) (out|err)\] /;
+/** The minimal form's tag, with or without a burst marker in front: `[out] x`, `[+0.5s] [err] x`. */
+const MINIMAL_TAG = /^(?:\[\+?\d+\.\d{3}s\] )?\[(out|err)\] /;
 
 /** How an aged result's marker begins; it stands where `--- timeline ---` stood. */
 export const AGED_MARKER = "--- output, offsets aged out";
@@ -62,7 +64,7 @@ export function ageTimeline(text: string): string | undefined {
 			isChanged = true;
 			return agedMarker(runId);
 		}
-		const match = FULL_OR_DITTO.exec(line);
+		const match = MINIMAL_TAG.exec(line) ?? FULL_OR_DITTO.exec(line);
 		if (!match) return line;
 		isChanged = true;
 		const own = line.slice(match[0].length);

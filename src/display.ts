@@ -51,11 +51,18 @@ const WRAPPER_LINE = new RegExp(
  * `[00000.005868042 out] `), unpadded (`[0.005868042 out] `, `[1.225 out] `, 0.6.1 on),
  * and `[= out] ` for a line at the same offset as the one above (compactStamps).
  */
-const TIMELINE_PREFIX = /^\[(?:\s*\d+\.\d{1,9}|=) (?:out|err)\] /;
+const TIMELINE_PREFIX = /^(?:\[\+?\d+\.\d{3}s\] )?\[(?:\s*\d+\.\d{1,9}|=) (?:out|err)\] /;
+/** The minimal form: `[0.012s] [out] line`, `[+0.512s] [err] line`, `[out] line`. */
+const MINIMAL_PREFIX = /^(?:\[\+?\d+\.\d{3}s\] )?\[(?:out|err)\] /;
 
 /** Whether this text carries a timeline at all, so callers can skip the work. */
 export function hasTimeline(text: string): boolean {
-	return TIMELINE_PREFIX.test(text) || /^timeline_lines=/m.test(text) || /^--- timeline ---$/m.test(text);
+	return (
+		TIMELINE_PREFIX.test(text) ||
+		MINIMAL_PREFIX.test(text) ||
+		/^timeline_lines=/m.test(text) ||
+		/^--- timeline ---$/m.test(text)
+	);
 }
 
 /**
@@ -69,7 +76,8 @@ export function stripTimeline(text: string): string {
 	const kept: string[] = [];
 	for (const line of text.split("\n")) {
 		if (WRAPPER_LINE.test(line)) continue;
-		kept.push(line.replace(TIMELINE_PREFIX, ""));
+		// Both forms, longest first: a minimal line may also carry a burst marker.
+		kept.push(line.replace(MINIMAL_PREFIX, "").replace(TIMELINE_PREFIX, ""));
 	}
 	// A wrapper whose command printed nothing still has to read as "no output", not as
 	// a blank row that looks like a rendering bug.

@@ -78,6 +78,37 @@ export function detectTailMerge(command: string): MergeHit | undefined {
 	return undefined;
 }
 
+/**
+ * A merge used to *look* at output rather than to read it as a view.
+ *
+ * The guard exists to stop a command whose only output is a merged, untagged stream. When
+ * the model is searching — two or more merges, or a merge whose output is then piped or
+ * redirected into something else — the merged stream is consumed inside the call and never
+ * becomes the view, so the [err] tag was never going to be read. Three measured false
+ * positives, all of this shape: `make 2>&1 | tee build.log`,
+ * `pytest -q 2>&1 | grep -E "passed|failed"`, `state=$(git status 2>&1)`.
+ */
+export function isSearchPipeline(command: string): boolean {
+	// Two or more merges: the model is uniting several streams to grep through them.
+	const merges = command.match(/2>\s*&1|\|&|&>>?/g) ?? [];
+	if (merges.length >= 2) return true;
+	// A capture: the merged text goes into a variable or a substitution, not to the view.
+	if (/\$\(|`|<\(/.test(command)) return true;
+	// The merged stream never becomes the view: it is piped into another stage (tee, grep,
+	// head, tail) or written somewhere by a redirect. Removing the merge tokens first is
+	// what keeps the ">" inside `2>&1` from counting as a redirect.
+	const tail = command.trimEnd().split("\n").pop() ?? "";
+	const afterMerge = tail.replace(/2>\s*&1|\|&|&>>?/g, " ");
+	return /[|>]/.test(afterMerge);
+}
+
+/** One decision for both call paths: refuse, or leave the command alone. */
+export function guardVerdict(command: string): MergeHit | undefined {
+	if (hasOverride(command)) return undefined;
+	if (isSearchPipeline(command)) return undefined;
+	return detectTailMerge(command);
+}
+
 /** The model's explicit declaration that a merge is intentional. */
 export function hasOverride(command: string): boolean {
 	return /(?:^|\s)#\s*pitime-safe\b/.test(maskQuotes(stripHeredocs(command)));

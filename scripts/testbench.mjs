@@ -106,6 +106,9 @@ async function boot(agentDir, workDir) {
 		thinkingLevel: undefined,
 		sessionManager: { getSessionId: () => "testbench-session", getSessionFile: () => undefined },
 	};
+	// Format-sensitive scenarios assert exact timeline shapes: run them on the sparse form
+	// (a full stamp per line). The `dense` scenario turns compaction back on.
+	process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS = "off";
 	await pi.handlers.session_start[0]({ reason: "startup" }, ctx);
 	return { pi, ctx };
 }
@@ -196,6 +199,8 @@ const SCENARIOS = {
 	// ---------------------------------------------------------------- buffering
 	async buffering(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
+		// This scenario is about compaction: it runs with it on.
+		process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS = "on";
 		// perl is block-buffered on a pipe and line-buffered on a tty, and has no
 		// environment switch — the pty is the only thing that changes its output timing.
 		const perl = `perl -e 'print "first\\n"; sleep 1.1; print "second\\n"'`;
@@ -210,7 +215,9 @@ const SCENARIOS = {
 		const sameStamps = [...piped.text.matchAll(/\[\s*(\d+)\.(\d{6}|\d{9}) out\] (first|second)/g)].map((m) => Number(m[1]) + Number(m[2]) / (m[2].length === 9 ? 1e9 : 1e6));
 		check.ok("pty off restores block buffering", sameStamps.length === 2 && Math.abs(sameStamps[1] - sameStamps[0]) < 0.2, JSON.stringify(sameStamps));
 		// And the model's copy says so in its own way: one offset, printed once.
-		check.match("a burst flushed at exit shares one printed offset", piped.modelText, /out\] first\n\[= out\] second/);
+		// One offset for the burst, however it is spelled: `[= out]` in the sparse form,
+		// `[out]` twice in the minimal form (which drops the number entirely).
+		check.match("a burst flushed at exit shares one printed offset", piped.modelText, /out\] first\n(?:\[= out\]|\[out\]) second/);
 		check.noMatch("pty off emits no --pty flag", piped.wrapped, /--pty/);
 	},
 
@@ -406,6 +413,29 @@ const SCENARIOS = {
 		}
 	},
 
+	// ---------------------------------------------------------------- dense output
+	async "dense"(agentDir, workDir, check) {
+		process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS = "on";
+		const { pi, ctx } = await boot(agentDir, workDir);
+		process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS = "on";
+		const run = await bash(pi, ctx, "seq 1 200");
+		const body = run.modelText;
+		check.ok("the result is much smaller than a stamp per line", body.length < 2600, `${body.length} bytes`);
+		check.match("the burst is dated once", body, /\[\d+\.\d{3}s\] \[out\] 1\b/);
+		check.match("every line keeps its stream tag", body, /^\[out\] 200$/m);
+		check.ok("no repeated-offset marker in the dense form", !/\[= out\]/.test(body), body.slice(0, 120));
+		const mixed = await bash(pi, ctx, "echo one; echo warn >&2");
+		check.match("stderr is tagged", mixed.modelText, /\[err\] warn/);
+		const gapped = await bash(pi, ctx, "echo start; sleep 0.7; echo end");
+		check.match("a half-second gap is marked", gapped.modelText, /\[\+0\.\d{3}s\] \[out\] end/);
+		// Lines long enough that the stamp is not the dominant cost keep their own offsets.
+		const wide = await bash(pi, ctx, 'for i in 1 2 3 4 5; do echo "0123456789012345678901234567890123456789 $i"; sleep 0.05; done');
+		check.ok("long lines keep their per-line stamps", /\[\d+\.\d{9} out\] 0123456789/.test(wide.modelText), wide.modelText.slice(0, 160));
+		// A one-character-per-line loop is amplified 6x by stamps, so it is minimised.
+		const narrow = await bash(pi, ctx, "for i in 1 2 3 4 5; do echo $i; sleep 0.05; done");
+		check.ok("one-character lines are minimised", /\[out\] 1\b/.test(narrow.modelText), narrow.modelText.slice(0, 160));
+	},
+
 	// ---------------------------------------------------------------- guard
 	async "guard"(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
@@ -416,7 +446,11 @@ const SCENARIOS = {
 		};
 
 		// The tail reflex is refused before running, with the rewrite and the marker named.
-		const blocked = callHook("make -j8 2>&1 | tail -5");
+		// The bare reflex: the merged stream IS the view, so its tags are lost. A merge the
+		// model then pipes or redirects is looking at output, not reading it as a view.
+		const blocked = callHook("make -j8 2>&1");
+		const piped = callHook("make -j8 2>&1 | tail -5");
+		check.ok("a merge that is piped onward is left alone", piped.verdict?.block !== true, JSON.stringify(piped.verdict ?? "allowed"));
 		// A discard of both streams merges nothing into the view, and is let through with a note.
 		const discard = callHook("echo hi >/dev/null 2>&1");
 		check.ok("a discard of both streams is not refused", discard.verdict?.block !== true, JSON.stringify(discard.verdict ?? "passed").slice(0, 120));
@@ -861,6 +895,7 @@ const SCENARIOS = {
 	// against a real run, so a busybox release cannot quietly falsify the prompt again.
 	async hardening(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
+		process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS = "on";
 		const { stampShape } = await import(new URL("../src/build.ts", import.meta.url).href);
 
 		// The binary was asked what it is, by running it.
@@ -883,15 +918,19 @@ const SCENARIOS = {
 		// An offset is printed once per burst; the stream tag stays on every line.
 		// (Whether `three` shares the offset too is the machine's business: it often arrives
 		// a few microseconds later, and then it rightly keeps its own stamp.)
-		check.match("a line at the same offset carries [= out]", plain.modelText, /\] one\n\[= out\] two\n\[[^\]]* out\] three/);
-		check.match("stderr keeps its tag", plain.modelText, /\[[^\]]* err\] warn/);
+		check.match(
+			"a line at the same offset carries [= out] (or none, when minimised)",
+			plain.modelText,
+			/\] one\n(?:\[= out\]|\[out\]) (?:two|three)/,
+		);
+		check.match("stderr keeps its tag", plain.modelText, /\[(?:[^\]]* err|err)\] warn/);
 		check.eq("the human still sees the command's own lines", plain.rendered, "one\ntwo\nthree\nwarn");
 		check.ok("the header travels as data too", plain.patched?.details?.piTime?.exit_code === 0 && /^R\d+$/.test(plain.patched?.details?.piTime?.run ?? ""), JSON.stringify(plain.patched?.details?.piTime ?? null));
 
 		// `busybox sh -c` is the model's own script: wrapped, with a deadline.
 		const inner = await bash(pi, ctx, "busybox sh -c 'echo inner; echo inner-err >&2'");
 		check.match("busybox sh -c is wrapped like any command", inner.wrapped, /run --timestamps .* --timeout 120 .*busybox sh -c/);
-		check.match("and comes back as a timeline", inner.modelText, /^run=R\d+ exit_code=0[\s\S]*\] inner\n[\s\S]* err\] inner-err/);
+		check.match("and comes back as a timeline", inner.modelText, /^run=R\d+ exit_code=0[\s\S]*inner\n[\s\S]*(?:\[err\]| err\]) inner-err/);
 		const direct = await bash(pi, ctx, "busybox log --help");
 		check.ok("a direct capture applet is still left alone", !/busybox' run --timestamps/.test(direct.wrapped), direct.wrapped.slice(0, 80));
 		check.noMatch("and is not called an escape it did not use", direct.modelText, /`command` prefix/);

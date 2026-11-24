@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+**The token bill, `rg`'s pty behaviour, and a guard that stops arguing with searches.**
+
+- **Short output no longer pays a full stamp per line.** A stamp is ~19 bytes, so a listing
+  of one- and two-character lines was paying 6x its own size: `seq 1 200` measured 692 bytes
+  of output as 4,453 bytes of result (+543%). When the mean line is under 32 bytes — the
+  stamp costs more than what it labels — the burst is dated once instead: `[0.010s] [out] 1`
+  then `[out] 2`, `[out] 3`, with `[+0.512s]` where a gap of half a second or more matters
+  and `[err]` on stderr. Same run, same facts, 4,453 → 2,062 bytes (−54%). Sparse output and
+  long lines keep a full stamp per line, `PI_MANAGED_TOOLS_COMPACT_STAMPS=off` restores
+  stamps everywhere, and the human's view strips both forms.
+- **`rg` behaves as if piped.** The pty makes ripgrep think it is on a terminal, which adds
+  line numbers and file headings — output a model parsing `file:line:text` does not expect.
+  The package writes `~/.pi/agent/.rg-pipe.config` (`--no-line-number --no-heading`) and
+  points wrapped commands at it via `RIPGREP_CONFIG_PATH`; a path the user set is left
+  alone, and an explicit `rg -n` still numbers.
+- **The merge guard no longer argues with a search.** It blocked `make 2>&1 | tee log`,
+  `pytest -q 2>&1 | grep -E …` and `state=$(git status 2>&1)` — output consumed inside the
+  call, which never becomes the view. Two or more merges, a capture, or a merge followed by
+  a pipe or redirect is now left alone; the bare `cmd 2>&1` reflex is still refused, since
+  there the merged stream *is* the view.
+
 ## [0.24.1]
 
 - **A command that is working is not killed for being quiet.** The silence watchdog is

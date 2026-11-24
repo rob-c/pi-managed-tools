@@ -49,7 +49,7 @@ import { registerTimelineBash } from "./bashtool.ts";
 import { type BuildProbe, DEFAULT_STAMP, exampleStamp, probeBuild } from "./build.ts";
 import { ageOutMessages, type ContextMessage, swapUserBash, type UserView } from "./context.ts";
 import { registerJobTool, stopAllJobs } from "./jobs.ts";
-import { blockReason, detectEndless, detectTailMerge, endlessReason, guardEnabled, hasOverride, type RunFacts, resultNotes } from "./guard.ts";
+import { blockReason, detectEndless, endlessReason, guardEnabled, guardVerdict, type RunFacts, resultNotes } from "./guard.ts";
 import {
 	APPLET_DIRNAME,
 	compareVersions,
@@ -71,7 +71,7 @@ import {
 	type ToolReport,
 	updateTools,
 } from "./tools.ts";
-import { compactStamps, outcomeNotice, parseDurationMs, parseHeader, parseTimeline, summarizeTiming, truncationHint } from "./timing.ts";
+import { compactStamps, minimalStamps, outcomeNotice, parseDurationMs, parseHeader, parseTimeline, summarizeTiming, truncationHint } from "./timing.ts";
 import { interactiveExec, type LiveTarget } from "./userstdin.ts";
 import {
 	CWD_FILE,
@@ -126,7 +126,9 @@ function envGuidelines(): string[] {
 	// The example is cut from a line this build really printed (the session-start probe),
 	// so the prompt cannot quote a shape the results do not have.
 	const shape = build?.stamp ?? DEFAULT_STAMP;
-	const ditto = compactStampsEnabled() ? ' A line that arrived at the same offset as the one above carries "[= out]" instead of the digits again.' : "";
+	const ditto = compactStampsEnabled()
+		? ' A line at the same offset as the one above carries "[= out]", and output that arrives in one burst is dated once ("[0.012s]") with stderr marked "err| " — fewer bytes, same facts.'
+		: "";
 	return [
 		"Invoke the packaged binaries by bare name (rg, fd, bat, jq, scc, busybox); never an absolute path such as /usr/bin/jq or /opt/homebrew/bin/gh.",
 		"Wrap multi-step shell logic as busybox sh -c '...' — loops, pipelines, several statements — and use plain bash only for arrays, ${v^^} or mapfile.",
@@ -208,6 +210,37 @@ function piShell(): string {
  * process inherits. It is only referenced when the write succeeded: a RUBYOPT pointing
  * at a missing file would break every ruby command in the session.
  */
+/**
+ * Make `rg` behave as it does on a pipe, even though the pty makes it believe otherwise.
+ *
+ * A pty is what makes the timeline honest (line buffering), and it also flips every
+ * `isatty()` check: `rg` then prints line numbers and file headings, so the same command
+ * returns different text than it would with a pipe — a format change a model parsing the
+ * output does not expect. ripgrep reads its defaults from `RIPGREP_CONFIG_PATH`, so the
+ * package writes a config with `--no-line-number --no-heading` and points every wrapped
+ * command at it. A config the user already set is left alone: their ripgrep, their rules.
+ */
+const RG_CONFIG_NAME = ".rg-pipe.config";
+export const RG_CONFIG_BODY = "--no-line-number\n--no-heading\n";
+
+function withRgConfig(extra: Array<[string, string]> | undefined): Array<[string, string]> | undefined {
+	const config = ensureRgConfig();
+	if (!config) return extra;
+	return [...(extra ?? []).filter(([name]) => name !== "RIPGREP_CONFIG_PATH"), ["RIPGREP_CONFIG_PATH", config]];
+}
+
+function ensureRgConfig(): string | undefined {
+	if ((process.env.RIPGREP_CONFIG_PATH ?? "").trim()) return undefined;
+	const path = join(getAgentDir(), RG_CONFIG_NAME);
+	try {
+		// Rewritten every start: the file is a package detail, not a user file.
+		writeFileSync(path, RG_CONFIG_BODY);
+		return path;
+	} catch {
+		return undefined;
+	}
+}
+
 function ensureRubyPrelude(): string | undefined {
 	const path = join(getAgentDir(), RUBY_PRELUDE_NAME);
 	// RUBYOPT is split on whitespace: a path with a space in it would be read as two
@@ -287,7 +320,7 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 		shell: piShell(),
 		verbosity: wrap.verbosity,
 		pty: wrap.pty,
-		extraEnv: wrap.extraEnv,
+		extraEnv: withRgConfig(wrap.extraEnv),
 		...streamOptions(wrap),
 		timeoutSeconds: budget,
 		// The silence watchdog rides with any deadline: idle=true is the hang signature.
@@ -508,7 +541,7 @@ function environmentSection(): string {
 			? ` Every bash command runs inside a timestamped capture (\`busybox run --timestamps\`, ${describeVerbosity(wrap.verbosity)}),`
 				+ ` so each line comes back as "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" (seconds since the command started) in true arrival order:`
 				+ " read the offsets to tell a warning printed before a failure from one printed in a block at the end,"
-				+ ` and a burst sharing one offset is a writer that flushed at once.${compactStampsEnabled() ? ' Within such a burst the offset is printed once: "[= out]" means "the same offset as the line above".' : ""}${terminal}${buffering}`
+				+ ` and a burst sharing one offset is a writer that flushed at once.${compactStampsEnabled() ? ' Dense output is dated once ("[0.012s]", "+0.512s" for a gap of half a second or more) and its stderr lines carry "err| "; a sparse timeline stamps every line, with "[= out]" where the offset repeats.' : ""}${terminal}${buffering}`
 				+ " A result opens with what happened only when that is not the command's own exit (`TIMEOUT`, `IDLE`, `CANCELLED`, `KILLED`); a view marked `truncated=true` shows the head and the tail, and the line after it names the omitted range and how to read it."
 				+ " What runs inside a command sees exact bytes already (a pipe, a redirect, a checksum); only the result you read carries the offsets."
 			: "";
@@ -804,8 +837,10 @@ export default function (pi: ExtensionAPI) {
 		// to rewrite. Only the tail is checked (last two lines, ~24 chars each): a merge
 		// deep inside a script the model authored is left alone, and the honest tail
 		// case can declare itself with `# pitime-safe`.
-		if (guardEnabled() && !hasOverride(event.input.command)) {
-			const merge = detectTailMerge(event.input.command);
+		if (guardEnabled()) {
+			// `guardVerdict` folds in the search-pipeline exemptions: a merge the model then
+			// pipes or redirects is looking at output, not reading it as a view.
+			const merge = guardVerdict(event.input.command);
 			if (merge) return { block: true, reason: blockReason(merge) };
 			// The other thing that cannot work here: a command that only ends when somebody
 			// presses a key. It would sit until the deadline and come back as a TIMEOUT.
@@ -904,7 +939,10 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 
-		const body = header && compactStampsEnabled() ? compactStamps(text) : text;
+		// Dense output (a listing, a summary flushed at once) repeats one offset on every
+		// line: minimising there removes the prefix almost entirely instead of shortening it.
+		const minimal = header && compactStampsEnabled() ? minimalStamps(text) : { text, applied: false };
+		const body = minimal.applied ? minimal.text : header && compactStampsEnabled() ? compactStamps(text) : text;
 		if (before.length === 0 && extra.length === 0 && body === text && !header) return;
 		// What the header says, as data: a renderer or another extension need not parse text.
 		const piTime = header
@@ -984,7 +1022,7 @@ export default function (pi: ExtensionAPI) {
 				// timeline. Without a live target `run -q` is the only output there is.
 				passthrough: live === undefined,
 				stampNs: build ? build.stampNs : true,
-				extraEnv: wrap.extraEnv,
+				extraEnv: withRgConfig(wrap.extraEnv),
 				...streamOptions(wrap),
 				...(live ?? {}),
 			});

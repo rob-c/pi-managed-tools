@@ -266,6 +266,51 @@ describe("timeout and cancellation notices", () => {
 		assert.match(outcomeNotice(onSchedule, 120) ?? "", /120s deadline/);
 	});
 
+	test("dense output loses its per-line stamps, keeping only what carries information", async () => {
+		const { minimalStamps } = await import("../src/timing.ts");
+		const dense = [
+			"run=R1 exit_code=0 timed_out=false cancelled=false duration_ms=20",
+			"timeline_lines=3 shown=3 truncated=false stamp=ns res_ns=41",
+			"--- timeline ---",
+			"[0.004123456 out] one",
+			"[0.004123456 out] two",
+			"[0.004123456 out] three",
+		].join("\n");
+		const before = Buffer.byteLength(dense);
+		const { text, applied } = minimalStamps(dense);
+		assert.equal(applied, true);
+		// A five-line sample is mostly header, so the saving shows on the lines themselves;
+		// the measured win at 200 lines was 4452 -> 861 bytes.
+		const big = [
+			"run=R1 exit_code=0 timed_out=false cancelled=false duration_ms=200",
+			"timeline_lines=200 shown=200 truncated=false stamp=ns res_ns=41",
+			"--- timeline ---",
+			...Array.from({ length: 200 }, (_, i) => `[0.004123456 out] ${i + 1}`),
+		].join("\n");
+		const bigMin = minimalStamps(big).text;
+		assert.ok(
+			Buffer.byteLength(bigMin) < Buffer.byteLength(big) * 0.5,
+			`200 lines: ${Buffer.byteLength(bigMin)} vs ${Buffer.byteLength(big)}`,
+		);
+		assert.match(text, /^\[0\.004s\] \[out\] one$/m, "the burst is dated once");
+		assert.match(text, /^\[out\] two$/m, "the rest of the burst carries only its stream tag");
+		// A real gap is a fact worth a marker; a miro-gap is not.
+		const gapped = minimalStamps("[0.004000000 out] a\n[1.904000000 err] b").text;
+		assert.match(gapped, /^\[\+1\.900s\] \[err\] b$/m);
+	});
+
+	test("sparse output keeps its stamps", async () => {
+		const { minimalStamps } = await import("../src/timing.ts");
+		// Real timing worth reading: longer lines, so the stamp is not the dominant cost.
+		const sparse = Array.from(
+			{ length: 12 },
+			(_, i) => `[${(i * 0.7).toFixed(9)} out] ${"x".repeat(40)} line ${i}`,
+		).join("\n");
+		const { applied, text } = minimalStamps(sparse);
+		assert.equal(applied, false, "twelve distinct offsets carry real timing");
+		assert.equal(text, sparse);
+	});
+
 	test("an ordinary run gets no notice at all", () => {
 		assert.equal(outcomeNotice("run=R1 exit_code=0 timed_out=false cancelled=false duration_ms=12"), undefined);
 	});

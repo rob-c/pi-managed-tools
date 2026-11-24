@@ -87,6 +87,26 @@ describe("the tail-zone merge guard", () => {
 		assert.equal(detectTailMerge(command), undefined);
 	});
 
+	test("a search pipeline is left alone, the bare reflex is not", async () => {
+		const { guardVerdict } = await import("../src/guard.ts");
+		// The merged stream is consumed by another stage, written by a redirect, or captured:
+		// it never becomes the view, so the [err] tag was never going to be read.
+		for (const command of [
+			"make 2>&1 | tee build.log",
+			'pytest -q 2>&1 | grep -E "passed|failed"',
+			"state=$(git status 2>&1); echo done",
+			"node --version 2>&1 | head -1",
+			"server >srv.log 2>&1 &",
+			"rg TODO . >/dev/null 2>&1",
+			"a 2>&1 | b 2>&1 | c",
+		]) {
+			assert.equal(guardVerdict(command), undefined, `${command} should run`);
+		}
+		// The reflex the guard exists for: the merged stream is the whole view.
+		assert.equal(guardVerdict("cmd 2>&1")?.label, "2>&1");
+		assert.equal(guardVerdict("make -j8 2>&1")?.label, "2>&1");
+	});
+
 	test("the override marker declares a merge intentional", () => {
 		assert.ok(hasOverride(`cmd >log 2>&1 & ${OVERRIDE_MARKER}`));
 		assert.ok(hasOverride("cmd 2>&1 # pitime-safe"));

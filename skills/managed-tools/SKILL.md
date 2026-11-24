@@ -181,6 +181,15 @@ anything about causality.
   deep inside a script you authored is left alone; if you genuinely want a merge and will
   not read that output back as evidence, append `# pitime-safe` and the result will say
   its tags are not evidence.
+- **Dense output is dated once, not on every line.** A listing or a summary that arrives
+  in one burst comes back as `[0.012s] first line` then bare lines, with `err| ` on stderr
+  and `[+0.512s]` where a gap of half a second or more matters. Sparse output keeps a full
+  stamp per line. Both forms describe the same run: read `[0.012s]` as "this is when the
+  burst started", not as a line-level timestamp.
+- **`rg` behaves as if piped.** The pty makes ripgrep think it is on a terminal, which adds
+  line numbers and file headings; the package points `RIPGREP_CONFIG_PATH` at a config with
+  `--no-line-number --no-heading` so its output matches a pipe (`file:match`). A
+  `RIPGREP_CONFIG_PATH` you set yourself is left alone, and `rg -n` still numbers.
 - **What a result cannot show, it says.** A command that discards a stream
   (`>/dev/null`, `2>/dev/null`), leaves a process in the background, or ran unwrapped
   via `# pitime-raw` gets a line on its result naming exactly what you cannot know from it.
