@@ -1,8 +1,105 @@
 # pi-managed-tools
 
-Published as **`@rob-c/pi-managed-tools`** on npm — install with
-`pi install npm:@rob-c/pi-managed-tools`. The unscoped `pi-managed-tools` name
-was an earlier publish of the same code and is deprecated; do not use it.
+Published as **`@rob-c/pi-managed-tools`** on npm; [Install](#install) is four commands
+below. The unscoped `pi-managed-tools` name was an earlier publish of the same code and is
+deprecated; do not use it.
+
+## Install
+
+Requires pi, Node 22.19 or newer (`engines` in `package.json`), and macOS, Linux or
+Windows. There is nothing for npm to resolve: the plugin has no runtime dependencies, and
+its own weight — the managed binaries, `busybox` included — is downloaded from GitHub
+releases on the first session start, not by the install.
+
+### From npm
+
+```bash
+pi install npm:@rob-c/pi-managed-tools
+pi list                       # the package appears under "User packages"
+```
+
+Add `-l` (`--local`) to install it for one project instead, recorded in that project's
+`.pi/settings.json` — the way to pin a team to one tool set:
+
+```bash
+pi install npm:@rob-c/pi-managed-tools -l
+```
+
+Either way the extension is loaded by the **next** pi session; a running session is not
+retro-fitted.
+
+### From a checkout (development)
+
+A local path needs no publish step — nothing is copied, so the working tree *is* the
+installed version and an edit under `src/` is live in the next pi process:
+
+```bash
+git clone https://github.com/rob-c/pi-managed-tools
+cd pi-managed-tools && npm run typecheck && npm test   # no network
+pi install ./pi-managed-tools
+```
+
+`pi update --extensions` prints nothing for a local path by design: there is nothing to
+download, and `package.json` is the version that runs.
+
+### What the first session does
+
+On start the plugin resolves each project's latest release and downloads only what is
+missing into `<agent dir>/bin` — `~/.pi/agent/bin` on macOS and Linux,
+`%USERPROFILE%\.pi\agent\bin` on Windows — then records the versions in
+`<agent dir>/bin/.pi-managed-tools.json`. Later starts re-check at most once every 12 hours
+(`PI_MANAGED_TOOLS_INTERVAL_HOURS`) and make no network request when there is nothing to do.
+`busybox` is fetched the same way; without it the timeline wrapper turns itself off rather
+than failing, so a failed download degrades instead of breaking `bash`.
+
+### Check that it is working
+
+```text
+/managed-tools                       # versions, path, and any damaged binary
+/managed-tools update                # run the check now
+/managed-tools reinstall             # replace every managed binary that cannot run
+/managed-tools reinstall bat         # force one tool to be re-downloaded
+```
+
+The model can do the same through the `managed_tools` tool (`action: "status"`, optionally
+`check_latest: false` to stay offline; `action: "update"`; `action: "reinstall"` with an
+optional `tool`).
+
+A working install also shows up in the system prompt of every session: "Commands run under
+pi's own shell, with …/.pi/agent/bin first on PATH". If that sentence is absent, the
+extension did not load — check `pi list` and the pi version rather than the binaries.
+
+### Upgrading
+
+```bash
+pi update --extension npm:@rob-c/pi-managed-tools   # this package only
+pi update --extensions                              # every installed package
+```
+
+That moves the extension code. The binaries update themselves at session start, and
+`/managed-tools update` forces that check.
+
+### Uninstalling
+
+```bash
+pi remove npm:@rob-c/pi-managed-tools               # add -l if it was installed locally
+```
+
+The downloaded binaries are left in `<agent dir>/bin`: they sit first on pi's `PATH` and
+other packages may use them. Delete the ones you do not want by hand; keeping `busybox` is
+what keeps the timeline working.
+
+### If something goes wrong
+
+| Symptom | Cause and fix |
+|---|---|
+| `pi install` refuses the Node version | Node older than 22.19; upgrade Node |
+| no `/managed-tools` command | the extension did not load — `pi list` should show it, then restart pi |
+| nothing downloaded on the first start | `PI_MANAGED_TOOLS=off` or `PI_OFFLINE=1`; `/managed-tools update` runs it anyway |
+| a managed binary will not run | `/managed-tools reinstall` — see [Repairing a damaged binary](#repairing-a-damaged-binary) |
+| `bash` output arrives without a timeline | `PI_MANAGED_TOOLS_WRAP=off`, or `busybox` is missing or failed its self-test — `/managed-tools` names which |
+
+## Why this package exists
 
 Pi ships no `fd` and no `rg` binary. It downloads exactly two static binaries on
 demand, into the directory it searches first, and uses them for two built-in
@@ -318,15 +415,22 @@ and `RUBYOPT=-r<agent dir>/pi-unbuffer.rb` for Ruby's `$stdout.sync`. Where no s
 exists — Go's `bufio.Writer`, Java's `System.out` — the timeline shows the flush: every
 line of a burst carries the same offset.
 
-Two escapes: `PI_MANAGED_TOOLS_WRAP=off` for the session, and `command <cmd>` for one
-call (accepted at the start of the command or of any `&&`/`;` segment), which runs it
-unwrapped for byte-exact output.
+While a command runs you see its output as it arrives: `run` itself prints only at exit,
+so the running view is read from the capture it writes (both streams, unterminated prompts
+included) and drawn in the tool call; the model is sent only the final result.
+
+Two escapes: `PI_MANAGED_TOOLS_WRAP=off` for the session, and `# pitime-raw` at the end
+of one command, which runs that call unwrapped. Neither is needed for exact bytes: a
+pipe, a redirect or a checksum inside a command sees the real bytes already, and only the
+result read back carries the offsets. (`command <cmd>` was the per-call escape through
+0.23.0. It is the shell's builtin, models write it to bypass an alias, and a third of one
+measured session's calls lost their timeline to it; it now runs wrapped like anything else.)
 
 The human's own `!` commands go through the wrapper too (pi's `user_bash` hook hands the
 local backend a wrapped command): the split pseudo-terminal and the unbuffered
 environment, with the command's own bytes shown and nothing else — no timeline, because
 the reader is a person in the TUI. No deadline is applied (a `!` command belongs to its
-owner, Ctrl-C included), the `command` escape falls through to pi's plain path, and
+owner, Ctrl-C included), the `# pitime-raw` escape falls through to pi's plain path, and
 `PI_MANAGED_TOOLS_USER_WRAP=off` turns it off.
 
 **You can answer a `!` command.** pi starts every command with its stdin closed, so a
@@ -563,27 +667,7 @@ or extraction never leaves a partial binary where pi expects a working one. On
 POSIX the final rename replaces the old inode atomically, so a running pi keeps
 working.
 
-## Install
-
-```bash
-pi install npm:@rob-c/pi-managed-tools
-pi list                      # shows the package
-```
-
-Then in a session:
-
-```text
-/managed-tools                       # status: versions, path, and any damaged binary
-/managed-tools update                # download the latest releases now
-/managed-tools reinstall             # replace every managed binary that cannot run
-/managed-tools reinstall bat         # force one tool to be re-downloaded
-```
-
-The model can do the same through the `managed_tools` tool (`action: "status"`,
-optionally `check_latest: false` to stay offline; `action: "update"`; or
-`action: "reinstall"` with an optional `tool`).
-
-### Repairing a damaged binary
+## Repairing a damaged binary
 
 A managed binary can be broken without looking broken: truncated by a killed
 download, left behind by a disk error, or copied from another architecture. A
@@ -676,6 +760,7 @@ linux-arm64 musl asset.
 | `PI_MANAGED_TOOLS_GUARD` | on | `off` disables both refusals: a stream merge at a command's tail, and a command that cannot end |
 | `PI_MANAGED_TOOLS_COMPACT_STAMPS` | on | `off` prints the full offset on every line instead of `[= out]` within a burst |
 | `PI_MANAGED_TOOLS_AGE_OUT` | on | `off` keeps the offsets of results older than the latest compaction |
+| `PI_MANAGED_TOOLS_LIVE` | on | `off` leaves a running `bash` or `busybox_run` call blank until the command ends |
 | `PI_MANAGED_TOOLS_USER_STDIN` | on | `off` runs `!` commands as before: stdin empty, output at exit |
 | `PI_MANAGED_TOOLS_STDIN_TIMEOUT` | `300` | Seconds a `!` command may wait for you to answer before it is stopped; `0` waits for ever |
 | `PI_MANAGED_TOOLS_APPLETS` | `core` | BusyBox applet names to link into `<agent dir>/busybox-applets`: `core` (curated), `all` (every applet except the never-list), `off` (none) |
@@ -690,7 +775,7 @@ under a `managedTools` block — an exported variable still wins for one run:
 ```
 
 The keys are `wrap`, `verbosity`, `pty`, `timeout`, `idle`, `guard`, `unbuffer`, `preload`,
-`extraEnv`, `userWrap`, `userStdin`, `stdinTimeout`, `compactStamps`, `ageOut` and `rewrite`.
+`extraEnv`, `userWrap`, `userStdin`, `stdinTimeout`, `compactStamps`, `ageOut`, `live` and `rewrite`.
 A `/managed-tools verbosity` or `pty` switch is recorded in the session, so a resumed
 session keeps it.
 
