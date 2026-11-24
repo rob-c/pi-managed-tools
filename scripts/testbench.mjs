@@ -112,7 +112,7 @@ async function bash(pi, ctx, command, extra = {}, options = {}) {
 	}
 	let result;
 	try {
-		result = await pi.tools.bash.execute(event.toolCallId, { ...event.input }, options.signal, undefined, ctx);
+		result = await pi.tools.bash.execute(event.toolCallId, { ...event.input }, options.signal, options.onUpdate, ctx);
 	} catch (error) {
 		// pi turns a thrown tool error (an abort, its own timeout) into an error result.
 		result = { content: [{ type: "text", text: String(error?.message ?? error) }], details: undefined, isError: true };
@@ -759,6 +759,71 @@ const SCENARIOS = {
 		}
 		check.eq("a zip asset installs despite the applet shadow", failure, "");
 		check.ok("the extracted binary is in place", existsSync(join(binDir, "ast-grep")), readdirSync(binDir).join(","));
+	},
+
+	// ---------------------------------------------------------------- live
+	// What a person watching sees while a command is still running. `run` prints its view
+	// at exit, so every assertion here is about a partial update that arrived *before* that.
+	async live(agentDir, workDir, check) {
+		const { pi, ctx } = await boot(agentDir, workDir);
+		const watch = () => {
+			const startedAt = Date.now();
+			const updates = [];
+			return { updates, onUpdate: (partial) => updates.push([Date.now() - startedAt, partial.content.map((part) => part.text ?? "").join("")]) };
+		};
+		const script = "echo one; echo warn >&2; sleep 1.2; printf 'Proceed? [y/N] '; sleep 1.2; echo two";
+
+		// bash, through the timeline wrapper.
+		const seen = watch();
+		const startedAt = Date.now();
+		const run = await bash(pi, ctx, script, {}, { onUpdate: seen.onUpdate });
+		const took = Date.now() - startedAt;
+		check.ok("bash: the call opens the way pi's own runner opens it, with an empty update", seen.updates[0]?.[1] === "" && seen.updates[0][0] < 200, JSON.stringify(seen.updates[0]));
+		const first = seen.updates.find(([, shown]) => shown !== "") ?? [Infinity, ""];
+		check.ok("bash: the first line is on screen while the command still runs", first[0] < 900 && /one/.test(first[1]) && took > 2000, "first update at " + first[0] + "ms of " + took + "ms: " + JSON.stringify(first[1]));
+		check.ok("bash: stderr is shown too", seen.updates.some(([at, shown]) => at < 900 && /warn/.test(shown)), JSON.stringify(seen.updates.slice(0, 3)));
+		const prompt = seen.updates.find(([, shown]) => /Proceed\? \[y\/N\] $/.test(shown));
+		check.ok("bash: a prompt with no newline is shown as soon as it is printed", prompt !== undefined && prompt[0] < 2000, JSON.stringify(seen.updates.map(([at]) => at)));
+		check.ok("bash: the live view is the command's own text, not the timeline", seen.updates.every(([, shown]) => !/run=R\d+|--- timeline ---|\] one/.test(shown)), JSON.stringify(seen.updates.at(-1)));
+		check.match("bash: the model still gets the timeline", run.modelText, /^run=R\d+ exit_code=0 [\s\S]*out\] one\n[\s\S]*err\] warn\n[\s\S]*out\] Proceed\? \[y\/N\] two/);
+		check.noMatch("bash: and nothing of the live plumbing", run.modelText, /pi-time-live|BUSYBOX_RUN_DIR/);
+		check.match("bash: the run folder is found through the guest", run.wrapped, /printf .{1,12}%s\\n.{1,12} "\$BUSYBOX_RUN_DIR" >.{1,8}[^ ]*pi-time-live-[^ ]*; \} 2>\/dev\/null; /);
+		const leftover = readdirSync(tmpdir()).filter((name) => name.startsWith("pi-time-live-"));
+		check.ok("bash: the handshake file is gone afterwards", leftover.length === 0, leftover.join(" "));
+
+		// A redrawn progress line: only its last drawing is on screen.
+		const bar = watch();
+		await bash(pi, ctx, String.raw`printf '10%%\r'; sleep 0.4; printf '55%%\r'; sleep 0.4; printf '100%%\n'; sleep 0.6`, {}, { onUpdate: bar.onUpdate });
+		check.ok("bash: a carriage return redraws the line", bar.updates.length > 0 && bar.updates.every(([, shown]) => !/10%[\s\S]*55%|55%[\s\S]*100%/.test(shown)) && /100%/.test(bar.updates.at(-1)[1]), JSON.stringify(bar.updates));
+
+		// busybox_run, shell form and argv form.
+		for (const [label, params, late] of [
+			["shell", { shell: script }, /two/],
+			["argv", { argv: ["sh", "-c", "echo alpha; sleep 1.5; echo omega"] }, /omega/],
+		]) {
+			const tool = watch();
+			const toolStarted = Date.now();
+			const result = await pi.tools.busybox_run.execute("c", params, undefined, tool.onUpdate, ctx);
+			const toolTook = Date.now() - toolStarted;
+			const head = tool.updates[0] ?? [Infinity, ""];
+			check.ok("busybox_run " + label + ": output is on screen while it runs", head[0] < 900 && /one|alpha/.test(head[1]) && toolTook > 1400, "first update at " + head[0] + "ms of " + toolTook + "ms: " + JSON.stringify(head[1]));
+			const record = result.content[0]?.text ?? "";
+			check.ok("busybox_run " + label + ": the result is the usual record", /^run=R\d+ exit_code=0 /.test(record) && late.test(record) && !/pi-time-live/.test(record), record.slice(0, 200));
+		}
+		const withArgs = await pi.tools.busybox_run.execute("c", { argv: ["printf", "%s|", "a b", "c'd", "$HOME"] }, undefined, () => {}, ctx);
+		check.match("busybox_run argv: arguments reach the program untouched", withArgs.content[0]?.text ?? "", /a b\|c'd\|\$HOME\|/);
+
+		// The switch back: a blank call until the command ends, as before.
+		process.env.PI_MANAGED_TOOLS_LIVE = "off";
+		try {
+			const off = watch();
+			const quiet = await bash(pi, ctx, "echo one; sleep 1; echo two", {}, { onUpdate: off.onUpdate });
+			// (pi itself opens every call with one empty update; that is not output.)
+			check.ok("PI_MANAGED_TOOLS_LIVE=off: nothing is shown before the command ends", off.updates.every(([at, shown]) => at >= 900 || shown === ""), JSON.stringify(off.updates));
+			check.noMatch("PI_MANAGED_TOOLS_LIVE=off: and the guest script is as it was", quiet.wrapped, /pi-time-live/);
+		} finally {
+			delete process.env.PI_MANAGED_TOOLS_LIVE;
+		}
 	},
 
 	// ---------------------------------------------------------------- hardening

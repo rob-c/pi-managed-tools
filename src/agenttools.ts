@@ -25,6 +25,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { blockReason, detectTailMerge, guardEnabled, hasOverride } from "./guard.ts";
+import { liveEnabled, liveHandshake, startLiveFeed } from "./live.ts";
 import { DEFAULT_TIMEOUT_SECONDS, readIdleTimeout } from "./wrap.ts";
 import { Type } from "typebox";
 import {
@@ -262,7 +263,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			),
 			meta: Type.Optional(Type.Boolean({ description: "For run_id: print the run's metadata only." })),
 		}),
-		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+		async execute(_toolCallId, params, signal, onUpdate): Promise<ToolOutcome> {
 			const retrieving = params.run_id !== undefined;
 			if (retrieving && (params.argv !== undefined || params.shell !== undefined)) {
 				return {
@@ -328,10 +329,23 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			const budget = params.timeout_s ?? DEFAULT_TIMEOUT_SECONDS;
 			// The same silence watchdog as bash calls: `idle=true` is a hang signature.
 			const idle = readIdleTimeout();
+			// `run` prints its JSON at exit and nothing before: the person watching gets the
+			// command’s output as it arrives from the capture instead (live.ts). The guest says
+			// which run folder is its own through one line in front of the script — for argv, a
+			// `sh -c` that writes it and then execs the program, arguments untouched.
+			const live = onUpdate && liveEnabled() ? liveHandshake() : undefined;
+			const guest = !live
+				? { argv: params.argv, shell: params.shell }
+				: params.shell !== undefined
+					? { argv: undefined, shell: live.prelude + params.shell }
+					: { argv: ["sh", "-c", `${live.prelude}exec "$@"`, "sh", ...(params.argv ?? [])], shell: undefined };
+			const feed = live && onUpdate
+				? startLiveFeed({ handshake: live, onText: (text) => onUpdate({ content: [{ type: "text", text }], details: { live: true } }) })
+				: undefined;
 			const result = await runAppletJson<RunPayload>({
 				binDir,
 				applet: "run",
-				args: runArgs({ ...params, timeout_s: budget, idle_s: idle }),
+				args: runArgs({ ...params, ...guest, timeout_s: budget, idle_s: idle }),
 				// `run` passes its own stdin on to the child, through the pty or not, and ends
 				// it with end-of-file; with nothing given the child reads end-of-file at once.
 				...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
@@ -339,7 +353,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				// The applet owns the real deadline; this one is only a backstop so a wedged
 				// wrapper cannot hold the tool open forever.
 				timeoutMs: (budget + 15) * 1000,
-			});
+			}).finally(() => feed?.stop());
 			// A truncated view is emitted as two adjacent quoted strings by this build, so
 			// the payload has to be recovered from the text rather than re-run.
 			const payload = result.json ?? salvageRunPayload(result.stdout);

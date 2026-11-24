@@ -248,6 +248,7 @@ export const SETTINGS_KEYS: Readonly<Record<string, string>> = {
 	stdinTimeout: "PI_MANAGED_TOOLS_STDIN_TIMEOUT",
 	compactStamps: "PI_MANAGED_TOOLS_COMPACT_STAMPS",
 	ageOut: "PI_MANAGED_TOOLS_AGE_OUT",
+	live: "PI_MANAGED_TOOLS_LIVE",
 	rewrite: "PI_MANAGED_TOOLS_REWRITE",
 };
 
@@ -470,6 +471,11 @@ export interface WrapOptions {
 	 * why no `--prune` is emitted with it.
 	 */
 	artifactDir?: string;
+	/**
+	 * A line for the very front of the guest script (live.ts: it tells the host which run
+	 * folder is this command’s, so a person can watch the capture while it runs).
+	 */
+	livePrelude?: string;
 }
 
 /**
@@ -516,7 +522,8 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 	}
 	for (const flag of env) parts.push("--env", flag);
 	const prelude = options.reportShell && !options.passthrough ? reportTrap(options.shell) : "";
-	parts.push("--", shellQuote(options.shell), "-c", shellQuote(prelude + command));
+	const live = options.livePrelude && !options.passthrough ? options.livePrelude : "";
+	parts.push("--", shellQuote(options.shell), "-c", shellQuote(live + prelude + command));
 	return parts.join(" ");
 }
 

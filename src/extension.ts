@@ -265,7 +265,7 @@ function streamOptions(wrap: ReturnType<typeof readWrapSettings>): {
 	};
 }
 
-function wrapBashCommand(command: string, timeoutSeconds: unknown): string | undefined {
+function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?: string): string | undefined {
 	const wrap = readWrapSettings(process.env, verbosityOverride);
 	if (ptyOverride) wrap.pty = ptyOverride;
 	if (!wrap.enabled) return undefined;
@@ -293,6 +293,7 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown): string | und
 		idleSeconds: budget !== undefined && build?.idleTimeout !== false ? wrap.idleSeconds : undefined,
 		stampNs: build ? build.stampNs : true,
 		reportShell: true,
+		livePrelude,
 	});
 	if (wrapped) {
 		wrappedCommands++;

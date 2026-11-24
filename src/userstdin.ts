@@ -179,7 +179,7 @@ export interface Follower {
  * streams are read in turn; between them the order is as fine as the polling interval,
  * which is all a person watching needs.
  */
-export function followRun(root: string, onData: (data: Buffer) => void): Follower {
+export function followRun(root: string | (() => string | undefined), onData: (data: Buffer) => void): Follower {
 	let runDir: string | undefined;
 	const streams = [
 		{ name: "stdout", fd: undefined as number | undefined, offset: 0 },
@@ -191,11 +191,16 @@ export function followRun(root: string, onData: (data: Buffer) => void): Followe
 	return {
 		poll() {
 			if (!runDir) {
-				try {
-					const found = readdirSync(root).find((name) => /^R\d+$/.test(name));
-					if (found) runDir = join(root, found);
-				} catch {
-					// The root is made by `run` itself; until then there is nothing to read.
+				if (typeof root === "function") {
+					// The caller knows which folder is the run’s (a shared root: see live.ts).
+					runDir = root();
+				} else {
+					try {
+						const found = readdirSync(root).find((name) => /^R\d+$/.test(name));
+						if (found) runDir = join(root, found);
+					} catch {
+						// The root is made by `run` itself; until then there is nothing to read.
+					}
 				}
 				if (!runDir) return;
 			}

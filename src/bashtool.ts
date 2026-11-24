@@ -18,7 +18,7 @@
  *
  * pi's built-in `bash` runner is reused unchanged — `createBashToolDefinition` — so
  * command execution, output truncation, temp files, process-tree killing and signal
- * handling stay exactly as they were. Two things are added:
+ * handling stay exactly as they were. Three things are added:
  *
  * 1. `execute` hands the command to the timeline wrapper and passes the *wrapped* text to
  *    pi's runner. Here, and not in the `tool_call` hook: a hook that rewrites
@@ -32,11 +32,18 @@
  *    the timer are pi's. The tool *result* is untouched, so the model still reads the
  *    offsets and the session still stores them.
  *
- * Reading this file, the split is: `execute`/result = model, `renderResult` = human.
+ * 3. While the command runs, the person sees its output as it arrives. `run` prints its
+ *    view only at exit, so without this a running call is blank for as long as the command
+ *    takes; the running view is read from the capture instead (live.ts) and sent through
+ *    pi’s `onUpdate`. The model is sent none of it — only the final result.
+ *
+ * Reading this file, the split is: `execute`/result = model, `renderResult` and the live
+ * view = human.
  */
 import { Text } from "@earendil-works/pi-tui";
 import { createBashToolDefinition, type BashToolDetails, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasTimeline, stripTimeline } from "./display.ts";
+import { liveEnabled, liveHandshake, startLiveFeed } from "./live.ts";
 
 export interface TimelineBashOptions {
 	/** Registration-time cwd; pi overrides it per call with the session cwd. */
@@ -45,7 +52,7 @@ export interface TimelineBashOptions {
 	 * The wrapped form of a command, or undefined to run it as written (the wrapper is
 	 * off, the binary is missing, a direct capture call, the `command` escape).
 	 */
-	wrap?: (command: string, timeoutSeconds: unknown) => string | undefined;
+	wrap?: (command: string, timeoutSeconds: unknown, livePrelude?: string) => string | undefined;
 }
 
 /**
@@ -68,12 +75,32 @@ export function registerTimelineBash(pi: ExtensionAPI, options: TimelineBashOpti
 	pi.registerTool({
 		...builtin,
 		// Execution is the built-in's; only the command text it is given differs.
-		execute(toolCallId, params, ...rest) {
+		async execute(toolCallId, params, signal, onUpdate, ...rest) {
 			const input = params as { command: string; timeout?: number };
-			const wrapped = options.wrap?.(input.command, input.timeout);
+			// A person is watching only when pi gave us somewhere to draw; `run` prints
+			// nothing until the command exits, so the running view is read from its capture.
+			const live = onUpdate && liveEnabled() ? liveHandshake() : undefined;
+			const wrapped = options.wrap?.(input.command, input.timeout, live?.prelude);
 			lastRun.original = input.command;
 			lastRun.wrapped = wrapped;
-			return builtin.execute(toolCallId, (wrapped ? { ...input, command: wrapped } : params) as typeof params, ...rest);
+			if (!wrapped || !live || !onUpdate) {
+				live?.cleanup();
+				return builtin.execute(toolCallId, (wrapped ? { ...input, command: wrapped } : params) as typeof params, signal, onUpdate, ...rest);
+			}
+			// What pi's own runner sends first: an empty update, which is what puts the call
+			// into its running state (the timer) before there is any output to show.
+			onUpdate({ content: [], details: undefined });
+			const feed = startLiveFeed({
+				handshake: live,
+				onText: (text) => onUpdate({ content: [{ type: "text", text }], details: undefined }),
+			});
+			try {
+				// pi's own partial updates are withheld: all it could show is `run`'s exit-time
+				// view, timeline and all, flashing by an instant before the result replaces it.
+				return await builtin.execute(toolCallId, { ...input, command: wrapped } as typeof params, signal, undefined, ...rest);
+			} finally {
+				feed.stop();
+			}
 		},
 		renderResult(result, renderOptions, theme, ...rest) {
 			const text = result.content
