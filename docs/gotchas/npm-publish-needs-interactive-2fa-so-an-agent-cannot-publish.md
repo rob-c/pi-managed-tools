@@ -6,6 +6,8 @@ tags: [npm, publish, eotp, 2fa, scoped-package, ci]
 created: "2026-11-21T13:11:18.239Z"
 updated: "2026-11-21T13:30:26.971Z"
 ---
+When the web-auth session has simply *expired* (the 0.16.0-era login gone stale), `npm publish` fails instantly with **E404 Not Found on PUT** — not EOTP, no browser URL — because the registry answers "no permission" as "no such package" for scopes it cannot see. `npm whoami` returning 401 is the tell. The fix is interactive: `npm login` (opens the browser), then retry the publish.
+
 `npm publish` failing with `EOTP` does **not** mean the upload failed: once the browser auth completes, the publish can land afterwards, and the next attempt then fails with `You cannot publish over the previously published versions`. Treat EOTP as "check the registry" rather than "not published". A scoped package also defaults to restricted on first publish, so `--access public` is mandatory.
 
 ## The sequence that actually happened
