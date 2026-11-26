@@ -691,9 +691,21 @@ export const DEFAULT_IDLE_TIMEOUT_SECONDS = 120;
  * anything: the watchdog stays off and the deadline alone decides. With no deadline asked
  * for, the default deadline is no longer than the window, so arming it changes nothing.
  */
-export function idleSecondsFor(options: { idleSeconds: number; askedSeconds?: number; isCpuAware: boolean }): number | undefined {
+export function idleSecondsFor(options: {
+	idleSeconds: number;
+	askedSeconds?: number;
+	isCpuAware: boolean;
+	/**
+	 * The command is a *wait* — a long `sleep`, say — not silent work. Silence from a wait
+	 * says nothing about progress, so the watchdog stays armed whatever deadline was asked
+	 * for: a `sleep 1500` that a caller wrapped in a 1800 s deadline should die at the
+	 * window, not hold the turn for 25 minutes.
+	 */
+	looksLikeWait?: boolean;
+}): number | undefined {
 	if (!(options.idleSeconds > 0)) return undefined;
 	if (options.isCpuAware) return options.idleSeconds;
+	if (options.looksLikeWait) return options.idleSeconds;
 	if (options.askedSeconds !== undefined && options.askedSeconds > options.idleSeconds) return undefined;
 	return options.idleSeconds;
 }

@@ -49,7 +49,18 @@ import { registerTimelineBash } from "./bashtool.ts";
 import { type BuildProbe, DEFAULT_STAMP, exampleStamp, probeBuild } from "./build.ts";
 import { ageOutMessages, type ContextMessage, swapUserBash, type UserView } from "./context.ts";
 import { registerJobTool, stopAllJobs } from "./jobs.ts";
-import { blockReason, detectEndless, endlessReason, guardEnabled, guardVerdict, type RunFacts, resultNotes } from "./guard.ts";
+import {
+	blockReason,
+	detectBlockingWait,
+	detectEndless,
+	endlessReason,
+	guardEnabled,
+	guardVerdict,
+	type RunFacts,
+	resultNotes,
+	waitReason,
+	waitVerdict,
+} from "./guard.ts";
 import {
 	APPLET_DIRNAME,
 	compareVersions,
@@ -328,7 +339,14 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 		// Armed only where it cannot kill a command that is working (see `idleSecondsFor`).
 		idleSeconds:
 			budget !== undefined && build?.idleTimeout !== false
-				? idleSecondsFor({ idleSeconds: wrap.idleSeconds, askedSeconds: asked, isCpuAware: build?.idleCpu === true })
+				? idleSecondsFor({
+						idleSeconds: wrap.idleSeconds,
+						askedSeconds: asked,
+						isCpuAware: build?.idleCpu === true,
+						// A wait that slipped past the guard (declared, or backgrounded oddly)
+						// is still a wait: silence from it proves nothing, so stay armed.
+						looksLikeWait: detectBlockingWait(command) !== undefined,
+					})
 				: undefined,
 		stampNs: build ? build.stampNs : true,
 		reportShell: true,
@@ -842,6 +860,10 @@ export default function (pi: ExtensionAPI) {
 			// pipes or redirects is looking at output, not reading it as a view.
 			const merge = guardVerdict(event.input.command);
 			if (merge) return { block: true, reason: blockReason(merge) };
+			// A long `sleep` is a blocking wait, not work: measured over 48 h, 508 of them
+			// (median 300 s), and what a human most often Escs on.
+			const wait = waitVerdict(event.input.command);
+			if (wait) return { block: true, reason: waitReason(wait) };
 			// The other thing that cannot work here: a command that only ends when somebody
 			// presses a key. It would sit until the deadline and come back as a TIMEOUT.
 			// Not for a direct `busybox …` call or a `# pitime-raw` one: those are not ours.

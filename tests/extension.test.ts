@@ -982,7 +982,8 @@ describe("the timeline wrapper on every bash call", () => {
 	test("pi's timeout is taken over one second earlier so the applet cleans up", onlyOnPosix, () => {
 		const agentDir = join(temp, "agent-wrap-timeout");
 		seedBusybox(agentDir);
-		assert.match(wrapOne(agentDir, "sleep 90", { timeout: 30 }), /--timeout 29/);
+		// Under the 60 s blocking-wait limit, so the guard leaves it alone.
+		assert.match(wrapOne(agentDir, "sleep 45", { timeout: 30 }), /--timeout 29/);
 	});
 
 	test("the session verbosity changes the wrapper, and is reported back", onlyOnPosix, () => {

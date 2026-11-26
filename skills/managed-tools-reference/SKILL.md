@@ -680,6 +680,15 @@ the `[err]` lines, or `busybox log <R> --stream stderr --match <literal>` instea
 `cmd 2>&1 | grep …`; a background server's logs — `cmd >srv.log 2>srv.err &`, never
 `>srv.log 2>&1 &`, so a crash read back from the log still reads as what it is:
 
+**A blocking wait is refused too.** `sleep` of 60 s or more anywhere the shell will run it
+— `sleep 300; tail log`, `sleep 900`, `sleep 2m` — is blocked before running, with the
+rewrite: `busybox_job start "<cmd>"` + `busybox_job wait_for "<line>"`, or
+`waitfor -f PATH` / `waitfor -x "<check>"` / `waitfor -t host:port`. Measured over 48 h of
+sessions: 508 such calls, median 300 s, longest 3,304 s, and the single thing a human most
+often presses Esc on. A backgrounded `sleep 300 &`, a short sleep (`sleep 5`) and a
+`# pitime-safe` marker are all left alone, and the silence watchdog stays armed for a wait
+even when the call asked for a longer deadline.
+
 The wrapper blocks a merge found in the command's *tail* (last two lines, ~24 chars each)
 before running it — the blocked call returns the rewrite guidance above. Deep scripting is
 out of its scope by design; declare a deliberate merge with `# pitime-safe` and the result

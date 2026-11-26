@@ -479,6 +479,16 @@ Stamps are nanosecond (`--stamp-ns`) where the build has them — two events in 
 microsecond stay distinguishable — and every shape a build has printed still parses:
 padded microseconds, zero-padded nanoseconds (0.6.0), unpadded (0.6.1 on).
 
+**A blocking wait is refused.** `sleep` of 60 s or more in a command the shell will run is
+blocked before it runs, with the rewrite: `busybox_job start` + `wait_for`, or `waitfor -f` /
+`-x` / `-t`. Measured over 48 h of session logs (8 sessions, 18,851 tool calls): 508 such
+calls, median 300 s, p90 1,501 s, longest 3,304 s — a call that sleeps cannot be watched and
+is the thing a human most often presses Esc on. Short sleeps, a backgrounded `sleep N &`, and
+`# pitime-safe` are untouched; the watchdog stays armed for a wait even when a longer deadline
+was asked for, since silence from a wait proves nothing. A heredoc that rewrites files earns
+a note pointing at `edit`/`busybox_replace` (639 such calls in the same window, one of them
+80 minutes long).
+
 A 120-second silence watchdog (`run -W`) rides with every deadline: a command producing no
 output at all is killed and reported `idle=true` — a hang, not slow work — even when the
 deadline was raised. The result's notice names it `IDLE`, distinct from `TIMEOUT`, and

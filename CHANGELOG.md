@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased]
+
+**Block-waiting is refused, and the watchdog stops being disarmed exactly when it matters.**
+Found by reading 48 h of session logs (8 sessions, 18,851 tool calls): 508 bash calls slept
+100 s or more — median 300 s, p90 1,501 s, longest 3,304 s — and they are what a human most
+often presses Esc on.
+
+- **The wait guard.** `sleep` of 60 s or more that the shell will actually run is refused
+  before running, with the rewrite: `busybox_job start` + `wait_for "<line>"`, or
+  `waitfor -f PATH` / `-x "<check>"` / `-t host:port`. Heredoc bodies, quotes, comments and a
+  backgrounded `sleep N &` are ignored; `# pitime-safe` declares a deliberate one. The
+  refusal cites the measurement, so the model knows why.
+- **The silence watchdog stays armed for a wait.** It used to be disarmed whenever a caller
+  asked for a deadline longer than the window (this build cannot tell CPU use from silence),
+  which is exactly the `sleep 1500` inside a 1800 s deadline that held a turn for 25 minutes.
+  A command that is a wait now keeps `-W`, whatever the deadline.
+- **TIMEOUT / IDLE notices say what raising a deadline cannot do** — buy time for a hang —
+  and name the job-based rewrite instead of recommending a longer `timeout`.
+- **Skills re-worded** from the logs: a "never wait inside a call" rule, and three instead-of
+  rows (`sleep N; tail log` → job + `wait_for`; a heredoc that patches files → `edit` /
+  `busybox_replace`, 639 such calls with one at 80 minutes; block reads → `read` /
+  `busybox_peek`).
+- **A heredoc that rewrites files earns a note** pointing at the editor tools.
+
+Testbench: 238 checks over 25 scenarios (new `wait-guard`), 464 unit tests.
+
 ## [0.25.0]
 
 **The token bill, `rg`'s pty behaviour, and a guard that stops arguing with searches.**

@@ -109,6 +109,59 @@ export function guardVerdict(command: string): MergeHit | undefined {
 	return detectTailMerge(command);
 }
 
+/**
+ * Seconds of `sleep` at or above which the command is *waiting*, not working.
+ *
+ * Measured over 48 h of session logs: 508 bash calls contained `sleep >= 100 s` — median
+ * 300 s, p90 1501 s, max 3304 s — and four of them are what a human pressed Esc on. A
+ * blocking wait cannot be watched, cannot be interrupted cheaply, and holds the turn open;
+ * `busybox_job` + `wait_for` and `waitfor -x` do the same job without any of that.
+ */
+export const BLOCKING_WAIT_SECONDS = 60;
+
+export interface WaitHit {
+	seconds: number;
+	excerpt: string;
+}
+
+const SLEEP_ARG = /\bsleep\s+(\d+(?:\.\d+)?)([smhd]?)/g;
+
+/**
+ * A long `sleep` the command will actually execute, or undefined.
+ *
+ * Heredoc bodies, quoted text and comments are stripped first, so prose about sleeping and
+ * a `sleep 300` inside a python snippet do not count. A backgrounded sleep (`sleep 5 &`) is
+ * fine — it does not hold the call open, and short sleeps are ordinary.
+ */
+export function detectBlockingWait(command: string): WaitHit | undefined {
+	const shell = maskQuotes(stripHeredocs(command)).replace(/(^|\s)#.*$/gm, " ");
+	for (const match of shell.matchAll(SLEEP_ARG)) {
+		const value = Number(match[1]) * (match[2] === "m" ? 60 : match[2] === "h" ? 3600 : match[2] === "d" ? 86400 : 1);
+		if (!(value >= BLOCKING_WAIT_SECONDS)) continue;
+		// `sleep 300 &` or `sleep 300 & wait` for something else: backgrounded, not blocking.
+		const after = shell.slice((match.index ?? 0) + match[0].length);
+		if (/^\s*&/.test(after)) continue;
+		const excerpt = shell.slice(Math.max(0, (match.index ?? 0) - 12), (match.index ?? 0) + match[0].length + 12).split(/\s+/).join(" ").trim();
+		return { seconds: Math.round(value), excerpt };
+	}
+	return undefined;
+}
+
+/** The refusal for a blocking wait: what it cost, and the three ways to wait properly. */
+export function waitReason(hit: WaitHit): string {
+	return [
+		`Blocked before running: \`sleep ${hit.seconds}\` inside a bash call (\`${hit.excerpt}\`) is a blocking wait. Measured over 48 h: 508 such calls, median 300 s, the longest 3,304 s — the single thing a human most often presses Esc on, because nothing can watch or steer a turn that is asleep.`,
+		"Wait properly instead: `busybox_job start \"<the long command>\"` then `busybox_job action=status job=<id> wait_for \"<a line it prints>\"`; or `waitfor -f PATH` / `waitfor -x \"<check>\"` / `waitfor -t host:port`; or run the work in the background with its own log and check that log in a later call.",
+		`If a real sleep is genuinely wanted — testing a timeout, say — use a value under ${BLOCKING_WAIT_SECONDS}s, or declare it with \`${OVERRIDE_MARKER}\`.`,
+	].join("\n");
+}
+
+/** One decision for a blocking wait, exemptions included. */
+export function waitVerdict(command: string): WaitHit | undefined {
+	if (hasOverride(command)) return undefined;
+	return detectBlockingWait(command);
+}
+
 /** The model's explicit declaration that a merge is intentional. */
 export function hasOverride(command: string): boolean {
 	return /(?:^|\s)#\s*pitime-safe\b/.test(maskQuotes(stripHeredocs(command)));
@@ -214,6 +267,18 @@ export function resultNotes(command: string, options: NoteOptions = {}): string[
 			"background",
 			"a process was left running in the background; the timeline stops at this call's exit — poll with `waitfor` before assuming it finished.",
 			"a process was left in the background: poll with `waitfor`.",
+		);
+	}
+	// A heredoc that rewrites files works, and measured 18 of 639 over five minutes with one
+	// at eighty: the editor tools are atomic, version-guarded and immediate.
+	if (
+		/<<-?\s*['"]?(?:PY|EOF|NODE|JS)['"]?/.test(command) &&
+		/\.open\([^)]*['"][wa]|\.writeFileSync\(|write_text\(|sed\s+-i\b/.test(command)
+	) {
+		note(
+			"heredoc-edit",
+			"this call edited files through a script: `edit` (one targeted change) or `busybox_replace` (atomic, version-guarded, every edit checked before any write) are immediate and report what changed — a script is for generating content, not for patching it.",
+			"edited through a script again: `edit`/`busybox_replace` are immediate and report the change.",
 		);
 	}
 	if (options.escaped) {

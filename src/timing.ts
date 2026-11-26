@@ -353,7 +353,7 @@ export function describeTimeout(options: { seconds?: number; runId?: string; par
 		);
 	}
 	lines.push(
-		`Recovery: raise \`${options.param ?? "timeout"}\` on this call (seconds) if the work is genuinely long, narrow the command, or run it in the background and poll with \`waitfor\`.`,
+		`Recovery: if the work is genuinely long, start it with \`busybox_job\` and wait for a line it prints, or narrow the command — raising \`${options.param ?? "timeout"}\` only buys time for work that is *progressing*. Never wait with \`sleep\`: a blocking wait is the thing a human Escs, and it cannot be watched.`,
 	);
 	return lines.join("\n");
 }

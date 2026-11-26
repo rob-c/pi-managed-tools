@@ -330,7 +330,7 @@ const SCENARIOS = {
 		const controller = new AbortController();
 		setTimeout(() => controller.abort(), 300);
 		const started = Date.now();
-		const result = await bash(pi, ctx, `sleep ${SLEEP_MARKER}`, {}, { signal: controller.signal }).catch((error) => ({ modelText: `threw: ${error}` }));
+		const result = await bash(pi, ctx, `sleep ${SLEEP_MARKER} # pitime-safe`, {}, { signal: controller.signal }).catch((error) => ({ modelText: `threw: ${error}` }));
 		const elapsed = Date.now() - started;
 		check.ok("an aborted call settles quickly", elapsed < 15_000, `${elapsed}ms`);
 		check.ok("no orphan after abort", survivors() === "", survivors());
@@ -340,7 +340,7 @@ const SCENARIOS = {
 	// ---------------------------------------------------------------- timeout
 	async timeout(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
-		const result = await bash(pi, ctx, `sleep ${SLEEP_MARKER}`, { timeout: 2 });
+		const result = await bash(pi, ctx, `sleep ${SLEEP_MARKER} # pitime-safe`, { timeout: 2 });
 		check.match("the wrapper takes over pi's deadline", result.wrapped, /--timeout 1/);
 		check.match("reported as timed out", result.modelText, /timed_out=true/);
 		check.ok("no orphan after a timeout", survivors() === "", survivors());
@@ -355,7 +355,7 @@ const SCENARIOS = {
 		try {
 			const { pi, ctx } = await boot(agentDir, workDir);
 
-			const run = await bash(pi, ctx, `sleep ${SLEEP_MARKER}`);
+			const run = await bash(pi, ctx, `sleep ${SLEEP_MARKER} # pitime-safe`);
 			check.match("a command with no caller deadline still gets one", run.wrapped, /--timeout 2/);
 			check.match("the silence watchdog rides with it", run.wrapped, /-W 120/);
 			check.match("the result says TIMEOUT", run.modelText, /^TIMEOUT/m);
@@ -367,11 +367,11 @@ const SCENARIOS = {
 			check.ok("no orphan after the default deadline", survivors() === "", survivors());
 
 			// A caller's own deadline still wins, and is taken over one second earlier.
-			const asked = await bash(pi, ctx, `sleep ${SLEEP_MARKER}`, { timeout: 3 });
+			const asked = await bash(pi, ctx, `sleep ${SLEEP_MARKER} # pitime-safe`, { timeout: 3 });
 			check.match("an explicit timeout wins over the default", asked.wrapped, /--timeout 2/);
 
 			// The structured tool says the same thing, in its own text.
-			const tool = await pi.tools.busybox_run.execute("c", { shell: `sleep ${SLEEP_MARKER}`, timeout_s: 2 }, undefined, undefined, ctx);
+			const tool = await pi.tools.busybox_run.execute("c", { shell: `sleep ${SLEEP_MARKER} # pitime-safe`, timeout_s: 2 }, undefined, undefined, ctx);
 			check.match("busybox_run names the timeout", tool.content[0].text, /TIMEOUT/);
 			check.ok("busybox_run marks it as an error", tool.isError === true, JSON.stringify(tool.isError));
 			check.ok("no orphan after the tool deadline", survivors() === "", survivors());
@@ -411,6 +411,42 @@ const SCENARIOS = {
 			if (previousIdle === undefined) delete process.env.PI_MANAGED_TOOLS_IDLE;
 			else process.env.PI_MANAGED_TOOLS_IDLE = previousIdle;
 		}
+	},
+
+	// ---------------------------------------------------------------- blocking wait
+	async "wait-guard"(agentDir, workDir, check) {
+		const { pi, ctx } = await boot(agentDir, workDir);
+		const callHook = (command) => {
+			const event = { toolName: "bash", toolCallId: `call-${Math.random().toString(36).slice(2, 8)}`, input: { command } };
+			return { verdict: pi.handlers.tool_call[0](event, ctx), event };
+		};
+		// The idiom measured 508 times in 48 h of logs: block the call, then look.
+		const blocked = callHook("sleep 300; tail -2 /tmp/log");
+		check.ok("a long sleep is refused", blocked.verdict?.block === true, JSON.stringify(blocked.verdict ?? "passed").slice(0, 120));
+		check.match("the refusal says what it cost", blocked.verdict?.reason ?? "", /508 such calls, median 300 s/);
+		check.match("and names the job-based rewrite", blocked.verdict?.reason ?? "", /busybox_job start/);
+		// Short, backgrounded and declared waits run.
+		for (const [command, label] of [
+			["sleep 5; echo ok", "a short sleep runs"],
+			["sleep 300 &", "a backgrounded sleep runs"],
+			["sleep 120 # pitime-safe", "a declared sleep runs"],
+		]) {
+			const verdict = callHook(command).verdict;
+			check.ok(label, verdict?.block !== true, JSON.stringify(verdict ?? "passed").slice(0, 100));
+		}
+		// The watchdog stays armed for a wait even when a longer deadline was asked: with the
+		// window at 2 s, a declared `sleep 200` under a 600 s deadline is killed by it.
+		process.env.PI_MANAGED_TOOLS_IDLE = "2";
+		try {
+			const armed = await bash(pi, ctx, "sleep 200 # pitime-safe", { timeout: 600 });
+			check.match("the watchdog rides a wait under a long deadline", armed.wrapped, /-W 2/);
+			check.match("and kills the wait rather than the turn", armed.modelText, /^IDLE/m);
+		} finally {
+			delete process.env.PI_MANAGED_TOOLS_IDLE;
+		}
+		// The busybox_run tool path refuses the same way.
+		const tool = await pi.tools.busybox_run.execute("c", { shell: "sleep 300" }, undefined, undefined, ctx);
+		check.ok("busybox_run refuses a blocking wait", tool.isError === true, JSON.stringify(tool.content[0]?.text ?? "").slice(0, 80));
 	},
 
 	// ---------------------------------------------------------------- dense output

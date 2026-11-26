@@ -36,8 +36,9 @@ describe("statements that must be true", () => {
 	});
 
 	test("a notice names a parameter the tool has, and a log command that prints more than one line", () => {
-		assert.match(describeTimeout({ runId: "R5" }), /raise `timeout` on this call/);
-		assert.match(describeTimeout({ runId: "R5", param: "timeout_s" }), /raise `timeout_s` on this call/);
+		assert.match(describeTimeout({ runId: "R5" }), /start it with `busybox_job`/);
+		assert.match(describeTimeout({ runId: "R5" }), /Never wait with `sleep`/);
+		assert.match(describeTimeout({ runId: "R5", param: "timeout_s" }), /raising `timeout_s` only buys time/);
 		assert.match(describeIdle({ runId: "R5", linesTotal: 0 }), /busybox log R5 --stream timeline --lines 1:40/);
 	});
 

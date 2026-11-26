@@ -24,7 +24,7 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { blockReason, guardEnabled, guardVerdict } from "./guard.ts";
+import { blockReason, guardEnabled, guardVerdict, waitReason, waitVerdict } from "./guard.ts";
 import { liveEnabled, liveHandshake, startLiveFeed } from "./live.ts";
 import { DEFAULT_TIMEOUT_SECONDS, idleSecondsFor, readIdleTimeout } from "./wrap.ts";
 import { Type } from "typebox";
@@ -369,6 +369,14 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			// The same view-correctness guard as bash calls: a stream merge at the tail of
 			// the `shell` script is refused before running, so the capture never lies.
 			if (guardEnabled() && params.shell !== undefined) {
+				const wait = waitVerdict(params.shell);
+				if (wait) {
+					return {
+						content: [{ type: "text", text: waitReason(wait) }],
+						details: { blocked: `sleep ${wait.seconds}` },
+						isError: true,
+					};
+				}
 				const merge = guardVerdict(params.shell);
 				if (merge) {
 					return {

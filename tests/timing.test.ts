@@ -227,7 +227,8 @@ describe("timeout and cancellation notices", () => {
 		assert.match(notice, /Command exited with code 3/);
 		// And the way back to the partial output, plus how to retry.
 		assert.match(notice, /busybox log R1448/);
-		assert.match(notice, /raise `timeout` on this call/);
+		assert.match(notice, /start it with `busybox_job`/, "the recovery names jobs, not a longer deadline");
+		assert.match(notice, /Never wait with `sleep`/);
 		assert.ok(!/\bfailed\b(?! of the command)/i.test(notice.replace("not a failure of the command", "")));
 	});
 

@@ -107,6 +107,40 @@ describe("the tail-zone merge guard", () => {
 		assert.equal(guardVerdict("make -j8 2>&1")?.label, "2>&1");
 	});
 
+	test("a blocking wait is refused, a short or backgrounded one is not", async () => {
+		const { waitVerdict, BLOCKING_WAIT_SECONDS } = await import("../src/guard.ts");
+		assert.equal(BLOCKING_WAIT_SECONDS, 60);
+		for (const command of ["sleep 300; tail -2 log", "sleep 900", "sleep 2m", "cd x && sleep 1500; cat out", "timeout 600 sleep 300"]) {
+			assert.ok(waitVerdict(command), `${command} should be refused`);
+		}
+		for (const command of [
+			"sleep 5; echo ok",
+			"sleep 0.5",
+			"sleep 300 &",            // backgrounded: does not hold the call open
+			"sleep 310",              // just over five minutes, still a wait
+		]) {
+			const hit = waitVerdict(command);
+			if (command === "sleep 310") assert.ok(hit, "310s is a wait");
+			else assert.equal(hit, undefined, `${command} should run`);
+		}
+		// Prose, comments, python bodies and the marker are not waits.
+		assert.equal(waitVerdict('echo "sleep 300 is a wait"'), undefined);
+		assert.equal(waitVerdict("# sleep 300\nls"), undefined);
+		assert.equal(waitVerdict("python3 - <<PY\nimport time\ntime.sleep(300)\nPY"), undefined);
+		assert.equal(waitVerdict("sleep 120 # pitime-safe"), undefined);
+	});
+
+	test("the watchdog stays armed for a wait even under a longer deadline", async () => {
+		const { idleSecondsFor } = await import("../src/wrap.ts");
+		// Silent work with a long deadline: off (the 0.24.1 rule, since this build cannot
+		// tell CPU use from silence).
+		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 1800, isCpuAware: false }), undefined);
+		// A wait is not silent work: armed anyway.
+		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 1800, isCpuAware: false, looksLikeWait: true }), 120);
+		// A CPU-aware build is always armed.
+		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 1800, isCpuAware: true }), 120);
+	});
+
 	test("the override marker declares a merge intentional", () => {
 		assert.ok(hasOverride(`cmd >log 2>&1 & ${OVERRIDE_MARKER}`));
 		assert.ok(hasOverride("cmd 2>&1 # pitime-safe"));
