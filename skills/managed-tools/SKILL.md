@@ -190,6 +190,17 @@ anything about causality.
   line numbers and file headings; the package points `RIPGREP_CONFIG_PATH` at a config with
   `--no-line-number --no-heading` so its output matches a pipe (`file:match`). A
   `RIPGREP_CONFIG_PATH` you set yourself is left alone, and `rg -n` still numbers.
+- **A repeated mistake comes back as a numbered rule.** The wrapper counts refusals, deadline
+  kills, silence kills and missing commands for the session, and once one of them happens
+  twice it puts a line at the end of your instructions: `2× refused for waiting: never sleep
+  to wait …`. Treat that line as the current best instruction and follow its exact call —
+  it is there because the same mistake has already cost two turns. A single slip never
+  appears, so the list is short by construction.
+- **Long results are a choice, not a fate.** If a call's output is large, `managed_tools`
+  with action `verbosity` and value `quiet` (6 KB view) or `brief` (repeats collapsed) keeps
+  the next turns small; one huge result costs more context than it pays back, especially as
+  a session gets long. The full capture stays available through `busybox_run run_id=…`, so
+  nothing is lost by shrinking the view.
 - **What a result cannot show, it says.** A command that discards a stream
   (`>/dev/null`, `2>/dev/null`), leaves a process in the background, or ran unwrapped
   via `# pitime-raw` gets a line on its result naming exactly what you cannot know from it.

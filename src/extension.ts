@@ -28,9 +28,10 @@
  * installed for `bash` only, and are reported that way rather than implied to
  * be part of pi's own tool surface.
  */
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	type BashOperations,
 	type ExtensionAPI,
@@ -86,6 +87,7 @@ import {
 	type ToolReport,
 	updateTools,
 } from "./tools.ts";
+import { ledgerCount, ledgerLines, noteLedger, resetLedger } from "./ledger.ts";
 import { compactStamps, minimalStamps, outcomeNotice, parseDurationMs, parseHeader, parseTimeline, summarizeTiming, truncationHint } from "./timing.ts";
 import { interactiveExec, type LiveTarget } from "./userstdin.ts";
 import {
@@ -185,6 +187,40 @@ let escalatedDeadline = 0;
  */
 let wrapperFailureStreak = 0;
 let wrapperTripped = false;
+
+/**
+ * The plugin's own sources, as they were when this session loaded.
+ *
+ * A long session keeps the code it started with: a fix committed at hour three is invisible
+ * at hour six, and the symptom is "the guard didn't fire" rather than "the guard isn't
+ * loaded". Stamping the sources at load and comparing them occasionally turns that into one
+ * line the model and the human can act on (`/reload`).
+ */
+let sourceStamp: string | undefined;
+let stalenessCheckedAt = 0;
+
+function currentSourceStamp(): string | undefined {
+	try {
+		const dir = dirname(fileURLToPath(import.meta.url));
+		const files = readdirSync(dir).filter((name: string) => name.endsWith(".ts")).sort();
+		return files.map((name) => `${name}:${statSync(join(dir, name)).mtimeMs}`).join(",");
+	} catch {
+		return undefined;
+	}
+}
+
+/** True once the sources changed under a running session; checked at most every 20 calls. */
+function sourceChanged(force = false): boolean {
+	if (!sourceStamp) {
+		sourceStamp = currentSourceStamp();
+		return false;
+	}
+	const now = Date.now();
+	if (!force && now - stalenessCheckedAt < 20_000) return false;
+	stalenessCheckedAt = now;
+	const fresh = currentSourceStamp();
+	return fresh !== undefined && fresh !== sourceStamp;
+}
 
 /** Absolute host paths replaced in this process, reported by /managed-tools status. */
 let rewrittenPaths = 0;
@@ -871,6 +907,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		escalatedDeadline = 0;
+		resetLedger();
 		wrapperFailureStreak = 0;
 		wrapperTripped = false;
 		// Settings from pi's own settings file, under the environment: `managedTools` there
@@ -900,7 +937,7 @@ export default function (pi: ExtensionAPI) {
 		if (!options) return;
 		const current = options.promptGuidelines ?? [];
 		if (!current.some((line) => line.includes(GUIDELINE_MARK))) {
-			options.promptGuidelines = [...current, ...envGuidelines()];
+			options.promptGuidelines = [...current, ...envGuidelines(), ...ledgerLines({ deadlineSeconds: escalatedDeadline || undefined })];
 		}
 		// State the environment instead of leaving it to be explored.
 		const sections = options.sections ?? {};
@@ -944,13 +981,22 @@ export default function (pi: ExtensionAPI) {
 			// A pi tool's name typed as a program: `busybox_job action=start …` in bash is
 			// `command not found`, and the wording that suggested it read like a command line.
 			const asCommand = toolCommandVerdict(event.input.command);
-			if (asCommand) return { block: true, reason: toolCommandReason(asCommand) };
+			if (asCommand) {
+				noteLedger("blocked-tool-command");
+				return { block: true, reason: toolCommandReason(asCommand) };
+			}
 			const merge = guardVerdict(event.input.command);
-			if (merge) return { block: true, reason: blockReason(merge) };
+			if (merge) {
+				noteLedger("blocked-merge");
+				return { block: true, reason: blockReason(merge) };
+			}
 			// A long `sleep` is a blocking wait, not work: measured over 48 h, 508 of them
 			// (median 300 s), and what a human most often Escs on.
 			const wait = waitVerdict(event.input.command);
-			if (wait) return { block: true, reason: waitReason(wait) };
+			if (wait) {
+				noteLedger("blocked-wait");
+				return { block: true, reason: waitReason(wait) };
+			}
 			// The other thing that cannot work here: a command that only ends when somebody
 			// presses a key. It would sit until the deadline and come back as a TIMEOUT.
 			// Not for a direct `busybox …` call or a `# pitime-raw` one: those are not ours.
@@ -1036,6 +1082,16 @@ export default function (pi: ExtensionAPI) {
 		if (notice) before.push(notice);
 		// A deadline kill raises this session's default, and the next call says so rather
 		// than being cut at the same window again.
+		// The code under the session can change on disk; say it once, and let the ledger carry
+		// it into every turn from then on.
+		if (sourceChanged() && ledgerCount("stale-code") === 0) {
+			noteLedger("stale-code");
+			before.push(
+				"The plugin's code changed on disk since this session started: `/reload` applies it (the guards and formats this session is using are the old ones).",
+			);
+		}
+		if (header?.timedOut) noteLedger("timeout");
+		if (header?.idle) noteLedger("idle");
 		if (header?.timedOut) {
 			const raised = Math.min(600, Math.max(240, Math.round((header.durationMs ?? 120_000) / 1000) * 2));
 			if (raised > escalatedDeadline) {
@@ -1058,7 +1114,11 @@ export default function (pi: ExtensionAPI) {
 		}
 		// A `command not found` this package can answer in one line (python → python3, a pi
 		// tool name typed in a script, an applet that a stripped PATH lost).
-		if (header) extra.push(...missingCommandNotes(text));
+		if (header) {
+			const hints = missingCommandNotes(text);
+			if (hints.length > 0) noteLedger("missing-command");
+			extra.push(...hints);
+		}
 		// What the command hid from its own result — or, where the run reported it, what
 		// actually happened: each pipeline stage's status, the directory it ended in.
 		const facts = header ? readRunFacts(header.runId, ctx?.cwd) : undefined;

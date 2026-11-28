@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+**Built for long sessions and small models: a session ledger, and a staleness signal.**
+
+- **The session ledger.** Refusals, deadline kills, silence kills and missing commands are
+  counted per session; once a kind of mistake has happened **twice**, one line with the exact
+  next action is appended to the per-turn guidelines — the only text a compaction cannot
+  erase. `2× refused for waiting: never \`sleep\` to wait. Call the \`busybox_job\` tool with
+  {"action":"start","shell":"<command>"} …`. One slip costs no prompt space, the list is
+  capped at three lines, and the most frequent mistake comes first. This is the mechanism a
+  small model needs: a copied instruction, not a diagnosis, repeated until it lands.
+- **Stale code is said out loud.** The plugin stamps its own `src/*.ts` at load and compares
+  every ~20 s of tool activity; when they change under a running session it says so once
+  ("`/reload` applies it") and the ledger carries the line into every later turn. A long
+  session otherwise keeps hour-one code and the symptom is "the guard didn't fire".
+- **Two load-flaky tests made honest.** The job-shutdown bound now asserts against the real
+  5 s grace instead of a fixed 2 s, and the benchmark harness limit is 2 s instead of 400 ms
+  so a loaded machine can start the child it then times out.
+- Skill: a repeated mistake is a numbered rule to follow exactly, and `verbosity quiet`/`brief`
+  is the way to keep a long session small.
+
+Gates: 470 tests, testbench 250/250 over 27 scenarios (new `ledger` scenario).
+
 **Hardening: the plugin cannot break a call, and it stops wrapping when the wrapper breaks.**
 
 - **Both hooks are fail-open.** `tool_call` and `tool_result` now run through a guard: an

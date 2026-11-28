@@ -413,6 +413,37 @@ const SCENARIOS = {
 		}
 	},
 
+	// ---------------------------------------------------------------- session ledger
+	async "ledger"(agentDir, workDir, check) {
+		const { pi, ctx } = await boot(agentDir, workDir);
+		const callHook = (command) => {
+			const event = { toolName: "bash", toolCallId: `call-${Math.random().toString(36).slice(2, 8)}`, input: { command } };
+			return pi.handlers.tool_call[0](event, ctx);
+		};
+		const guidelines = async () => {
+			const options = { promptGuidelines: [] };
+			await pi.handlers.before_agent_start[0]({ messageType: "user", systemPromptOptions: options }, ctx);
+			return options.promptGuidelines.join("\n");
+		};
+
+		// A single refusal must not cost prompt space.
+		callHook("sleep 300");
+		check.ok("one refusal says nothing in the prompt", !/refused for waiting/.test(await guidelines()), "escalated too early");
+
+		// The second turns into one exact instruction, and it survives every later turn.
+		callHook("sleep 300");
+		const after = await guidelines();
+		check.match("the repeat names the mistake", after, /2× refused for waiting/);
+		check.match("and gives the call to make", after, /\{"action":"start","shell":"<command>"\}/);
+		check.match("the line is carried into the next turn too", await guidelines(), /refused for waiting/);
+
+		// A different kind of mistake gets its own line, most frequent first.
+		callHook("make 2>&1");
+		callHook("make 2>&1");
+		const both = await guidelines();
+		check.match("merge refusals are counted too", both, /2× refused for `2>&1`/);
+	},
+
 	// ---------------------------------------------------------------- hardening
 	async "hardening"(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);

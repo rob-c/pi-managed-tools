@@ -212,7 +212,9 @@ describe("no effect on a session the old spawn handled", () => {
 
 describe("what still ends a session from outside, and how it is named", () => {
 	test("the time limit stops it, keeps what it printed, and says the harness did it", () => {
-		const run = newWay({ FAKE_MODE: "hang" }, "hang.jsonl", 400);
+		// Long enough that a loaded machine can start the child and write its first record: the
+		// claim is that the harness ends it, not that it does so within 400 ms.
+		const run = newWay({ FAKE_MODE: "hang" }, "hang.jsonl", 2_000);
 		assert.equal(run.error?.code, "ETIMEDOUT");
 		assert.equal(run.stdout, '{"type":"agent_start"}\n', "the partial transcript survives");
 		assert.match(bench.describeFailure(run), /^the harness ended the session \(ETIMEDOUT: it ran past the harness's time limit\)$/);

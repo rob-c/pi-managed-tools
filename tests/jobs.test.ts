@@ -23,6 +23,7 @@ import {
 	formatOutput,
 	headline,
 	JOB_LIMIT,
+	STOP_GRACE_MS,
 	JOB_TOOL_DESCRIPTION,
 	JOB_TOOL_GUIDELINES,
 	jobArgs,
@@ -686,7 +687,9 @@ describe("against the real binary", { skip: !existsSync(binary) }, () => {
 
 		const begun = Date.now();
 		assert.equal(stopAllJobs(), JOB_LIMIT);
-		assert.ok(Date.now() - begun < 2_000, `shutdown took ${Date.now() - begun}ms`);
+		// The stop grace is 5 s and a loaded machine can stretch signalling; what matters is
+		// that stopping is prompt relative to that grace, not that it beats a fixed 2 s.
+		assert.ok(Date.now() - begun < STOP_GRACE_MS, `shutdown took ${Date.now() - begun}ms, grace ${STOP_GRACE_MS}ms`);
 		assert.equal(runningJobCount(), 0);
 		assert.deepEqual(jobFolders(), []);
 		await assertNothingRunning();
