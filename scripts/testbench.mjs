@@ -413,6 +413,38 @@ const SCENARIOS = {
 		}
 	},
 
+	// ---------------------------------------------------------------- hardening
+	async "hardening"(agentDir, workDir, check) {
+		const { pi, ctx } = await boot(agentDir, workDir);
+
+		// A hook that throws must not break the call it was watching.
+		const { guardHook } = await import(new URL("../src/extension.ts", import.meta.url).href);
+		const throwing = guardHook("test", () => {
+			throw new Error("boom");
+		});
+		check.ok("a throwing hook returns undefined instead of throwing", throwing() === undefined);
+		const rejecting = guardHook("test", async () => {
+			throw new Error("async boom");
+		});
+		check.ok("a rejecting async hook resolves undefined", (await rejecting()) === undefined);
+		const returning = guardHook("test", (n) => n + 1);
+		check.ok("a normal hook passes its value through", returning(1) === 2);
+
+		// Two wrapper failures in a row trip the breaker: the next call runs unwrapped.
+		for (let i = 0; i < 2; i++) {
+			await pi.handlers.tool_result[0]({
+				toolName: "bash",
+				toolCallId: `broken-${i}`,
+				input: { command: "'/x/busybox' run --timestamps --stamp-ns --max-bytes 48000 -- sh -c ls" },
+				content: [{ type: "text", text: "Killed: 9" }],
+				details: undefined,
+			}, ctx);
+		}
+		const afterTrip = await bash(pi, ctx, "echo after-trip");
+		check.ok("the wrapper is off after two failures", !afterTrip.wrapped.includes("run --timestamps"), afterTrip.wrapped.slice(0, 120));
+		check.ok("and the call still runs", afterTrip.text.includes("after-trip"), afterTrip.text.slice(0, 80));
+	},
+
 	// ---------------------------------------------------------------- tool as command
 	async "tool-as-command"(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);

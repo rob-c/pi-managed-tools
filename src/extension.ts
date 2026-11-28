@@ -51,6 +51,7 @@ import { ageOutMessages, type ContextMessage, swapUserBash, type UserView } from
 import { registerJobTool, stopAllJobs } from "./jobs.ts";
 import {
 	blockReason,
+	brokenWrapperNote,
 	detectBlockingWait,
 	detectEndless,
 	endlessReason,
@@ -175,6 +176,16 @@ function ageOutEnabled(): boolean {
  */
 let escalatedDeadline = 0;
 
+/**
+ * The wrapper is turned off for the rest of the session after it fails twice in a row.
+ *
+ * A busybox that cannot execute (replaced under the session, unsigned on macOS) makes every
+ * wrapped call return `Killed: 9` and nothing else. Failing every command is worse than
+ * losing the timeline, so the third call runs unwrapped and the note says why.
+ */
+let wrapperFailureStreak = 0;
+let wrapperTripped = false;
+
 /** Absolute host paths replaced in this process, reported by /managed-tools status. */
 let rewrittenPaths = 0;
 /** Applet names currently linked, so a rewrite of `/usr/bin/xxd` knows it is ours. */
@@ -254,14 +265,23 @@ function withRgConfig(extra: Array<[string, string]> | undefined): Array<[string
 	return [...(extra ?? []).filter(([name]) => name !== "RIPGREP_CONFIG_PATH"), ["RIPGREP_CONFIG_PATH", config]];
 }
 
+/** Computed once per process: this used to write the file on every bash call. */
+let rgConfigPath: string | undefined | null = null;
+
 function ensureRgConfig(): string | undefined {
-	if ((process.env.RIPGREP_CONFIG_PATH ?? "").trim()) return undefined;
+	// `null` means "not computed yet"; `undefined` means "not available, stop asking".
+	if (rgConfigPath !== null) return rgConfigPath ?? undefined;
+	if ((process.env.RIPGREP_CONFIG_PATH ?? "").trim()) {
+		rgConfigPath = undefined;
+		return undefined;
+	}
 	const path = join(getAgentDir(), RG_CONFIG_NAME);
 	try {
-		// Rewritten every start: the file is a package detail, not a user file.
 		writeFileSync(path, RG_CONFIG_BODY);
+		rgConfigPath = path;
 		return path;
 	} catch {
+		rgConfigPath = undefined;
 		return undefined;
 	}
 }
@@ -327,6 +347,7 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 	const wrap = readWrapSettings(process.env, verbosityOverride);
 	if (ptyOverride) wrap.pty = ptyOverride;
 	if (!wrap.enabled) return undefined;
+	if (wrapperTripped) return undefined;
 	if (!busyboxAvailable(BIN_DIR)) return undefined;
 	// The binary failed its own self-test: running commands as written beats failing them all.
 	if (build && !build.ok) return undefined;
@@ -502,6 +523,7 @@ function wrapLine(): string {
 	const wrap = readWrapSettings(process.env, verbosityOverride);
 	if (ptyOverride) wrap.pty = ptyOverride;
 	if (!wrap.enabled) return "bash wrapper: off";
+	if (wrapperTripped) return "bash wrapper: OFF for this session — it failed twice in a row (see the note on that result); /managed-tools reinstall fixes a damaged busybox";
 	if (!busyboxAvailable(BIN_DIR)) return "bash wrapper: on, but busybox is not installed";
 	if (build && !build.ok) {
 		return `bash wrapper: NOT wrapping — the installed busybox failed its self-test (${build.reason ?? "no reason given"}); bash runs unwrapped until it is updated or reinstalled`;
@@ -513,7 +535,11 @@ function wrapLine(): string {
 	const buffering = wrap.unbuffer
 		? `; buffering switched off for Python, Ruby, Perl, Lua and (macOS) C stdio${wrap.preload ? (findStdbufLib() ? ", and by preload for C stdio on Linux" : "; preload asked for but no libstdbuf.so found") : ""}`
 		: "; buffering left to each program";
-	return `bash wrapper: on, verbosity ${wrap.verbosity}, pty ${pty}, ${wrappedCommands} command(s) wrapped this session${flags}${buffering}`;
+	const hookNote =
+		hookFailures.length > 0
+			? `; ${hookFailures.length} hook failure(s) caught and ignored (last: ${hookFailures[hookFailures.length - 1]?.hook}: ${hookFailures[hookFailures.length - 1]?.error})`
+			: "";
+	return `bash wrapper: on, verbosity ${wrap.verbosity}, pty ${pty}, ${wrappedCommands} command(s) wrapped this session${flags}${buffering}${hookNote}`;
 }
 
 /** What each pty mode means, in words. */
@@ -694,6 +720,40 @@ function updateNotice(report: Report): string | undefined {
 	return `managed tools updated: ${parts.join(", ")}`;
 }
 
+/**
+ * Run a hook body so that a bug in it can never break a tool call or a result.
+ *
+ * The plugin sees every bash call and every result; an exception escaping either hook is a
+ * broken session, not a broken plugin feature. Failures are counted and reported through
+ * `managed_tools` status, and the caller carries on with the untouched result.
+ */
+const hookFailures: Array<{ hook: string; error: string }> = [];
+
+export function guardHook<Args extends unknown[], Result>(
+	hook: string,
+	handler: (...args: Args) => Result,
+): (...args: Args) => Result | undefined {
+	return (...args: Args) => {
+		try {
+			const result = handler(...args) as unknown;
+			if (result instanceof Promise) {
+				return result.catch((error: unknown) => {
+					noteHookFailure(hook, error);
+					return undefined;
+				}) as Result;
+			}
+			return result as Result;
+		} catch (error) {
+			noteHookFailure(hook, error);
+			return undefined;
+		}
+	};
+}
+
+function noteHookFailure(hook: string, error: unknown): void {
+	if (hookFailures.length < 20) hookFailures.push({ hook, error: errorMessage(error) });
+}
+
 export default function (pi: ExtensionAPI) {
 	const settings = readSettings();
 	let autoUpdate: AbortController | undefined;
@@ -811,6 +871,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		escalatedDeadline = 0;
+		wrapperFailureStreak = 0;
+		wrapperTripped = false;
 		// Settings from pi's own settings file, under the environment: `managedTools` there
 		// holds the same knobs the PI_MANAGED_TOOLS_* variables do.
 		applySettings((pi as { getSettings?: () => unknown }).getSettings?.());
@@ -855,7 +917,9 @@ export default function (pi: ExtensionAPI) {
 	 * has already decided to write one will not be talked out of it every time.
 	 * `PI_MANAGED_TOOLS_REWRITE=off` disables it.
 	 */
-	pi.on("tool_call", (event) => {
+	pi.on(
+		"tool_call",
+		guardHook("tool_call", (event) => {
 		if (!isToolCallEventType("bash", event)) return;
 		if (readSettings().rewritePaths) {
 			// Applet names count as ours once linked: `/usr/bin/xxd` bypasses the PATH
@@ -899,7 +963,8 @@ export default function (pi: ExtensionAPI) {
 		// `event.input.command` — which showed every later extension's `tool_call` handler
 		// the wrapper instead of what the model wrote. The bash override's `execute` does
 		// it now (see bashtool.ts), where pi's per-call timeout is just as available.
-	});
+		}),
+	);
 
 	/**
 	 * Append one line that says where the time went.
@@ -910,7 +975,9 @@ export default function (pi: ExtensionAPI) {
 	 * the session keep it; the bash renderer strips it for the human, who has the duration
 	 * in the footer already.
 	 */
-	pi.on("tool_result", async (event, ctx) => {
+	pi.on(
+		"tool_result",
+		guardHook("tool_result", async (event, ctx) => {
 		if (!isBashToolResult(event)) return;
 		const wrap = readWrapSettings(process.env, verbosityOverride);
 		const command = String((event as { input?: { command?: unknown } }).input?.command ?? "");
@@ -978,6 +1045,17 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 		}
+		// A wrapper that cannot execute at all: count it, and stop wrapping after two.
+		const broken = brokenWrapperNote(command, text, header?.exitCode);
+		if (broken) {
+			wrapperFailureStreak++;
+			if (wrapperFailureStreak >= 2 && !wrapperTripped) {
+				wrapperTripped = true;
+				before.push(`${broken}\nThe wrapper is off for this session: bash calls now run unwrapped.`);
+			}
+		} else if (header) {
+			wrapperFailureStreak = 0;
+		}
 		// A `command not found` this package can answer in one line (python → python3, a pi
 		// tool name typed in a script, an applet that a stripped PATH lost).
 		if (header) extra.push(...missingCommandNotes(text));
@@ -1031,7 +1109,8 @@ export default function (pi: ExtensionAPI) {
 			// Replacing `content` alone would drop pi's structured result; keep it, with ours beside it.
 			...(structured ? { structuredContent: { ...structured, ...(piTime ? { pi_time: piTime } : {}) } } : {}),
 		} as never;
-	});
+		}),
+	);
 
 	/**
 	 * What the model is sent of results it has already read (see context.ts): old

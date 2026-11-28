@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+**Hardening: the plugin cannot break a call, and it stops wrapping when the wrapper breaks.**
+
+- **Both hooks are fail-open.** `tool_call` and `tool_result` now run through a guard: an
+  exception (sync or async) is caught, counted, and the call carries on with the untouched
+  result. This plugin sees every bash call — a bug in it must never be a broken session. The
+  count and the last error appear in `managed_tools` status.
+- **A wrapper that cannot execute turns itself off.** Measured the hard way: a `busybox`
+  binary replaced under a live session is SIGKILLed at exec on macOS, and every command then
+  returns `Killed: 9` with nothing else. Two such results in a row disable the wrapper for the
+  session (a third call runs unwrapped), with the fix in the note — `codesign -f -s -` or
+  `/managed-tools reinstall` — and status says `bash wrapper: OFF for this session`.
+- **One write less per call.** The ripgrep config was rewritten on *every* bash call; it is
+  now written once per process.
+- Measured and left alone: the string work on a 133 KB result is 1-2 ms total
+  (`parseTimeline` 0.56, `summarizeTiming` 0.50, `minimalStamps` 0.45, `compactStamps` 0.29,
+  `resultNotes` 0.07), so it was not worth complicating for.
+
+Gates: 470 tests, testbench 245/245 over 26 scenarios (new `hardening` scenario).
+
+## [Unreleased]
+
 **Three plugin problems the last 24 h of logs exposed.**
 
 - **The job path refused what the bash path allows.** `busybox_job` carried its own merge

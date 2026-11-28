@@ -179,6 +179,18 @@ describe("the tail-zone merge guard", () => {
 		assert.deepEqual(missingCommandNotes("mypy: command not found"), [], "unknown names get no prose");
 	});
 
+	test("a wrapped call that the wrapper never ran is recognised", async () => {
+		const { brokenWrapperNote } = await import("../src/guard.ts");
+		const wrapped = "'/x/busybox' run --timestamps --stamp-ns --max-bytes 48000 --p /bin/bash -c 'ls'";
+		// The macOS codesign case, and an exit 137 with no output at all.
+		assert.match(brokenWrapperNote(wrapped, "Killed: 9", 137) ?? "", /codesign/);
+		assert.match(brokenWrapperNote(wrapped, "", 137) ?? "", /could not run/);
+		// A wrapper that spoke, an unwrapped call, and an ordinary failure are all fine.
+		assert.equal(brokenWrapperNote(wrapped, "run=R4 exit_code=0 timed_out=false\n--- timeline ---\nhi", 0), undefined);
+		assert.equal(brokenWrapperNote("ls -la", "Killed: 9", 137), undefined);
+		assert.equal(brokenWrapperNote(wrapped, "ls: nope: No such file", 1), undefined);
+	});
+
 	test("the override marker declares a merge intentional", () => {
 		assert.ok(hasOverride(`cmd >log 2>&1 & ${OVERRIDE_MARKER}`));
 		assert.ok(hasOverride("cmd 2>&1 # pitime-safe"));

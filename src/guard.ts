@@ -207,6 +207,27 @@ function toolCallShape(name: string): string | undefined {
 	}
 }
 
+/**
+ * A bash call that was wrapped but whose wrapper never ran.
+ *
+ * Measured once the hard way: a busybox binary replaced under a live session is SIGKILLed at
+ * exec on macOS (no signature), and *every* command then returns `Killed: 9` with no header —
+ * the session looks broken rather than mis-installed. Two of those in a row justify turning
+ * the wrapper off for the session instead of failing every call.
+ */
+export function brokenWrapperNote(command: string, text: string, exitCode: number | undefined): string | undefined {
+	const wrapped = /(?:^|\s)run\s+--timestamps\b/.test(command);
+	if (!wrapped) return undefined;
+	if (/^run=R\d+ /m.test(text)) return undefined; // the wrapper did run and spoke
+	const killed = /Killed: 9|Bad CPU type|busybox: cannot execute/.test(text);
+	if (!killed && !(exitCode === 137 && text.trim() === "")) return undefined;
+	return (
+		"the bash wrapper could not run: this looks like a damaged or unsigned `busybox` binary " +
+		"(a local build needs `codesign -f -s - ~/.pi/agent/bin/busybox` on macOS). " +
+		"Run `/managed-tools reinstall`, or `managed_tools` with action `reinstall`."
+	);
+}
+
 /** A pi tool name typed where the shell expects a program. */
 export function detectToolAsCommand(command: string): ToolAsCommandHit | undefined {
 	const shell = maskQuotes(stripHeredocs(command));
