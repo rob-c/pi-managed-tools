@@ -446,7 +446,7 @@ export function limitRefusal(running: number, limit: number = JOB_LIMIT): string
 	if (running < limit) return undefined;
 	return (
 		`Not started: ${running} jobs are already running and the limit is ${limit}. ` +
-		"See them with busybox_job action=list and end one with busybox_job action=stop job=<id> first."
+		"See them with the `busybox_job` tool (`{\"action\":\"list\"}`) and end one with `{\"action\":\"stop\",\"job\":\"<id>\"}` first — this is a tool call, never a shell command."
 	);
 }
 
@@ -1037,7 +1037,7 @@ function report(job: Job, options: { maxBytes: number; since: string; wait?: str
 		else {
 			job.isCapturePromised = true;
 			const whole = full.length > 0 ? "The capture (up to its limit) is in" : "The whole capture is in";
-			captureNote = `${whole} ${join(runDir, "stdout")} and ${join(runDir, "stderr")} until busybox_job action=stop job=${job.id}${hasEnded ? " or the end of the session" : ""}.`;
+			captureNote = `${whole} ${join(runDir, "stdout")} and ${join(runDir, "stderr")} until the tool is called with {action:"stop", job:"${job.id}"}${hasEnded ? " or the end of the session" : ""}.`;
 		}
 	}
 	// How the returned output ended, per stream: a later `wait_for` may complete a line from it.
@@ -1072,7 +1072,7 @@ function report(job: Job, options: { maxBytes: number; since: string; wait?: str
 }
 
 function listJobs(now: number = Date.now()): string {
-	if (jobs.size === 0) return "no jobs. Start one with busybox_job action=start shell=<command>.";
+	if (jobs.size === 0) return 'no jobs. Start one with the `busybox_job` tool: {"action":"start","shell":"<command>"}.';
 	const lines = [...jobs.values()].map((job) => headline(job, now));
 	const running = runningJobCount();
 	lines.push(`${jobs.size} job${jobs.size === 1 ? "" : "s"}, ${running} running (at most ${JOB_LIMIT} at once).`);
@@ -1082,7 +1082,7 @@ function listJobs(now: number = Date.now()): string {
 function unknownJob(id: string | undefined): ToolOutcome {
 	const known = [...jobs.keys()];
 	const asked = id === undefined ? "this action needs 'job' (the id 'start' returned, e.g. J1)" : `no job ${id}`;
-	return refuse(`${asked}; ${known.length > 0 ? `jobs: ${known.join(", ")}` : "there are no jobs"}. busybox_job action=list shows them.`);
+	return refuse(`${asked}; ${known.length > 0 ? `jobs: ${known.join(", ")}` : "there are no jobs"}. {action:"list"} shows them.`);
 }
 
 export const JOB_TOOL_DESCRIPTION =
@@ -1096,9 +1096,9 @@ export const JOB_TOOL_DESCRIPTION =
 	"A command that finishes on its own belongs in a normal bash call.";
 
 export const JOB_TOOL_GUIDELINES: string[] = [
-	"Use busybox_job action=start for a command that must outlive one call (a server, a watcher): a normal bash call would end in a TIMEOUT, and `&` would lose the output. Anything that finishes on its own still belongs in a normal bash call.",
-	"After starting a job, wait for readiness with busybox_job action=status job=<id> wait_for=<literal> wait_s=<seconds> instead of `sleep`: it returns the moment the text appears and says whether it did.",
-	"Call busybox_job action=stop job=<id> when you are done with a job: it keeps running until stopped.",
+	"Use the `busybox_job` **tool** — `{\"action\":\"start\",\"shell\":\"<command>\"}`, a tool call and not a shell command — for a command that must outlive one call (a server, a watcher): a normal bash call would end in a TIMEOUT, and `&` would lose the output. Anything that finishes on its own still belongs in a normal bash call.",
+	"After starting a job, wait for readiness with `{\"action\":\"status\",\"job\":\"<id>\",\"wait_for\":\"<literal>\",\"wait_s\":30}` instead of `sleep`: it returns the moment the text appears and says whether it did.",
+	"Call it again with `{\"action\":\"stop\",\"job\":\"<id>\"}` when you are done: a job keeps running until stopped.",
 ];
 
 /** Register `busybox_job`: start, watch, wait on and stop a long-running command. */

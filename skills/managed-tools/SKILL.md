@@ -212,9 +212,13 @@ anything about causality.
 - **Never wait inside a call.** `sleep 300; tail log` is **refused** (60s or more of
   `sleep` is a blocking wait), because nothing can watch or steer a call that is asleep —
   measured over 48h of sessions it was 508 calls, median 300s, and what a human most often
-  presses Esc on. Wait instead: `busybox_job start "<cmd>"` then `busybox_job action=status
-  job=<id> wait_for "<line>"`, or `waitfor -f PATH` / `waitfor -x "<check>"` / `waitfor -t
-  host:port`. Raising `timeout` buys time for work that is *progressing*, never for a wait.
+  presses Esc on. Wait instead with the **`busybox_job` tool** — `{"action":"start",
+  "shell":"<cmd>"}`, then `{"action":"status","job":"J1","wait_for":"<line>"}`; a tool call,
+  never a shell word, and typing its name in bash is refused — or in bash use
+  `busybox waitfor -f PATH` / `-x "<check>"` / `-t host:port`. Raising `timeout` buys time for
+  work that is *progressing*, never for a wait.
+- **`python` is not on PATH here** (measured: 13 failures in 24h). Use `python3`, or
+  `uv run <tool>` inside a project. `pip` likewise: `python3 -m pip`, or `uv pip`.
 
 Verbosity is per session: `managed_tools` with action `verbosity` (or
 `/managed-tools verbosity`) takes `quiet` (6 KB view), `normal` (48 KB, the default),
@@ -324,7 +328,7 @@ one-sentence `summary` and `hints[]` naming the flag that would change the answe
 | reading a line range of a file | `bat --paging=never -n -r 900:925 file` — not awk/sed/head |
 | reading or querying JSON | `jq -r '.path'`, `jq -c 'select(...)'` — not python3 -c or grep |
 | editing a JSON document | `busybox json -f f.json -g '.a.b' --set --json-value 42` (or `--delete`, `--dry-run` first) — guarded, no python one-liner |
-| waiting for something to finish | `busybox_job start` + `wait_for "<line>"`, or `waitfor -x "<check>"` / `-f PATH` / `-t host:port` — never `sleep N; tail log` (refused at 60s+) |
+| waiting for something to finish | the `busybox_job` **tool** (`{"action":"start","shell":"…"}`, then `{"action":"status","job":"J1","wait_for":"<line>"}`), or in bash `busybox waitfor -x "<check>"` / `-f PATH` / `-t host:port` — never `sleep N; tail log` (refused at 60s+) |
 | patching a file from a script | `edit` (one change) or `busybox_replace` (atomic, version-guarded, all edits checked first) — a `python3 - <<PY … open(p,'w')` heredoc is for generating content, and one measured hung for 80 minutes |
 | exploring an unknown JSON document | `gron file.json \| rg 'users'` |
 | hand-run hooks | `prek run` (`install` mutates `.git/hooks` — confirm first) |

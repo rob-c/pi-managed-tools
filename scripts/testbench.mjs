@@ -413,6 +413,27 @@ const SCENARIOS = {
 		}
 	},
 
+	// ---------------------------------------------------------------- tool as command
+	async "tool-as-command"(agentDir, workDir, check) {
+		const { pi, ctx } = await boot(agentDir, workDir);
+		const callHook = (command) => {
+			const event = { toolName: "bash", toolCallId: `call-${Math.random().toString(36).slice(2, 8)}`, input: { command } };
+			return { verdict: pi.handlers.tool_call[0](event, ctx), event };
+		};
+		// The reported bug: the tool's name typed as a program.
+		const blocked = callHook('busybox_job action=start shell="sleep 300"');
+		check.ok("a pi tool typed in bash is refused", blocked.verdict?.block === true, JSON.stringify(blocked.verdict ?? "passed").slice(0, 120));
+		check.match("the refusal says it is a tool", blocked.verdict?.reason ?? "", /is a \*\*pi tool\*\*/);
+		check.match("and gives the call shape", blocked.verdict?.reason ?? "", /\{"action":"start"/);
+		const real = callHook("busybox run -- true");
+		check.ok("the applet form still runs", real.verdict?.block !== true, JSON.stringify(real.verdict ?? "passed").slice(0, 90));
+		// A missing binary the package can name gets a hint on the result.
+		const missing = await bash(pi, ctx, "python -c 'print(1)' ; true");
+		check.match("python → python3 hint", missing.modelText, /use `python3`/);
+		const tool = await pi.tools.busybox_run.execute("c", { shell: "busybox_job action=list" }, undefined, undefined, ctx);
+		check.ok("busybox_run refuses it too", tool.isError === true, JSON.stringify(tool.content[0]?.text ?? "").slice(0, 80));
+	},
+
 	// ---------------------------------------------------------------- blocking wait
 	async "wait-guard"(agentDir, workDir, check) {
 		const { pi, ctx } = await boot(agentDir, workDir);
@@ -424,7 +445,8 @@ const SCENARIOS = {
 		const blocked = callHook("sleep 300; tail -2 /tmp/log");
 		check.ok("a long sleep is refused", blocked.verdict?.block === true, JSON.stringify(blocked.verdict ?? "passed").slice(0, 120));
 		check.match("the refusal says what it cost", blocked.verdict?.reason ?? "", /508 such calls, median 300 s/);
-		check.match("and names the job-based rewrite", blocked.verdict?.reason ?? "", /busybox_job start/);
+		check.match("and names the job tool with its call shape", blocked.verdict?.reason ?? "", /`busybox_job` \*\*tool\*\*/);
+		check.match("not as a command line", blocked.verdict?.reason ?? "", /\{"action":"start"/);
 		// Short, backgrounded and declared waits run.
 		for (const [command, label] of [
 			["sleep 5; echo ok", "a short sleep runs"],

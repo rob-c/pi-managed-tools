@@ -141,6 +141,44 @@ describe("the tail-zone merge guard", () => {
 		assert.equal(idleSecondsFor({ idleSeconds: 120, askedSeconds: 1800, isCpuAware: true }), 120);
 	});
 
+	test("a pi tool's name typed as a shell command is refused with the call shape", async () => {
+		const { toolCommandVerdict, toolCommandReason, PI_TOOL_NAMES } = await import("../src/guard.ts");
+		for (const command of [
+			'busybox_job action=start shell="sleep 300"',
+			'busybox_job start "npm run build"',
+			"cd /tmp && busybox_job action=status job=J1",
+			"sudo busybox_peek path=x",
+			"FOO=1 busybox_run shell=ls",
+			"managed_tools action=status",
+		]) {
+			assert.ok(toolCommandVerdict(command), `${command} should be refused`);
+		}
+		// The command position only, and never inside quotes, comments or heredocs.
+		for (const command of [
+			"busybox run -- sleep 1",
+			"echo busybox_job is a tool",
+			"# busybox_job action=list",
+			'python3 - <<PY\nsubprocess.run(["busybox_job"])\nPY',
+			"rg busybox_job src/",
+			"busybox_job action=start # pitime-safe",
+		]) {
+			assert.equal(toolCommandVerdict(command), undefined, `${command} should run`);
+		}
+		const reason = toolCommandReason({ name: "busybox_job", excerpt: "busybox_job action=start" });
+		assert.match(reason, /is a \*\*pi tool\*\*/, "says tool, not command");
+		assert.match(reason, /\{"action":"start"/, "gives the call shape");
+		assert.ok(PI_TOOL_NAMES.includes("busybox_job"));
+	});
+
+	test("a missing command the package can answer gets a one-line hint", async () => {
+		const { missingCommandNotes } = await import("../src/guard.ts");
+		assert.match(missingCommandNotes("bash: python: command not found")[0] ?? "", /use `python3`/);
+		assert.match(missingCommandNotes("pip: command not found")[0] ?? "", /python3 -m pip/);
+		assert.match(missingCommandNotes("line 4: busybox_job: command not found")[0] ?? "", /is a pi tool/);
+		assert.match(missingCommandNotes("launch.sh: line 5: setsid: command not found")[0] ?? "", /busybox <applet>/);
+		assert.deepEqual(missingCommandNotes("mypy: command not found"), [], "unknown names get no prose");
+	});
+
 	test("the override marker declares a merge intentional", () => {
 		assert.ok(hasOverride(`cmd >log 2>&1 & ${OVERRIDE_MARKER}`));
 		assert.ok(hasOverride("cmd 2>&1 # pitime-safe"));

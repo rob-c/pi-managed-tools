@@ -406,8 +406,8 @@ describe("starting, and refusing to", () => {
 		for (let running = 0; running < JOB_LIMIT; running++) assert.equal(limitRefusal(running), undefined);
 		const refusal = limitRefusal(JOB_LIMIT) ?? "";
 		assert.match(refusal, /^Not started: 8 jobs are already running and the limit is 8\./);
-		assert.match(refusal, /busybox_job action=list/);
-		assert.match(refusal, /busybox_job action=stop job=<id>/);
+		assert.match(refusal, /\{"action":"list"\}/);
+		assert.match(refusal, /\{"action":"stop","job":"<id>"\}/);
 		assert.equal(limitRefusal(2, 2) !== undefined, true);
 	});
 
@@ -471,7 +471,7 @@ describe("starting, and refusing to", () => {
 		assert.match(textOf(await tool.execute("t", { action: "start" })), /start needs 'shell'/);
 		const noId = await tool.execute("t", { action: "status" });
 		assert.equal(noId.isError, true);
-		assert.match(textOf(noId), /needs 'job'.*there are no jobs.*action=list/);
+		assert.match(textOf(noId), /needs 'job'.*there are no jobs.*\{action:"list"\}/);
 		assert.match(textOf(await tool.execute("t", { action: "stop", job: "J99" })), /^no job J99; there are no jobs/);
 		assert.match(textOf(await tool.execute("t", { action: "start", shell: "true", wait_for: "" })), /wait_for is empty/);
 		const listed = await tool.execute("t", { action: "list" });
@@ -487,8 +487,8 @@ describe("starting, and refusing to", () => {
 		assert.match(tool.description, /finishes on its own belongs in a normal bash call/);
 		assert.match(tool.description, /stderr lines start with `err\| `/);
 		const guidelines = JOB_TOOL_GUIDELINES.join("\n");
-		assert.match(guidelines, /wait_for=<literal> wait_s=<seconds> instead of `sleep`/);
-		assert.match(guidelines, /action=stop job=<id> when you are done/);
+		assert.match(guidelines, /"wait_for":"<literal>","wait_s":30\}` instead of `sleep`/);
+		assert.match(guidelines, /\{"action":"stop","job":"<id>"\}` when you are done/);
 		assert.deepEqual(tool.promptGuidelines, JOB_TOOL_GUIDELINES);
 	});
 });
@@ -669,7 +669,7 @@ describe("against the real binary", { skip: !existsSync(binary) }, () => {
 		assert.equal(runningJobCount(), JOB_LIMIT);
 		const refused = await start("sleep 30", { wait_s: 0 });
 		assert.equal(refused.isError, true);
-		assert.match(textOf(refused), /^Not started: 8 jobs are already running and the limit is 8\..*action=list.*action=stop job=<id>/);
+		assert.match(textOf(refused), /^Not started: 8 jobs are already running and the limit is 8\..*\{"action":"list"\}.*\{"action":"stop","job":"<id>"\}/);
 		assert.equal(jobFolders().length, JOB_LIMIT);
 		// Let them get as far as running the command: the marker is what pgrep looks for.
 		for (let attempt = 0; attempt < 40 && alive().length < JOB_LIMIT * 2; attempt++) await sleep(50);

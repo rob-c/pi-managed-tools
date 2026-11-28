@@ -57,7 +57,10 @@ import {
 	guardEnabled,
 	guardVerdict,
 	type RunFacts,
+	missingCommandNotes,
 	resultNotes,
+	toolCommandReason,
+	toolCommandVerdict,
 	waitReason,
 	waitVerdict,
 } from "./guard.ts";
@@ -858,6 +861,10 @@ export default function (pi: ExtensionAPI) {
 		if (guardEnabled()) {
 			// `guardVerdict` folds in the search-pipeline exemptions: a merge the model then
 			// pipes or redirects is looking at output, not reading it as a view.
+			// A pi tool's name typed as a program: `busybox_job action=start …` in bash is
+			// `command not found`, and the wording that suggested it read like a command line.
+			const asCommand = toolCommandVerdict(event.input.command);
+			if (asCommand) return { block: true, reason: toolCommandReason(asCommand) };
 			const merge = guardVerdict(event.input.command);
 			if (merge) return { block: true, reason: blockReason(merge) };
 			// A long `sleep` is a blocking wait, not work: measured over 48 h, 508 of them
@@ -944,6 +951,9 @@ export default function (pi: ExtensionAPI) {
 		// that nothing had failed.
 		const notice = header ? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined, { isCpuAware: build?.idleCpu === true }) : undefined;
 		if (notice) before.push(notice);
+		// A `command not found` this package can answer in one line (python → python3, a pi
+		// tool name typed in a script, an applet that a stripped PATH lost).
+		if (header) extra.push(...missingCommandNotes(text));
 		// What the command hid from its own result — or, where the run reported it, what
 		// actually happened: each pipeline stage's status, the directory it ended in.
 		const facts = header ? readRunFacts(header.runId, ctx?.cwd) : undefined;

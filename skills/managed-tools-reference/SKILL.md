@@ -533,9 +533,9 @@ on and at which verbosity/pty mode.
 
 | tool | wraps | use it when |
 |---|---|---|
-| `busybox_peek` | `peek PATH --lines/--around … --format json` | you need the file's `sha256` to guard an edit, lines around a literal match, or a byte-bounded read with a continuation cursor |
-| `busybox_replace` | `busybox replace` (single edit) or `busybox replace --request` (a batch) | you have a version from `busybox_peek` and want stale-input rejection, `dry_run` diffs, and all edits validated before any write |
-| `busybox_run` | `busybox run --timestamps --pty-split --format json`, and `busybox log RUN` when `run_id` is given | you need the structured record rather than the timeline: separate stdout/stderr, artifacts, `--stream timeline`, or a retrieval by `lines`/`match` |
+| `busybox_peek` (a tool, not a command) | `peek PATH --lines/--around … --format json` as its parameters | you need the file's `sha256` to guard an edit, lines around a literal match, or a byte-bounded read with a continuation cursor |
+| `busybox_replace` (a tool, not a command) | the `busybox replace` applet's flags as its parameters | you have a version from `busybox_peek` and want stale-input rejection, `dry_run` diffs, and all edits validated before any write |
+| `busybox_run` (a tool, not a command) | `busybox run --timestamps --pty-split --format json`'s options, and `busybox log RUN` when `run_id` is given | you need the structured record rather than the timeline: separate stdout/stderr, artifacts, `--stream timeline`, or a retrieval by `lines`/`match` |
 
 Both `--sha256` and the tools' `sha256` accept the 12-character prefix `peek` prints. A
 `match` with no `stream` searches stdout and then stderr before reporting NOT_FOUND.
@@ -682,8 +682,9 @@ the `[err]` lines, or `busybox log <R> --stream stderr --match <literal>` instea
 
 **A blocking wait is refused too.** `sleep` of 60 s or more anywhere the shell will run it
 — `sleep 300; tail log`, `sleep 900`, `sleep 2m` — is blocked before running, with the
-rewrite: `busybox_job start "<cmd>"` + `busybox_job wait_for "<line>"`, or
-`waitfor -f PATH` / `waitfor -x "<check>"` / `waitfor -t host:port`. Measured over 48 h of
+rewrite: the `busybox_job` **tool** (`{"action":"start","shell":"<cmd>"}`, then
+`{"action":"status","job":"J1","wait_for":"<line>"}` — a tool call, not a shell command), or in
+bash `busybox waitfor -f PATH` / `-x "<check>"` / `-t host:port`. Measured over 48 h of
 sessions: 508 such calls, median 300 s, longest 3,304 s, and the single thing a human most
 often presses Esc on. A backgrounded `sleep 300 &`, a short sleep (`sleep 5`) and a
 `# pitime-safe` marker are all left alone, and the silence watchdog stays armed for a wait

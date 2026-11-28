@@ -151,9 +151,130 @@ export function detectBlockingWait(command: string): WaitHit | undefined {
 export function waitReason(hit: WaitHit): string {
 	return [
 		`Blocked before running: \`sleep ${hit.seconds}\` inside a bash call (\`${hit.excerpt}\`) is a blocking wait. Measured over 48 h: 508 such calls, median 300 s, the longest 3,304 s — the single thing a human most often presses Esc on, because nothing can watch or steer a turn that is asleep.`,
-		"Wait properly instead: `busybox_job start \"<the long command>\"` then `busybox_job action=status job=<id> wait_for \"<a line it prints>\"`; or `waitfor -f PATH` / `waitfor -x \"<check>\"` / `waitfor -t host:port`; or run the work in the background with its own log and check that log in a later call.",
+		"Wait properly instead: the `busybox_job` **tool** (`{\"action\":\"start\",\"shell\":\"<the long command>\"}` then `{\"action\":\"status\",\"job\":\"J1\",\"wait_for\":\"<a line it prints>\"}` — a tool call, not a shell command); or in bash `busybox waitfor -f PATH` / `busybox waitfor -x \"<check>\"` / `busybox waitfor -t host:port`; or background it with its own log and check that log in a later call.",
 		`If a real sleep is genuinely wanted — testing a timeout, say — use a value under ${BLOCKING_WAIT_SECONDS}s, or declare it with \`${OVERRIDE_MARKER}\`.`,
 	].join("\n");
+}
+
+/**
+ * Pi tools whose names read like shell commands.
+ *
+ * `busybox_job action=start shell=…` in prose looks exactly like a command line, so a model
+ * told to "use busybox_job instead of sleep" types it into bash and gets
+ * `busybox_job: command not found` — measured: six occurrences across three sessions, and
+ * every one was preceded by wording that read this way. The tool names are caught here so a
+ * wasted turn comes back with the call shape instead of a shell error.
+ */
+export const PI_TOOL_NAMES = [
+	"busybox_job",
+	"busybox_run",
+	"busybox_peek",
+	"busybox_replace",
+	"managed_tools",
+	"docs_record",
+	"docs_lookup",
+	"handoff_check",
+	"ralph_start",
+	"ralph_done",
+	"web_search",
+	"generate_image",
+	"edit_image",
+	"upload_image",
+	"convert_document",
+	"subagent",
+] as const;
+
+export interface ToolAsCommandHit {
+	name: string;
+	excerpt: string;
+}
+
+/** The call shape for a tool that was typed as a command, when one is worth naming. */
+function toolCallShape(name: string): string | undefined {
+	switch (name) {
+		case "busybox_job":
+			return '{"action":"start","shell":"<the command>","wait_for":"<a line>","wait_s":30} — then {"action":"status","job":"J1"} or {"action":"stop","job":"J1"}';
+		case "busybox_run":
+			return '{"shell":"<the command>"} — and {"run_id":"R12"} to read a past capture';
+		case "busybox_peek":
+			return '{"path":"src/a.ts","lines":"120:180"}';
+		case "busybox_replace":
+			return '{"path":"src/a.ts","old":"…","new":"…"}';
+		case "managed_tools":
+			return '{"action":"status"}';
+		default:
+			return undefined;
+	}
+}
+
+/** A pi tool name typed where the shell expects a program. */
+export function detectToolAsCommand(command: string): ToolAsCommandHit | undefined {
+	const shell = maskQuotes(stripHeredocs(command));
+	// Every simple-command position: start of line, after a separator, or after `sudo`.
+	const segments = shell.split(/\n|;|&&|\|\||\|/);
+	for (const segment of segments) {
+		const words = segment.trim().split(/\s+/).filter(Boolean);
+		let index = 0;
+		while (index < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] as string) || (words[index] as string) === "sudo")) index++;
+		const first = words[index];
+		if (!first) continue;
+		const name = PI_TOOL_NAMES.find((tool) => tool === first);
+		if (name) return { name, excerpt: words.slice(0, 4).join(" ") };
+	}
+	return undefined;
+}
+
+/** The refusal: it is a tool, here is the call shape, and here is the shell equivalent. */
+export function toolCommandReason(hit: ToolAsCommandHit): string {
+	const shape = toolCallShape(hit.name);
+	const lines = [
+		`Blocked before running: \`${hit.name}\` is a **pi tool**, not a shell command (\`${hit.excerpt}\`), so bash would answer \`command not found\`.`,
+		shape
+			? `Call the tool instead: \`${hit.name}\` with ${shape}.`
+			: `Call the \`${hit.name}\` tool instead of typing its name in bash.`,
+		hit.name === "busybox_job"
+			? "In bash, the command that does the same job is `busybox run -- <cmd>`, and a long one belongs in the `busybox_job` tool."
+			: "Tool names never have a shell form; only `busybox …` applets run in bash.",
+	];
+	return lines.join("\n");
+}
+
+/**
+ * A `command not found` that this package can name the answer to.
+ *
+ * Measured over 24 h: `python: command not found` 13 times, `setsid: command not found`
+ * once (from a script run with a stripped `PATH`, not from this shell), and pi tool names
+ * six times across three sessions. A hint costs one line and saves the retry.
+ */
+export function missingCommandNotes(text: string): string[] {
+	const missing = new Set<string>();
+	for (const match of text.matchAll(/(?:^|\n|: )(?:bash: |sh: )?([A-Za-z][A-Za-z0-9_.-]*): command not found/g)) {
+		missing.add(match[1] as string);
+	}
+	const notes: string[] = [];
+	if (missing.has("python") || missing.has("python2")) {
+		notes.push("`python` is not on PATH in this shell: use `python3`, or `uv run <tool>` inside a project environment.");
+	}
+	if (missing.has("pip") || missing.has("pip3")) {
+		notes.push("`pip` is not on PATH: use `python3 -m pip …`, or `uv pip install …` in a project.");
+	}
+	const asTool = [...missing].find((name) => (PI_TOOL_NAMES as readonly string[]).includes(name));
+	if (asTool) {
+		notes.push(`\`${asTool}\` is a pi tool, not a program — call it as a tool (a script cannot run it either).`);
+	}
+	if (missing.size > 0 && notes.length === 0) {
+		// The applet directory is only on this shell's PATH: a script started with a stripped
+		// environment loses it, and `busybox <applet>` is the portable spelling.
+		const applet = [...missing].some((name) => /^(setsid|timeout|nohup|xxd|hexdump|unzip|nproc|waitfor|sha256sum)$/.test(name));
+		if (applet) notes.push("that name is a busybox applet here: `busybox <applet> …` works even when a script runs with a stripped `PATH`.");
+	}
+	return notes;
+}
+
+/** Both tool-name guards, so a call site has one decision to make. */
+export function toolCommandVerdict(command: string): ToolAsCommandHit | undefined {
+	if (hasOverride(command)) return undefined;
+	return detectToolAsCommand(command);
 }
 
 /** One decision for a blocking wait, exemptions included. */

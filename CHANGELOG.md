@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+**A tool name typed as a command is refused, and the wording that invited it is gone.**
+`busybox_job action=start shell=…` reads exactly like a command line, so a model told to use
+it instead of `sleep` typed it into bash: six `busybox_job: command not found` occurrences
+across three sessions, each preceded by wording that looked like shell.
+
+- **Every mention is now visibly a tool call** — `{"action":"start","shell":"…"}` — in the
+  `busybox_job` description, its guidelines, its refusals, the wait guard's rewrite, and both
+  skills.
+- **A pi tool name in command position is blocked before running**, with the call shape and
+  the bash equivalent (`busybox run -- <cmd>`): `busybox_job`, `busybox_run`, `busybox_peek`,
+  `busybox_replace`, `managed_tools` and ten others. Quotes, comments, heredocs and arguments
+  are ignored, so `rg busybox_job src/` and `echo busybox_job` still run.
+- **A `command not found` the package can answer gets one line on the result**: `python` →
+  `python3` (13 occurrences in 24 h), `pip` → `python3 -m pip`, a pi tool name → "a script
+  cannot run it either", a busybox applet → `busybox <applet>` works with a stripped `PATH`.
+- **`python` is not on PATH here** is now stated per turn, with `uv run` as the project case.
+
+Testbench: 245 checks over 26 scenarios (new `tool-as-command`), 466 unit tests.
+
+## [Unreleased]
+
 **Block-waiting is refused, and the watchdog stops being disarmed exactly when it matters.**
 Found by reading 48 h of session logs (8 sessions, 18,851 tool calls): 508 bash calls slept
 100 s or more — median 300 s, p90 1,501 s, longest 3,304 s — and they are what a human most
