@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+**A long-session treadmill: does the plugin make many-turn development more stable?**
+`npm run treadmill` (`scripts/treadmill-long.mjs`) runs the same many-turn session twice — once
+with the package installed as a local path, once with no package at all — and reports the
+**shape** of the session rather than a single score: the progress curve after every turn, stuck
+turns, commands retried after they had already failed, refused calls, deadline and silence
+kills, tool errors, result bytes and tool calls. `--selftest` proves the fixture with no model
+in the loop (stubs 0/30, a reference implementation 30/30, tampering detected).
+
+Two things calibration already established:
+
+- **The grader was cheatable.** The first version scored with the fixture's own `check.py`, and
+  a control run scored 10/10 by *editing the checker*. Scoring now uses a private grader
+  written for each measurement, and any change to `check.py` is reported as `tampered`.
+- **Volume is not difficulty.** `glm-5.3-flash` solved 30 checks in one turn, and 90 checks
+  (`--repeats 3`) in four tool calls — writing one file with ninety copy-paste-able functions.
+  A curve needs a weaker model or genuinely sequential work; the flags are there for it, and
+  the default reports honestly when a run finished in a single turn.
+
+## [Unreleased]
+
 **Built for long sessions and small models: a session ledger, and a staleness signal.**
 
 - **The session ledger.** Refusals, deadline kills, silence kills and missing commands are

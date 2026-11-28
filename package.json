@@ -54,7 +54,8 @@
 		"typecheck": "tsc -p .",
 		"verify": "./scripts/verify.sh",
 		"testbench": "node scripts/testbench.mjs",
-		"measure:timing": "node scripts/measure-timing-value.mjs"
+		"measure:timing": "node scripts/measure-timing-value.mjs",
+		"treadmill": "node scripts/treadmill-long.mjs"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",
