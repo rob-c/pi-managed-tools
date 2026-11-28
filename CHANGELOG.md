@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+**Three plugin problems the last 24 h of logs exposed.**
+
+- **The job path refused what the bash path allows.** `busybox_job` carried its own merge
+  check, so `… 2>&1 | tail -40` was refused inside a job while the identical bash call ran
+  (7 refusals in 24 h). It now uses the same verdict as bash — search exemption, tool-name
+  guard and all — so the two paths cannot disagree.
+- **The default deadline was cutting real work.** 53 calls in 24 h were killed at 120 s, and
+  they were test suites and long edits: `timeout 1800 … -m pytest`, `git stash push`, an
+  append to a test file. A command whose text names a runner (`pytest`, `npm test`,
+  `cargo build`, `make`, `go test`, `ctest`, `mypy`, …) now starts from a **600 s** baseline;
+  and a deadline kill **doubles this session's default** (capped at 600 s) with one line on
+  the next result saying what it is. `timeout` on a call still wins, and
+  `PI_MANAGED_TOOLS_TIMEOUT` still sets the base.
+- **`AMBIGUOUS_MATCH` cost a second turn.** Twelve failures in 24 h: the applet names the
+  candidate line numbers but not their text, so the model went and looked. `busybox_replace`
+  now reads those lines and shows them — `1: same` — with the fix: “pass `expect: 2` to
+  replace all of them, or include more context to pick one”.
+
+Gates: 469 tests, testbench 245/245 over 26 scenarios.
+
+## [Unreleased]
+
 **A tool name typed as a command is refused, and the wording that invited it is gone.**
 `busybox_job action=start shell=…` reads exactly like a command line, so a model told to use
 it instead of `sleep` typed it into bash: six `busybox_job: command not found` occurrences

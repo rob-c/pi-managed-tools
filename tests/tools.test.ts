@@ -1500,3 +1500,26 @@ describe("tools that leave the registry", () => {
 		assert.equal(state.installed?.fd, "10.5.2", "managed tools are untouched");
 	});
 });
+
+describe("busybox_replace on an ambiguous match", () => {
+	test("names the candidate lines so one retry is enough", async () => {
+		const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const dir = mkdtempSync(join(tmpdir(), "amb-"));
+		const path = join(dir, "a.txt");
+		writeFileSync(path, "same\nmiddle\nsame\n");
+		const tools: any[] = [];
+		const { registerAgentTools } = await import("../src/agenttools.ts");
+		registerAgentTools({ registerTool: (tool: any) => tools.push(tool) } as any, join(process.env.HOME ?? "", ".pi/agent/bin"));
+		const replace = tools.find((tool) => tool.name === "busybox_replace");
+		const result = await replace.execute("c", { path, edits: [{ old: "same", new: "other" }] }, undefined, undefined, undefined);
+		const text = (result.content?.[0]?.text ?? "") as string;
+		assert.equal(result.isError, true);
+		assert.match(text, /AMBIGUOUS_MATCH/);
+		assert.match(text, /The candidates, so you can widen/, text.slice(0, 200));
+		assert.match(text, /1: same/, "shows what is on the line");
+		assert.match(text, /Pass `expect: 2`/, "names the fix");
+		rmSync(dir, { recursive: true, force: true });
+	});
+});

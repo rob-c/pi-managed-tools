@@ -411,6 +411,16 @@ describe("starting, and refusing to", () => {
 		assert.equal(limitRefusal(2, 2) !== undefined, true);
 	});
 
+	test("the job path uses the same verdict as bash, search exemption included", () => {
+		// A merge the job then pipes onward is a search, not a view: it must run, exactly as
+		// the identical bash call does (measured: 7 refusals of `… 2>&1 | tail -40` in 24 h).
+		assert.equal(mergeRefusal("make 2>&1 | tail -5"), undefined);
+		assert.equal(mergeRefusal("pytest -q 2>&1 | grep -E 'passed|failed'"), undefined);
+		// The bare reflex is still refused, and so is a pi tool name typed as a command.
+		assert.match(mergeRefusal("make 2>&1")?.text ?? "", /merges stderr into stdout/);
+		assert.match(mergeRefusal("busybox_job action=list")?.text ?? "", /is a \*\*pi tool\*\*/);
+	});
+
 	test("a stream merge at the tail is refused like a bash call's, unless declared or the guard is off", () => {
 		const refusal = mergeRefusal("npm run dev 2>&1", {});
 		assert.equal(refusal?.label, "2>&1");

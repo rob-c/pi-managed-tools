@@ -21,7 +21,7 @@
  * session start machinery. Every guarantee they expose belongs to the binary; this
  * module only builds argv, parses JSON and renders text.
  */
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { blockReason, guardEnabled, guardVerdict, toolCommandReason, toolCommandVerdict, waitReason, waitVerdict } from "./guard.ts";
@@ -58,6 +58,28 @@ interface ToolOutcome {
 	content: { type: "text"; text: string }[];
 	details: Record<string, unknown> | undefined;
 	isError?: boolean;
+}
+
+/**
+ * The candidate lines for an ambiguous replacement, read from the file.
+ *
+ * Measured over 24 h: twelve `AMBIGUOUS_MATCH` failures, each costing a turn — the applet
+ * names the line numbers but not what is on them, so the model went and looked. Reading them
+ * here turns that into one file read. Works off the message that is actually shown, because
+ * the applet reports this error in text mode as well as in JSON.
+ */
+function ambiguousContexts(message: string, path: string | undefined, maxLines = 4): string {
+	if (!path || !message.includes("AMBIGUOUS_MATCH") || !existsSync(path)) return "";
+	const tail = message.slice(message.indexOf("candidate lines:")).split("\n")[0] ?? "";
+	const lines = [...tail.matchAll(/\d{1,7}/g)].map((match) => Number(match[0])).filter((line) => line > 0).slice(0, maxLines);
+	if (lines.length === 0) return "";
+	try {
+		const file = readFileSync(path, "utf-8").split("\n");
+		const shown = lines.map((line) => `  ${line}: ${(file[line - 1] ?? "").trim().slice(0, 120)}`);
+		return `\nThe candidates, so you can widen \`old\` without a search:\n${shown.join("\n")}\nPass \`expect: ${lines.length}\` to replace all of them, or include more context to pick one.`;
+	} catch {
+		return "";
+	}
 }
 
 export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
@@ -247,7 +269,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 								content: [
 									{
 										type: "text",
-										text: `${checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : "replace printed no result")}\nNo files changed: the edits were checked together before any was written.`,
+										text: `${checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : "replace printed no result")}${ambiguousContexts(checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : ""), params.path)}\nNo files changed: the edits were checked together before any was written.`,
 									},
 								],
 								details: { replace: check.json ?? undefined, exit: check.status, preflight: true },
@@ -266,7 +288,10 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				const failure = describeAppletFailure(result);
 				const payload = result.json;
 				return {
-					content: [{ type: "text", text: failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true }) : "replace printed no result") }],
+					content: [{ type: "text", text: (() => {
+						const shown = failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true }) : "replace printed no result");
+						return shown + ambiguousContexts(shown, params.path);
+					})() }],
 					details: { replace: payload ?? undefined, exit: result.status },
 					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
 				};

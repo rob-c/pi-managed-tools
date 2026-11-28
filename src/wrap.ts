@@ -710,6 +710,24 @@ export function idleSecondsFor(options: {
 	return options.idleSeconds;
 }
 
+/**
+ * The deadline a known long runner gets when nobody asked for one.
+ *
+ * Measured over 24 h: 53 calls were killed by the default 120 s, and they were real work —
+ * `timeout 1800 … -m pytest`, `git stash push`, an append to a test file. The default exists
+ * to stop hangs, not test suites, so a command whose text names a runner starts from ten
+ * minutes instead.
+ */
+export const LONG_COMMAND_SECONDS = 600;
+
+const LONG_RUNNER =
+	/(?:^|[\s;&|=(\"'])(?:pytest|py\.test|tox|nox|cargo\s+(?:test|build|check|bench)|go\s+(?:test|build|vet)|npm\s+(?:test|run\s+build|ci)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|jest|vitest|mocha|rspec|rake|ctest|cmake|make|bazel|gradle|mvn|dotnet\s+(?:test|build)|sphinx-build|mkdocs\s+build|mypy|ruff\s+check|tsc\b)(?:[\s;&|)]|$)/;
+
+/** The longer baseline for a command that names a test/build runner, else undefined. */
+export function longCommandSeconds(command: string): number | undefined {
+	return LONG_RUNNER.test(command) ? LONG_COMMAND_SECONDS : undefined;
+}
+
 /** `PI_MANAGED_TOOLS_IDLE=<seconds>` changes it; `0`/`off` removes the watchdog. */
 export function readIdleTimeout(env: NodeJS.ProcessEnv = process.env): number {
 	const raw = (env.PI_MANAGED_TOOLS_IDLE ?? "").trim().toLowerCase();

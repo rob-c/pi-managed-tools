@@ -917,11 +917,13 @@ describe("the timeline wrapper on every bash call", () => {
 	test("a plain command is run through busybox run --timestamps", onlyOnPosix, () => {
 		const agentDir = join(temp, "agent-wrap");
 		const binDir = seedBusybox(agentDir);
-		const command = wrapOne(agentDir, "pytest -q tests/");
+		// A known long runner gets the ten-minute baseline; the takeover rule is asserted on a
+		// plain command below.
+		const command = wrapOne(agentDir, "ls -la");
 		assert.ok(command.startsWith(`'${binDir}/busybox' run --timestamps`), command);
 		// The child keeps pi's shell, so [[ ]] and arrays still work.
 		// The command shares its first line with the trap that reports how the shell ended.
-		assert.match(command, /-- '\/bin\/bash' -c 'trap .* EXIT; pytest -q tests\/'$/);
+		assert.match(command, /-- '\/bin\/bash' -c 'trap .* EXIT; ls -la'$/);
 		// Flags the build said it has, and nothing that prunes a root every session shares.
 		assert.match(command, /run --timestamps --stamp-ns --max-bytes 48000 --pty-split --timeout 120 -W 120 /);
 		assert.doesNotMatch(command, /--prune/);

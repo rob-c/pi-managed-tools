@@ -92,6 +92,7 @@ import {
 	applySettings,
 	describeVerbosity,
 	isWrapped,
+	longCommandSeconds,
 	PERL_PRELUDE,
 	PERL_PRELUDE_NAME,
 	PIPESTATUS_FILE,
@@ -163,6 +164,16 @@ function compactStampsEnabled(): boolean {
 function ageOutEnabled(): boolean {
 	return readSwitch(process.env.PI_MANAGED_TOOLS_AGE_OUT, true);
 }
+
+/**
+ * The deadline this session grew to after a deadline kill.
+ *
+ * Measured over 24 h: 53 calls were killed at the default 120 s and they were real work
+ * (`timeout 1800 … -m pytest`, `git stash push`, an append to a test file). A kill now
+ * doubles what was needed, capped at ten minutes, and the notice says so — the default
+ * stops hangs; it should not cut the same suite every time.
+ */
+let escalatedDeadline = 0;
 
 /** Absolute host paths replaced in this process, reported by /managed-tools status. */
 let rewrittenPaths = 0;
@@ -328,7 +339,11 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 	const asked = typeof timeoutSeconds === "number" && timeoutSeconds > 0 ? timeoutSeconds : undefined;
 	// Never 0: `run --timeout 0` fires at once (measured: `timeout: 1` ended an `echo` at 2 ms
 	// with a TIMEOUT notice and no output).
-	const budget = asked ? Math.max(1, Math.ceil(asked - 1)) : wrap.timeoutSeconds > 0 ? wrap.timeoutSeconds : undefined;
+	// With no caller deadline: a known long runner starts at ten minutes, then whatever this
+	// session escalated to after a deadline kill, then the configured default.
+	const longRunner = longCommandSeconds(command);
+	const fallback = wrap.timeoutSeconds > 0 ? Math.max(longRunner ?? 0, escalatedDeadline, wrap.timeoutSeconds) : longRunner;
+	const budget = asked ? Math.max(1, Math.ceil(asked - 1)) : fallback && fallback > 0 ? fallback : undefined;
 	const wrapped = wrapCommand(command, {
 		busybox: busyboxBinaryPath(BIN_DIR),
 		shell: piShell(),
@@ -795,6 +810,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		escalatedDeadline = 0;
 		// Settings from pi's own settings file, under the environment: `managedTools` there
 		// holds the same knobs the PI_MANAGED_TOOLS_* variables do.
 		applySettings((pi as { getSettings?: () => unknown }).getSettings?.());
@@ -951,6 +967,17 @@ export default function (pi: ExtensionAPI) {
 		// that nothing had failed.
 		const notice = header ? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined, { isCpuAware: build?.idleCpu === true }) : undefined;
 		if (notice) before.push(notice);
+		// A deadline kill raises this session's default, and the next call says so rather
+		// than being cut at the same window again.
+		if (header?.timedOut) {
+			const raised = Math.min(600, Math.max(240, Math.round((header.durationMs ?? 120_000) / 1000) * 2));
+			if (raised > escalatedDeadline) {
+				escalatedDeadline = raised;
+				before.push(
+					`This session's bash deadline is now ${raised}s (it was ${wrap.timeoutSeconds}s). Pass \`timeout\` on a call to choose your own, or call \`managed_tools\` with action "status" to see the current settings.`,
+				);
+			}
+		}
 		// A `command not found` this package can answer in one line (python → python3, a pi
 		// tool name typed in a script, an applet that a stripped PATH lost).
 		if (header) extra.push(...missingCommandNotes(text));

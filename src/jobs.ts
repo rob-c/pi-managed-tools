@@ -49,7 +49,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { busyboxAvailable, busyboxBinaryPath } from "./agenttools.ts";
-import { blockReason, detectTailMerge, guardEnabled, hasOverride } from "./guard.ts";
+import { blockReason, guardEnabled, guardVerdict, toolCommandReason, toolCommandVerdict } from "./guard.ts";
 import { UNBUFFERED_ENV } from "./wrap.ts";
 
 /** How many jobs may be running at once. */
@@ -457,8 +457,13 @@ export function limitRefusal(running: number, limit: number = JOB_LIMIT): string
  */
 export function mergeRefusal(shell: string, env: NodeJS.ProcessEnv = process.env): { text: string; label: string } | undefined {
 	if (!guardEnabled(env)) return undefined;
-	const merge = detectTailMerge(shell);
-	if (!merge || hasOverride(shell)) return undefined;
+	// The same verdict the bash path uses: a merge the job then pipes or redirects is a
+	// search, not a view. This path had its own narrower check, so `… 2>&1 | tail -40` was
+	// refused inside a job while the identical bash call ran (measured: 7 in 24 h).
+	const asCommand = toolCommandVerdict(shell);
+	if (asCommand) return { text: toolCommandReason(asCommand), label: `${asCommand.name} as a command` };
+	const merge = guardVerdict(shell);
+	if (!merge) return undefined;
 	return { text: blockReason(merge), label: merge.label };
 }
 

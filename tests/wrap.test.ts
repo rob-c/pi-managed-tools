@@ -125,6 +125,24 @@ describe("the wrapper itself", () => {
 		assert.ok(!brief.includes("--timestamps"));
 	});
 
+	test("a known long runner gets a ten-minute baseline, ordinary commands do not", async () => {
+		const { longCommandSeconds, LONG_COMMAND_SECONDS } = await import("../src/wrap.ts");
+		assert.equal(LONG_COMMAND_SECONDS, 600);
+		for (const command of [
+			"pytest -q",
+			"cd x && timeout 1800 .venv/bin/python -m pytest -x",
+			"npm test",
+			"cargo build --release",
+			'busybox sh -c "make -j8"',
+			"go test ./...",
+		]) {
+			assert.equal(longCommandSeconds(command), 600, `${command} is a long runner`);
+		}
+		for (const command of ["ls -la", "git stash push -m wip", "rg TODO src/", "cat f | head"]) {
+			assert.equal(longCommandSeconds(command), undefined, `${command} is not`);
+		}
+	});
+
 	test("the silence watchdog rides with any deadline, and turns off with the knob", () => {
 		const out = wrapCommand("ls -la", { ...BASE, timeoutSeconds: 30, idleSeconds: 120, noEnv: true }) ?? "";
 		assert.match(out, /--timeout 30/, "the deadline is emitted");
