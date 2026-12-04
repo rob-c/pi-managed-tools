@@ -68,23 +68,48 @@ export function liveEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 export interface LiveHandshake {
-	/** Where the guest writes the path of its run folder. */
+	/** Where the guest (or `run --ready-file`) writes the path of its run folder. */
 	file: string;
-	/** The line to put at the very front of the guest script. */
+	/** The line to put at the very front of the guest script (empty when using `--ready-file`). */
 	prelude: string;
-	/** The run folder, once the guest has said which it is. */
+	/** Path to hand to `run --ready-file`, when using the native ready-file handshake. */
+	readyFile?: string;
+	/** The run folder, once the guest or `run --ready-file` has said which it is. */
 	runDir(): string | undefined;
+	/** Parsed `run`/`dir`/`pgid` from a `--ready-file` payload, once written. */
+	readyInfo?(): { run?: string; dir?: string; pgid?: number } | undefined;
 	cleanup(): void;
+}
+
+/**
+ * Parse a `run --ready-file` payload (`run=R…\ndir=…\npgid=…`) or a legacy single-line path.
+ */
+export function parseReadyFile(text: string): { run?: string; dir?: string; pgid?: number } | undefined {
+	const trimmed = text.trim();
+	if (!trimmed) return undefined;
+	const dirMatch = /^dir=(.+)$/m.exec(trimmed);
+	if (dirMatch) {
+		const dir = (dirMatch[1] as string).trim();
+		if (!isAbsolute(dir)) return undefined;
+		const run = /^run=(.+)$/m.exec(trimmed)?.[1]?.trim();
+		const pgidRaw = /^pgid=(\d+)$/m.exec(trimmed)?.[1];
+		const pgid = pgidRaw ? Number(pgidRaw) : undefined;
+		return { dir, ...(run ? { run } : {}), ...(pgid !== undefined ? { pgid } : {}) };
+	}
+	if (isAbsolute(trimmed)) return { dir: trimmed };
+	return undefined;
 }
 
 /**
  * A private file for one call, and the line that fills it in.
  *
  * Its own folder (0700, from `mkdtemp`), so nothing else on the machine can point the
- * feed at a file of its choosing. Undefined on Windows, where the guest is not a POSIX
- * shell; the call then simply has no live view.
+ * feed at a file of its choosing. When `options.readyFile` is true (`run --ready-file`),
+ * no shell prelude is injected at all — `run` atomically writes `run/dir/pgid` directly
+ * to `readyFile` once the child starts. Undefined on Windows, where the guest is not a
+ * POSIX shell; the call then simply has no live view.
  */
-export function liveHandshake(plat: string = process.platform): LiveHandshake | undefined {
+export function liveHandshake(plat: string = process.platform, options: { readyFile?: boolean } = {}): LiveHandshake | undefined {
 	if (plat === "win32") return undefined;
 	let folder: string;
 	try {
@@ -92,26 +117,36 @@ export function liveHandshake(plat: string = process.platform): LiveHandshake | 
 	} catch {
 		return undefined;
 	}
-	const file = join(folder, "run");
-	let found: string | undefined;
+	const useReady = options.readyFile === true;
+	const file = join(folder, useReady ? "ready" : "run");
+	let found: { run?: string; dir?: string; pgid?: number } | undefined;
+	const readReady = (): { run?: string; dir?: string; pgid?: number } | undefined => {
+		if (found) return found;
+		let text: string;
+		try {
+			text = readFileSync(file, "utf-8");
+		} catch {
+			return undefined;
+		}
+		const parsed = parseReadyFile(text);
+		// Half-written, empty (the variable was unset: an old build) or not a folder: not yet.
+		if (!parsed?.dir || !existsSync(parsed.dir)) return undefined;
+		found = parsed;
+		return found;
+	};
 	return {
 		file,
-		// The braces matter: a redirect that cannot be opened is reported by the shell itself,
-		// on the stderr in force *around* the command — which `2>/dev/null` on the same command
-		// does not cover, and the message would land in the command's own stderr.
-		prelude: `{ printf '%s\\n' "$BUSYBOX_RUN_DIR" >${shellQuote(file)}; } 2>/dev/null; `,
+		// When `run --ready-file` is used, nothing is prepended to the guest script.
+		// Otherwise the braces matter: a redirect that cannot be opened is reported by the
+		// shell itself, on the stderr in force *around* the command — which `2>/dev/null` on
+		// the same command does not cover, and the message would land in the command's own stderr.
+		prelude: useReady ? "" : `{ printf '%s\\n' "$BUSYBOX_RUN_DIR" >${shellQuote(file)}; } 2>/dev/null; `,
+		...(useReady ? { readyFile: file } : {}),
 		runDir() {
-			if (found) return found;
-			let text: string;
-			try {
-				text = readFileSync(file, "utf-8").trim();
-			} catch {
-				return undefined;
-			}
-			// Half-written, empty (the variable was unset: an old build) or not a folder: not yet.
-			if (!isAbsolute(text) || !existsSync(text)) return undefined;
-			found = text;
-			return found;
+			return readReady()?.dir;
+		},
+		readyInfo() {
+			return readReady();
 		},
 		cleanup() {
 			rmSync(folder, { recursive: true, force: true });

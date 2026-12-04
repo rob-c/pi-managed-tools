@@ -130,7 +130,7 @@ tools:
 | `miller` | [johnkerl/miller](https://github.com/johnkerl/miller) | `bash` only | `<agent dir>/bin/mlr` |
 | `sd` | [chmln/sd](https://github.com/chmln/sd) | `bash` only | `<agent dir>/bin/sd` |
 | `difftastic` | [Wilfred/difftastic](https://github.com/Wilfred/difftastic) | `bash` only | `<agent dir>/bin/difft` |
-| `busybox` | [rob-c/busybox-static](https://github.com/rob-c/busybox-static) | **every `bash` call**, plus three model tools | `<agent dir>/bin/busybox` (276 applets on Darwin, 62 exposed by name in `<agent dir>/busybox-applets`) |
+| `busybox` | [rob-c/busybox-static](https://github.com/rob-c/busybox-static) | **every `bash` call**, plus four model tools + `busybox_job` | `<agent dir>/bin/busybox` (release 0.8.0: 311 applets on Darwin, 75 exposed by name in `<agent dir>/busybox-applets`) |
 
 That download logic lives in `dist/utils/tools-manager.js` of
 `@earendil-works/pi-coding-agent`: `ensureTool()` downloads the latest release
@@ -212,9 +212,9 @@ curated applet names, see *BusyBox applet names on PATH*), then the user's own
   here that deliberately manages a tool whose job is managing other versions.
 - **`busybox` is a multicall binary** that dispatches on `argv[0]`, so it is only
   installed under the name `busybox` — renaming or copying it breaks every applet.
-  Use it as `busybox <applet>`, or by the bare applet name for the 62 in the
+  Use it as `busybox <applet>`, or by the bare applet name for the 75 in the
   curated list (below). **Never run `busybox --install -s <dir>`**: in pi's bin
-  directory, which is first on `PATH`, that would put 276 applets ahead of the real
+  directory, which is first on `PATH`, that would put 311 applets ahead of the real
   coreutils, including `sh`, `rm`, `mount` and `init`. The package links a curated
   set into its own directory instead. Per-applet read-only vs mutating
   classification is in the `busybox-applets` skill.
@@ -263,7 +263,7 @@ Four surfaces, in order of how reliably they reach the model:
    not do for one-liners.
 
 `/managed-tools status` reports how many absolute paths were rewritten this session,
-how many applet names are linked (62 with the default policy), and what the installed
+how many applet names are linked (75 with the default policy on 0.8.0), and what the installed
 build says about itself (`busybox --caps`: version, applet count, features) — which is
 the only honest answer when a binary was installed by hand ahead of a release.
 
@@ -276,20 +276,21 @@ in the bin directory, because PATH order is the only thing that decides which bu
 a bare name runs and two names in one directory have no order. The dedicated static
 builds stay first.
 
-The default list is curated, not "all 276":
+The default list is curated, not "all 311":
 
 - **In** when the host may not have the tool (`cpio`, `dpkg-deb`, `rpm2cpio`,
+  `zstd`, `unzstd`, `zstdcat`, `uncompress`, `unlzop`, `lzopcat`,
   `nproc`, `setsid`, `sha3sum`, `uuidgen`, `ipcalc`, `wget`, ...), when the busybox
   implementation accepts the flags anyone actually passes (`xxd`, `hexdump`, `od`,
-  `strings`, `gzip`, `unzip`, `timeout`, ...), or when it is an agent-facing applet
+  `strings`, `gzip`, `unzip`, `timeout`, `tree` on builds with `tree-flags`, ...), or when it is an agent-facing applet
   with a distinctive name and no side effects (`peek`, `waitfor`, `doctor`, `brief`,
-  `why`, `patchcheck`).
+  `why`, `patchcheck`, `semver`, `codec`, `codestat`, `procinfo`, `cert`, `ports`).
 - **Out** whenever a host build is near-universal and functionally richer, so no
   working command changes meaning: `sed`, `grep`, `find`, `awk`, `tar`, `diff`,
   `ls`, `cat`, `cp`, `mv`, `rm`, `ln`, `chmod`, `stat`, `df`, `du`, `ps`, `kill`,
-  `bc`, `mktemp`, `which`, `date`, `patch` and `tree` (busybox `tree` takes a
-  directory and no flags, so the usual `tree -L 2` fails). So do `replace`, `run`,
-  `log`, `bench`, `check`, `json` and `snapshot`: some run a command, some write a file,
+  `bc`, `mktemp`, `which`, `date` and `patch`. So do `replace`, `writefile`, `run`,
+  `log`, `job`, `bench`, `check`, `json`, `yaml`, `toml`, `dotenv`, `xml`, `lua`,
+  `sqlite`, `http`, `zip`, `ast`, `index`, `fswatch` and `snapshot`: some run a command, some write a file,
   and the rest are names a project script or another tool already owns. Everything left
   out stays reachable as `busybox <applet>`, which is a deliberate act.
 - **Never**, under any policy: shells (`sh`, `ash`, `hush`, `login`, `su`), boot and
@@ -314,9 +315,12 @@ curated applet names are bare on `PATH` too; the names that are *not* linked nee
 description* to the system prompt and nothing else, so this description is the
 advert: it sets the preference order (these binaries over the system ones), names all
 twenty-four tools, and routes to the reference for flags.
-- **`busybox-applets`** — loaded on demand, only when busybox is in play. All 276
+- **`busybox-applets`** — loaded on demand, only when busybox is in play. All 311
   applets classified read-only / mutating / destructive / exec, with the flags that
-  cause a write, plus the contract the six agent-facing applets share.
+  cause a write, plus the contract the agent-facing applets share.
+- **`busybox-lua`** — loaded on demand. Built-in Lua 5.4.7 scripting via `busybox lua`
+  and its 12 `bb.*` helpers (JSON, PCRE2, SQLite 3, tree-sitter AST, SHA-256, Zstd,
+  glob, and atomic file I/O) with exact argument orders and worked recipes.
 - **`managed-tools-reference`** — loaded on demand. The exact flag set and one
   or two worked examples per tool, transcribed from the binaries this package
   installs rather than from upstream docs, because the versions are pinned.
@@ -587,33 +591,46 @@ and an AddressSanitizer build refuses to run under one.
 pi has no background mode: a dev server in a bash call ends in a `TIMEOUT`, and `&` loses
 the output. `busybox_job` starts a command under its own `busybox run`, returns a job id,
 and then: `status` gives only the output that is new (stderr lines marked `err| `),
-`wait_for` returns the moment a literal appears and says whether it did, `stop` ends the
-whole process group. Jobs are stopped when the session ends; at most eight run at once.
+`wait_for` returns the moment a literal appears and says whether it did, `send` delivers
+live stdin (`input`/`raw`/`eof` when started with `interactive: true`), signals (`signal`),
+or PTY `resize` over `run --ctl`, and `stop` ends the whole process group. Jobs are stopped
+when the session ends; at most eight run at once.
 
-### Agent-facing applets and the three tools
+### Agent-facing applets and the four tools
 
-The packaged build carries fifteen applets that exist for a coding agent rather than a
-shell, and they share one contract: text by default, `--format json` with
-`"schema":1` on request, explicit byte budgets, `shown_bytes`/`truncated` always
-reported, and exit codes that never use 124 or 128+N.
+The packaged 0.8.0 build carries 44 agent-facing applets (plus embedded Lua 5.4, SQLite 3
+with JSON1/FTS5, zstd, PCRE2, libyaml, Mbed TLS 3.6, and 14 tree-sitter grammars), and they
+share one contract: text by default, `--format json` with `"schema":1` on request, explicit
+byte budgets, `shown_bytes`/`truncated` always reported, and exit codes that never use 124
+or 128+N.
 
 | applet | what it adds |
 |---|---|
 | `peek FILE -l A:B` | numbered lines **and** the file's `sha256` from the same bytes, a `--from-byte` continuation, merged `--around` windows, binary input flagged rather than dumped |
-| `replace FILE --old S --new S` | literal replacement validated against the whole file before any write, `--expect N`, `--sha256` precondition, atomic write, `--dry-run` diff, `flock` for cooperating writers |
-| `run -- CMD...` | exec argv verbatim or `--shell`, stdout/stderr captured to 0600 artifacts, bounded head+tail view, own deadline and process-group cleanup |
-| `log RUN` | re-read a capture by `--lines`, `--match` (literal), `--context`, `--stream`, `--meta` |
-| `waitfor` | bounded `--file`/`--tcp`/`--unix`/`--http` readiness with one deadline |
-| `doctor` | cwd, argv[0] resolution, shell, writable temp, `--deps a,b` paths — no environment dump |
+| `replace FILE --old S --new S` | literal replacement validated against the whole file before any write, `--expect N`, `--sha256` precondition, atomic write, transactional multi-edit (`atomic: true`), native `candidate_lines`, `--dry-run` diff, `flock` for cooperating writers |
+| `writefile PATH` | atomic create/overwrite via temp+rename with `--must-not-exist` (`ALREADY_EXISTS`), `--sha256` CAS (`STALE_INPUT`), `--mkdir`, `--mode`, and `--dry-run` |
+| `run -- CMD...` | exec argv verbatim or `--shell`, stdout/stderr captured to 0600 artifacts, bounded head+tail view, `--ready-file`, `--run-dir`, `--no-stdin`, `--ctl`, `--prune-age`, `-t --brief`, own deadline and process-group cleanup |
+| `log RUN` | re-read or tail (`--follow --wait-for`) a capture by `--lines`, `--match` (literal), `--context`, `--stream`, `--meta`, `--summary`, `--around-gap` |
+| `waitfor` | bounded `--file`/`--tcp`/`--unix`/`--http` (HTTP & HTTPS)/`--file-match`/`--glob`/`-x` readiness with one deadline |
+| `doctor` | cwd, argv[0] resolution, shell, writable temp, `--deps a,b` paths, `--project` manifest detection — no environment dump |
+| `ast` / `outline` / `index` | tree-sitter symbol extraction (`ast def` with `sha256`), S-expression queries, structural diffs, and incremental SQLite FTS5 workspace symbol index |
+| `yaml` / `toml` / `dotenv` / `xml` / `json` | structured config/DOM query and guarded edits (`--gron`/`--ungron`, `-r` dotenv redaction, `--html` CSS selectors) |
+| `http` / `cert` / `codec` / `semver` / `ports` / `procinfo` / `codestat` / `fswatch` | bounded HTTPS client, X.509 inspect/verify, JWT/HMAC/URL codec, semver ranges, listening ports, process trees/FDs, LOC stats, and kqueue/inotify file watch |
+| `sqlite` / `lua` / `zip` / `zstd` | embedded SQLite 3 (`--import` CSV/NDJSON, FTS5), Lua 5.4 (`bb.*` bindings), `.zip` creation, `.zst` and `tar --zstd` |
+| `files` / `search` | `.gitignore`-aware tree records (`-f json` / `-f ndjson`, `--sha256`, `-A PATH`) and PCRE2 content search/replace (`-P`, `--replace --dry-run`) |
+| `plan` / `checkpoint` | task state under `.busybox-agent/plan.tsv` (`add`, `next`, `done`, `status`, atomic under a lock) and content-addressed file snapshots (`save`, `diff`, `restore --dry-run`) |
+| `check` / `diffstat` / `csv` / `column` / `file` | a `name\|command\|expected` case table, `+added -removed` + `--hunks` per file, CSV to TSV/NDJSON, column alignment, and magic-byte identification |
 
-Three of them are wrapped as model tools, because the built-ins they resemble lack
-exactly one property each:
+Four of them are wrapped as model tools (alongside `busybox_job`), because the built-ins they
+resemble lack one concrete guarantee each:
 
 - **`busybox_peek`** — a read that returns the file version, so the next edit can be
   refused if the file moved underneath it. `read` is still the default for reading.
 - **`busybox_replace`** — `edit` with a `sha256` precondition: a stale hash is
   `STALE_INPUT` and the file stays byte-identical, `dry_run` returns the diff, and
-  several edits are all validated before any is written. `edit` stays the default.
+  multi-edit batches run atomically under one `flock` with rollback on failure. `edit` stays the default.
+- **`busybox_writefile`** — `write` with `must_not_exist` (`ALREADY_EXISTS`) and `sha256`
+  CAS (`STALE_INPUT`) preconditions, atomic temp+rename, and `dry_run`. `write` stays the default.
 - **`busybox_run`** — `bash` with retrievable evidence: the capture is complete even
   when the view is trimmed, so `run_id` fetches the lines that were left out. A
   nonzero `exit_code` is reported as the command's status, never as a tool failure.
@@ -849,6 +866,8 @@ src/agentops.ts         the agent-facing wrappers: argv, JSON, formatters, salva
 BUSYBOX-CONTRACT.md     what the binary must keep providing (handed to the busybox repo)
 skills/managed-tools/           always-advertised short skill
 skills/managed-tools-reference/ exact flags and examples per tool
+skills/busybox-applets/         all 311 applets with R/M/M★/E classification
+skills/busybox-lua/             built-in Lua 5.4.7 scripting & bb.* helper reference
 tests/tools.test.ts     offline tests: fixtures are real archives served by a fake fetch
 tests/extension.test.ts loads the extension against a stand-in pi and agent directory
 tests/agentops.test.ts  wrapper argv/formatters plus a stand-in multicall binary

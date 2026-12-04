@@ -58,6 +58,20 @@ export interface BuildProbe {
 	/** The silence watchdog reads CPU use as well as output, so it cannot mistake work for a hang. */
 	idleCpu: boolean;
 	logQuery: boolean;
+	/** Supports `run --ready-file`, `--run-dir`, `--no-stdin`, `--prune-age`, `--jsonl-chunks`, transactional `replace`, `candidate_lines`. */
+	runReady: boolean;
+	/** Supports `run --ctl PATH` Unix domain control socket (`stdin`/`stdin_raw`/`eof`/`sig`/`resize`). */
+	runCtl: boolean;
+	/** Supports combining `run --timestamps` with `--brief`. */
+	timelineBrief: boolean;
+	/** Supports `log --follow --wait-for --from-byte --timeout`. */
+	logFollow: boolean;
+	/** Includes the `job` supervisor applet. */
+	job: boolean;
+	/** Includes the guarded atomic `writefile` applet. */
+	writefile: boolean;
+	/** `tree` supports standard flags (`-L`, `-a`, `-d`, `-I`, `-J`, `--gitignore`, `--noreport`). */
+	treeFlags: boolean;
 	/** False when a pseudo-terminal was wanted and refused: commands run on plain pipes. */
 	pty: boolean;
 	stamp: StampShape;
@@ -102,7 +116,20 @@ export async function probeBuild(options: { binDir: string; wantPty: boolean; si
 	const features = Array.isArray(caps.json?.features) ? caps.json.features.filter((item): item is string => typeof item === "string") : [];
 	const stampNs = features.includes("stamp-ns");
 	const idleTimeout = features.includes("idle-timeout");
-	const base = { features, stampNs, idleTimeout, idleCpu: features.includes("idle-cpu"), logQuery: features.includes("log-query") };
+	const base = {
+		features,
+		stampNs,
+		idleTimeout,
+		idleCpu: features.includes("idle-cpu"),
+		logQuery: features.includes("log-query"),
+		runReady: features.includes("run-ready"),
+		runCtl: features.includes("run-ctl"),
+		timelineBrief: features.includes("timeline-brief"),
+		logFollow: features.includes("log-follow"),
+		job: features.includes("job"),
+		writefile: features.includes("writefile"),
+		treeFlags: features.includes("tree-flags"),
+	};
 
 	const attempt = async (pty: boolean) => {
 		const result = await runApplet({

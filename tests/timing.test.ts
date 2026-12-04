@@ -317,12 +317,28 @@ describe("timeout and cancellation notices", () => {
 	});
 
 	test("the default deadline is two minutes and can be overridden or disabled", async () => {
-		const { DEFAULT_TIMEOUT_SECONDS, readDefaultTimeout } = await import("../src/wrap.ts");
+		const { DEFAULT_TIMEOUT_SECONDS, readDefaultTimeout, idleSecondsFor, isExternalWorkCommand, longCommandSeconds } = await import("../src/wrap.ts");
 		assert.equal(DEFAULT_TIMEOUT_SECONDS, 120);
 		assert.equal(readDefaultTimeout({}), 120);
 		assert.equal(readDefaultTimeout({ PI_MANAGED_TOOLS_TIMEOUT: "30" }), 30);
 		assert.equal(readDefaultTimeout({ PI_MANAGED_TOOLS_TIMEOUT: "0" }), 0, "0 disables the deadline");
 		assert.equal(readDefaultTimeout({ PI_MANAGED_TOOLS_TIMEOUT: "off" }), 0);
 		assert.equal(readDefaultTimeout({ PI_MANAGED_TOOLS_TIMEOUT: "banana" }), 120, "garbage falls back to the default");
+		// External daemon / CI watch commands skip the local-CPU silence watchdog and get the long baseline.
+		assert.equal(isExternalWorkCommand("docker build -t img ."), true);
+		assert.equal(isExternalWorkCommand("gh run watch 12345"), true);
+		assert.equal(isExternalWorkCommand("pytest -q"), false);
+		assert.equal(idleSecondsFor({ idleSeconds: 120, isCpuAware: true, isExternalWork: true }), undefined);
+		assert.equal(idleSecondsFor({ idleSeconds: 120, isCpuAware: true, isExternalWork: true, looksLikeWait: true }), 120);
+		assert.equal(longCommandSeconds("docker build -f Dockerfile ."), 600);
+		assert.equal(longCommandSeconds("node --test test/*.test.mjs"), 600);
+	});
+
+	test("IDLE notices explain buffered tails and external daemons when the command had them", () => {
+		const idleHeader = "run=R9 exit_code=-1 timed_out=false cancelled=false idle=true duration_ms=120000\ntimeline_lines=0 shown=0 truncated=false";
+		const piped = outcomeNotice(idleHeader, 600, 120, { isCpuAware: true, command: "pytest -q | tail -10" }) ?? "";
+		assert.match(piped, /piping into `tail`/);
+		const docker = outcomeNotice(idleHeader, 600, 120, { isCpuAware: true, command: "docker build -t x ." }) ?? "";
+		assert.match(docker, /external daemon or remote host/);
 	});
 });

@@ -52,7 +52,9 @@ export interface TimelineBashOptions {
 	 * The wrapped form of a command, or undefined to run it as written (the wrapper is
 	 * off, the binary is missing, a direct capture call, the `command` escape).
 	 */
-	wrap?: (command: string, timeoutSeconds: unknown, livePrelude?: string) => string | undefined;
+	wrap?: (command: string, timeoutSeconds: unknown, livePrelude?: string, readyFile?: string) => string | undefined;
+	/** True when the installed busybox supports `run --ready-file` (no shell prelude needed). */
+	useReadyFile?: () => boolean;
 }
 
 /**
@@ -79,8 +81,9 @@ export function registerTimelineBash(pi: ExtensionAPI, options: TimelineBashOpti
 			const input = params as { command: string; timeout?: number };
 			// A person is watching only when pi gave us somewhere to draw; `run` prints
 			// nothing until the command exits, so the running view is read from its capture.
-			const live = onUpdate && liveEnabled() ? liveHandshake() : undefined;
-			const wrapped = options.wrap?.(input.command, input.timeout, live?.prelude);
+			const useReady = options.useReadyFile?.() === true;
+			const live = onUpdate && liveEnabled() ? liveHandshake(process.platform, { readyFile: useReady }) : undefined;
+			const wrapped = options.wrap?.(input.command, input.timeout, live?.prelude || undefined, live?.readyFile);
 			lastRun.original = input.command;
 			lastRun.wrapped = wrapped;
 			if (!wrapped || !live || !onUpdate) {

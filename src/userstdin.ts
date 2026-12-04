@@ -44,9 +44,10 @@
  * `exec` that ties them to pi's backend.
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, fstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sendControl } from "./jobs.ts";
 
 /** pi's own shell backend, as far as this module uses it. */
 export interface ShellExec {
@@ -66,8 +67,12 @@ export interface AskUi {
 
 /** Where a live run's input comes from and where its capture is written. */
 export interface LiveTarget {
-	/** The named pipe to hand to `run --stdin`; absent when nobody can type (no UI). */
+	/** The named pipe to hand to `run --stdin`; absent when using `--ctl` or when nobody can type (no UI). */
 	stdinFile?: string;
+	/** 0600 control FIFO to hand to `run --ctl` on builds with `run-ctl`. */
+	ctlFile?: string;
+	/** Direct run folder to hand to `run --run-dir` on builds with `run-ready`. */
+	runDir?: string;
 	/** A private artifact root for `run --dir`: the run inside it is the only one. */
 	artifactDir: string;
 }
@@ -86,6 +91,10 @@ export interface InputChannel extends LiveTarget {
 	send(text: string): boolean;
 	/** End of input: the guest's next read returns end-of-file. */
 	end(): void;
+	/** Deliver a signal to the child's process group (available on `--ctl` channels). */
+	signal?(name: string): boolean;
+	/** Forward a PTY resize (`COLSxROWS`) to the child (available on `--ctl` channels). */
+	resize?(cols: number, rows: number): boolean;
 	/** Close the pipe and delete the folder with everything in it. */
 	dispose(): void;
 }
@@ -93,19 +102,70 @@ export interface InputChannel extends LiveTarget {
 /**
  * Make the folder, and the pipe when someone can type into it.
  *
+ * On builds with `run-ctl` (`options.useCtl`), `run --ctl <path>` creates the 0600 control
+ * FIFO itself — no `mkfifo` subprocess and no `PIPE_SETTLE_MS` close race, plus `sig` and
+ * `resize` support. Otherwise falls back to a private `mkfifo` handed to `run --stdin`.
+ *
  * Undefined when either cannot be made (no `mkfifo` applet, a read-only temp folder): the
  * caller then runs the command the way it did before.
  */
-export function openInputChannel(options: { busybox: string; withInput: boolean; base?: string }): InputChannel | undefined {
+export function openInputChannel(options: {
+	busybox: string;
+	withInput: boolean;
+	base?: string;
+	/** Use native `run --ctl` instead of spawning `mkfifo` + `run --stdin`. */
+	useCtl?: boolean;
+	/** Use native `run --run-dir` directly instead of scanning `artifactDir` for `R<n>`. */
+	useRunDir?: boolean;
+}): InputChannel | undefined {
 	let dir: string | undefined;
 	let fd: number | undefined;
 	try {
 		// mkdtemp makes it 0700: the pipe carries what a person types, passwords included.
 		dir = mkdtempSync(join(options.base ?? tmpdir(), "pi-user-run-"));
 		const artifactDir = join(dir, "runs");
+		const runDir = options.useRunDir ? join(dir, "run") : undefined;
 		if (!options.withInput) {
 			const folder = dir;
-			return { artifactDir, send: () => false, end: () => {}, dispose: () => rmSync(folder, { recursive: true, force: true }) };
+			return {
+				artifactDir,
+				...(runDir ? { runDir } : {}),
+				send: () => false,
+				end: () => {},
+				dispose: () => rmSync(folder, { recursive: true, force: true }),
+			};
+		}
+		if (options.useCtl) {
+			const folder = dir;
+			const ctlFile = join(folder, "ctl");
+			let ended = false;
+			return {
+				ctlFile,
+				artifactDir,
+				...(runDir ? { runDir } : {}),
+				send(text) {
+					if (ended || !existsSync(ctlFile)) return false;
+					const hex = Buffer.from(text, "utf8").toString("hex");
+					return sendControl(ctlFile, [`stdin_raw ${hex}`]).ok;
+				},
+				end() {
+					if (ended) return;
+					ended = true;
+					if (existsSync(ctlFile)) sendControl(ctlFile, ["eof"]);
+				},
+				signal(name) {
+					if (!existsSync(ctlFile)) return false;
+					return sendControl(ctlFile, [`sig ${name.trim().toUpperCase()}`]).ok;
+				},
+				resize(cols, rows) {
+					if (!existsSync(ctlFile) || cols <= 0 || rows <= 0) return false;
+					return sendControl(ctlFile, [`resize ${Math.floor(cols)}x${Math.floor(rows)}`]).ok;
+				},
+				dispose() {
+					ended = true;
+					rmSync(folder, { recursive: true, force: true });
+				},
+			};
 		}
 		const fifo = join(dir, "stdin");
 		// Node has no mkfifo; the packaged busybox does, the same on macOS and Linux.
@@ -136,6 +196,7 @@ export function openInputChannel(options: { busybox: string; withInput: boolean;
 	return {
 		stdinFile: join(folder, "stdin"),
 		artifactDir: join(folder, "runs"),
+		...(options.useRunDir ? { runDir: join(folder, "run") } : {}),
 		send(text) {
 			if (descriptor === undefined || closing) return false;
 			try {
@@ -457,6 +518,10 @@ export function interactiveExec(options: {
 	answeredQuietMs?: number;
 	/** How long one question may go unanswered before the command is stopped; 0 never stops it. */
 	inputTimeoutMs?: number;
+	/** Use `run --ctl` instead of `mkfifo` + `run --stdin`. */
+	useCtl?: boolean;
+	/** Use `run --run-dir` directly instead of scanning `artifactDir`. */
+	useRunDir?: boolean;
 	/**
 	 * Given what `run` itself printed when the command exited — its own view of the run,
 	 * which the person's screen never shows because the capture files were followed
@@ -465,15 +530,29 @@ export function interactiveExec(options: {
 	onView?: (result: { command: string; view: string; notice?: string }) => void;
 }): ShellExec["exec"] {
 	return async (command, cwd, execOptions) => {
-		const channel = openInputChannel({ busybox: options.busybox, withInput: options.ui !== undefined, base: options.base });
+		const channel = openInputChannel({
+			busybox: options.busybox,
+			withInput: options.ui !== undefined,
+			base: options.base,
+			useCtl: options.useCtl,
+			useRunDir: options.useRunDir,
+		});
 		if (!channel) return options.fallback(command, cwd, execOptions);
-		const wrapped = options.wrap(command, { stdinFile: channel.stdinFile, artifactDir: channel.artifactDir });
+		const wrapped = options.wrap(command, {
+			stdinFile: channel.stdinFile,
+			ctlFile: channel.ctlFile,
+			runDir: channel.runDir,
+			artifactDir: channel.artifactDir,
+		});
 		if (!wrapped) {
 			channel.dispose();
 			return options.fallback(command, cwd, execOptions);
 		}
 		const startedAt = Date.now();
-		const follower = followRun(channel.artifactDir, execOptions.onData);
+		const target = channel.runDir
+			? () => (existsSync(join(channel.runDir as string, "meta")) || existsSync(join(channel.runDir as string, "stdout")) ? channel.runDir : undefined)
+			: channel.artifactDir;
+		const follower = followRun(target, execOptions.onData);
 		const done = new AbortController();
 		const timer = setInterval(() => follower.poll(), options.pollMs ?? POLL_MS);
 		// The command is stopped through the signal pi's backend already kills on: the

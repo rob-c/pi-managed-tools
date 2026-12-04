@@ -2,6 +2,50 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-04
+
+**BusyBox 0.8.0 (311 applets, 64 `--caps` features, patches `0001`–`0045`), 5-day transcript fixes, and built-in Lua skill.**
+
+- **Built-in Lua 5.4.7 skill (`skills/busybox-lua/SKILL.md`)**: advertises `busybox lua` and all 12 verified `bb.*` helpers (JSON, PCRE2, SQLite 3, tree-sitter AST across 14 languages, atomic file I/O, SHA-256, glob, Zstd) with exact argument orders, gotchas, worked recipes, and a live binary parity test in `tests/skills.test.ts`.
+- **5-day transcript fixes**:
+  - Fixed `isSearchPipeline()` in `src/guard.ts` to inspect heredoc-stripped `tailLines()` (eliminating 17/24 `2>&1` false positives on heredoc pipelines).
+  - Fixed `toolCallShape("busybox_replace")` (`edits: [{old, new}]`), clarified `old`/`new` keys and `STALE_INPUT` guidance in `src/agenttools.ts`, and changed `busybox_job`'s `Next:` hint to JSON tool-call syntax with a `wait_s: 60–110` tip on consecutive empty polls.
+  - Added `repairBatCache()` after `bat` installs/updates (`bat cache --build` / `--clear`) and just-in-time hints for BSD `cat -A`, stale `bat` caches, `busybox sh` `\x81` quoted-heredoc corruption, and managed binaries dropped on a stripped `PATH`.
+  - Deduplicated repeated `cwd` change notes via `seenNotes`, added `gh run watch` to `detectEndless()`, added `docker build`/`node --test` to `LONG_RUNNER`, exempted external-daemon commands from local-CPU `IDLE` kills, enhanced `IDLE` diagnostics for buffered tails/external daemons, and removed the stale `command` escape from `skills/managed-tools/SKILL.md` frontmatter.
+- **Capability probing (`src/build.ts`)** now detects `run-ready`, `run-ctl`, `timeline-brief`, `log-follow`, `job`, `writefile`, and `tree-flags` from `--caps --format json` so every new primitive activates automatically once the binary updates and degrades cleanly on 0.7.0.
+- **Zero-prelude live streaming (`run --ready-file`)**: `live.ts`, `bashtool.ts`, `wrap.ts`, and `busybox_run` pass `--ready-file` on builds with `run-ready`, eliminating the `$BUSYBOX_RUN_DIR` shell prelude and `sh -c` wrapper for `argv` calls.
+- **Transactional multi-edit `busybox_replace` + native `candidate_lines`**: multi-edit calls send `{"path","atomic":true,"sha256","edits"}` to `replace --request -` over stdin in one `flock`-guarded spawn with full rollback; `formatReplace()` renders native `candidate_lines` directly from JSON.
+- **New `busybox_writefile` tool**: wraps `busybox writefile --from -` for atomic temp+rename create/overwrite with `must_not_exist` (`ALREADY_EXISTS`), `sha256` CAS (`STALE_INPUT`, accepting short `peek` prefixes), `mkdir`, `mode`, and `dry_run`.
+- **Interactive `busybox_job` (`action: "send"` via `run --ctl`)**: adds `interactive: true` on `start` and `action: "send"` (`input`, `raw`, `eof`, `signal`, `resize`) over `run --ctl`, plus `--run-dir`, `--no-stdin`, and `meta state=running/done` parsing.
+- **Cleaner interactive `!` commands (`userstdin.ts`)**: uses `run --ctl` and `--run-dir` on builds with `run-ctl`/`run-ready`, removing the `mkfifo` subprocess and `PIPE_SETTLE_MS` close race while adding `signal`/`resize` channel support.
+- **`timeline-brief`, `--prune-age`, and richer `run` diagnostics**: `verbosity: "brief"` keeps timestamps (`run -t --brief both`) when `timeline-brief` is available and strips `[timeline-brief]` for humans; wrapped bash runs emit `--prune`/`--prune-age`; `formatRun()` trusts explicit `idle`, surfaces `idle_cpu_resets`, and notes `child_exit_ms` lag when a grandchild holds pipes open.
+- **Applets, guard & skills synced**: `CORE_APPLETS` adds `zstd`/`unzstd`/`zstdcat`/`uncompress`/`unlzop`/`lzopcat` and `semver`/`codec`/`codestat`/`procinfo`/`cert`/`ports`, plus `tree` gated on `tree-flags`; `guard.ts` catches `busybox_writefile` as a shell command and unbounded `fswatch`; all three skills, `BUSYBOX-CONTRACT.md`, and `tests/busybox-next.test.ts` cover all 311 applets and 64 features.
+
+**BusyBox 0.7.0: seven new applets, and the docs that claimed 279 of them.**
+
+The packaged build moved to `busybox-static` 0.7.0 (`1.39.0.git`, 286 applets) and the shipped
+documentation still described the 279-applet build in five places. `busybox --caps --format json`
+is now the stated authority, and a test asks the binary instead of trusting the prose.
+
+- **Seven applets were in the build and in no skill**: `files` (paths as records: `--sha256`,
+  `--changed-since`, `-A PATH` to resume a cut listing), `search` (bounded content search as
+  NDJSON), `file` (magic bytes), `csv` (TSV/NDJSON), `diffstat`, `plan` (`.busybox-agent/plan.tsv`
+  under a lock) and `checkpoint` (content-addressed `save`/`diff`/`restore`). All seven are
+  documented now, classified R/M/M★/E, and `plan`/`checkpoint` are in the mutating table.
+- **New flags on old applets** are in the reference: `log --summary/--around-gap/--since/
+  --until/--sample/--marks/--diff-timeline`, `run -I/--error-ids/-j/--brief-json/-Y/--pty`,
+  `peek -e/-p/-M`, `replace --lines/--insert-before/--after/--backup/-r`, `waitfor --glob/-x`,
+  `doctor -b`.
+- **A contract entry was wrong and is now fixed upstream**: the text timeline used to keep only
+  the head; 0.7.0 keeps head *and* tail around the truncation marker (verified, with the command
+  that shows it). The two open gaps (`run -x` silent in text mode, the idle kill missing from
+  the JSON payload) were re-verified on this build and still stand.
+- **The roster cannot drift silently again**: the applet roster test now compares the skill
+  against `busybox --list`, the stated count against `--caps`, and requires every feature name
+  in the build's feature list to appear in a skill.
+- Version banners in both skills were four tools behind (rg, bat, prek, uv, gh, agent-browser,
+  mise, miller); they now match the installed set.
+
 **A long-session treadmill: does the plugin make many-turn development more stable?**
 `npm run treadmill` (`scripts/treadmill-long.mjs`) runs the same many-turn session twice — once
 with the package installed as a local path, once with no package at all — and reports the

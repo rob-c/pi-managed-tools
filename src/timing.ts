@@ -359,7 +359,9 @@ export function describeTimeout(options: { seconds?: number; runId?: string; par
 }
 
 /** The sentence for an idle kill: a hang, not slow work, and not a timeout either. */
-export function describeIdle(options: { seconds?: number; runId?: string; linesTotal?: number; isCpuAware?: boolean } = {}): string {
+export function describeIdle(
+	options: { seconds?: number; runId?: string; linesTotal?: number; isCpuAware?: boolean; command?: string } = {},
+): string {
 	const budget = options.seconds ? `the ${options.seconds}s silence watchdog` : "the silence watchdog";
 	// "No output at all … a hang" is only true of a run that printed nothing. After
 	// `compiling 2/3` and then silence, it may be a hang or a step that works quietly.
@@ -374,6 +376,18 @@ export function describeIdle(options: { seconds?: number; runId?: string; linesT
 		`IDLE — not a failure of the command and not a timeout: ${budget} ${what}`,
 		"It was not waiting on stdin: stdin is empty here and a read returns end-of-file at once. Check what else it waited on: a socket, a lock, a child process that never exits.",
 	];
+	if (options.command) {
+		if (/\|\s*(?:busybox\s+)?(?:tail|sort|head|rg|grep)\b|(?<![2&])>\s*\S+/.test(options.command)) {
+			lines.push(
+				"Note: piping into `tail`/`sort`/`head`/`rg` or redirecting output to a file hides live lines until exit — stream directly or run long builds with `busybox_job`.",
+			);
+		}
+		if (/\b(?:docker|podman|ssh|scp|rsync|gh|curl)\b/.test(options.command)) {
+			lines.push(
+				"Note: work inside an external daemon or remote host (Docker, SSH, network API) uses 0 local CPU, so the silence watchdog cannot see its progress — use `busybox_job` for long external/remote commands.",
+			);
+		}
+	}
 	if (options.runId) lines.push(`The partial capture is complete: busybox log ${options.runId} --stream timeline --lines 1:40 reads it again.`);
 	return lines.join("\n");
 }
@@ -394,7 +408,12 @@ export function describeCancellation(runId?: string): string {
  * Read off the run's own header line and nowhere else — a command that prints
  * `timed_out=true` in its output has not timed out.
  */
-export function outcomeNotice(text: string, seconds?: number, idleSeconds?: number, options: { isCpuAware?: boolean } = {}): string | undefined {
+export function outcomeNotice(
+	text: string,
+	seconds?: number,
+	idleSeconds?: number,
+	options: { isCpuAware?: boolean; command?: string } = {},
+): string | undefined {
 	const header = parseHeader(text);
 	if (!header) return undefined;
 	if (header.timedOut) {
@@ -408,7 +427,13 @@ export function outcomeNotice(text: string, seconds?: number, idleSeconds?: numb
 		// The hang signature: no output at all until the silence watchdog fired. Same
 		// budget honesty as the deadline notice, against the idle number.
 		const budget = parseBudgetFromDuration(text, idleSeconds);
-		return describeIdle({ seconds: budget, runId: header.runId, linesTotal: header.linesTotal, isCpuAware: options.isCpuAware });
+		return describeIdle({
+			seconds: budget,
+			runId: header.runId,
+			linesTotal: header.linesTotal,
+			isCpuAware: options.isCpuAware,
+			command: options.command,
+		});
 	}
 	if (header.cancelled) return describeCancellation(header.runId);
 	// No deadline, no silence, no request — and still no status: the shell was ended by a

@@ -99,12 +99,16 @@ describe("the tail-zone merge guard", () => {
 			"server >srv.log 2>&1 &",
 			"rg TODO . >/dev/null 2>&1",
 			"a 2>&1 | b 2>&1 | c",
+			"python3 - <<'EOF' 2>&1 | head -20\nprint('hi')\nEOF",
+			"cd /tmp && python - <<'PY' 2>&1 | tail -12\nprint(1)\nPY",
 		]) {
 			assert.equal(guardVerdict(command), undefined, `${command} should run`);
 		}
 		// The reflex the guard exists for: the merged stream is the whole view.
 		assert.equal(guardVerdict("cmd 2>&1")?.label, "2>&1");
 		assert.equal(guardVerdict("make -j8 2>&1")?.label, "2>&1");
+		// A bare heredoc merge (no pipe/redirect after 2>&1) is still refused.
+		assert.equal(guardVerdict("python3 - <<'EOF' 2>&1\nprint(1)\nEOF")?.label, "2>&1");
 	});
 
 	test("a blocking wait is refused, a short or backgrounded one is not", async () => {
@@ -167,16 +171,30 @@ describe("the tail-zone merge guard", () => {
 		const reason = toolCommandReason({ name: "busybox_job", excerpt: "busybox_job action=start" });
 		assert.match(reason, /is a \*\*pi tool\*\*/, "says tool, not command");
 		assert.match(reason, /\{"action":"start"/, "gives the call shape");
+		// busybox_replace call shape must show the required `edits` array.
+		const replaceReason = toolCommandReason({ name: "busybox_replace", excerpt: "busybox_replace path=a.ts" });
+		assert.match(replaceReason, /"edits":\[\{"old":"…","new":"…"\}\]/);
 		assert.ok(PI_TOOL_NAMES.includes("busybox_job"));
 	});
 
 	test("a missing command the package can answer gets a one-line hint", async () => {
-		const { missingCommandNotes } = await import("../src/guard.ts");
+		const { missingCommandNotes, detectEndless } = await import("../src/guard.ts");
 		assert.match(missingCommandNotes("bash: python: command not found")[0] ?? "", /use `python3`/);
 		assert.match(missingCommandNotes("pip: command not found")[0] ?? "", /python3 -m pip/);
 		assert.match(missingCommandNotes("line 4: busybox_job: command not found")[0] ?? "", /is a pi tool/);
 		assert.match(missingCommandNotes("launch.sh: line 5: setsid: command not found")[0] ?? "", /busybox <applet>/);
+		assert.match(missingCommandNotes("sh: rg: command not found")[0] ?? "", /stripped `PATH`/);
+		assert.match(missingCommandNotes("cat: illegal option -- A")[0] ?? "", /busybox cat -A/);
+		assert.match(
+			missingCommandNotes("[bat error]: The binary caches for the user-customized syntaxes and themes in '/Users/x/.cache/bat' are not compatible with this version of bat (0.27.0).")[0] ?? "",
+			/bat cache --build/,
+		);
+		assert.match(missingCommandNotes("SyntaxError: Non-UTF-8 code starting with '\\x81' in file <stdin>")[0] ?? "", /busybox sh/);
 		assert.deepEqual(missingCommandNotes("mypy: command not found"), [], "unknown names get no prose");
+		// gh run watch is caught as an unbounded wait unless bounded or overridden.
+		assert.ok(detectEndless("gh run watch 12345 --exit-status"));
+		assert.equal(detectEndless("timeout 300 gh run watch 12345"), undefined);
+		assert.equal(detectEndless("gh run view 12345"), undefined);
 	});
 
 	test("a wrapped call that the wrapper never ran is recognised", async () => {
@@ -262,5 +280,20 @@ describe("what the result must state about its own holes", () => {
 		const notes = resultNotes("jq -r .a f.json # pitime-raw", { escaped: true });
 		assert.ok(notes.some((note) => /`# pitime-raw`/.test(note)), "it names what did it");
 		assert.ok(notes.some((note) => /no timeline, no stream tags/.test(note)));
+	});
+
+	test("cwd-changed notes deduplicate across a session once cd is known", () => {
+		const seen = new Set<string>();
+		const facts = { cwdStart: "/repo", cwdFinal: "/repo/sub" };
+		const first = resultNotes("cd /repo/sub && ls", { seen, facts });
+		assert.equal(first.length, 1);
+		assert.match(first[0] ?? "", /ended in \/repo\/sub.*starts back in \/repo/);
+		// Subsequent explicit leading `cd` calls emit no repetitive notice.
+		const second = resultNotes("cd /repo/sub && pwd", { seen, facts });
+		assert.deepEqual(second, []);
+		// A cwd move without a leading `cd` still gets a compact reminder.
+		const surprise = resultNotes("pushd /repo/sub", { seen, facts });
+		assert.equal(surprise.length, 1);
+		assert.match(surprise[0] ?? "", /cwd ended in \/repo\/sub/);
 	});
 });

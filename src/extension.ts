@@ -94,6 +94,7 @@ import {
 	CWD_FILE,
 	applySettings,
 	describeVerbosity,
+	isExternalWorkCommand,
 	isWrapped,
 	longCommandSeconds,
 	PERL_PRELUDE,
@@ -130,7 +131,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.25.0 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.26.0 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**
@@ -149,14 +150,14 @@ function envGuidelines(): string[] {
 		: "";
 	return [
 		"Invoke the packaged binaries by bare name (rg, fd, bat, jq, scc, busybox); never an absolute path such as /usr/bin/jq or /opt/homebrew/bin/gh.",
-		"Wrap multi-step shell logic as busybox sh -c '...' — loops, pipelines, several statements — and use plain bash only for arrays, ${v^^} or mapfile.",
+		"Use busybox sh -c '...' only for short, portable shell loops/pipelines without heredocs; run heredocs (<<'EOF'), python3/node scripts, quote-heavy commands, arrays, ${v^^}, or mapfile directly in plain bash.",
 		`Every bash call comes back as a timeline: "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" per line (seconds since the command started), so ordering is real.${ditto}`,
 		"Each bash call starts fresh in the session's cwd: `cd` does not persist between calls — `cd` within the call, or use absolute paths.",
 		"A command's stdin is empty here: a read returns end-of-file at once, so a prompt (`[y/N]`, a password) takes its default or fails instead of waiting — nobody can answer it. Give the answer in the command: `printf 'y\\n' | cmd`, `cmd < file`, a `<<'EOF'` heredoc, a `--yes` flag, or busybox_run's `stdin`.",
-		"Nobody can press a key or Ctrl-C either: a pager, an editor, `tail -f`, `watch` or a foreground server never ends here and is refused before it runs. Start anything that must keep running with busybox_job, and stop it when done.",
+		"Nobody can press a key or Ctrl-C either: a pager, an editor, `tail -f`, `watch`, `gh run watch` or a foreground server never ends here and is refused before it runs. Start anything that must keep running (or long external builds/CI watches) with busybox_job, and avoid piping long commands into `| tail` or `| sort` which hides live output from the 120s silence watchdog.",
 	];
 }
-const GUIDELINE_MARK = "Wrap multi-step shell logic as busybox sh";
+const GUIDELINE_MARK = "busybox sh -c";
 
 /** `PI_MANAGED_TOOLS_COMPACT_STAMPS=off` prints the full offset on every line again. */
 function compactStampsEnabled(): boolean {
@@ -379,7 +380,7 @@ function streamOptions(wrap: ReturnType<typeof readWrapSettings>): {
 	};
 }
 
-function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?: string): string | undefined {
+function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?: string, readyFile?: string): string | undefined {
 	const wrap = readWrapSettings(process.env, verbosityOverride);
 	if (ptyOverride) wrap.pty = ptyOverride;
 	if (!wrap.enabled) return undefined;
@@ -421,11 +422,16 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 						// A wait that slipped past the guard (declared, or backgrounded oddly)
 						// is still a wait: silence from it proves nothing, so stay armed.
 						looksLikeWait: detectBlockingWait(command) !== undefined,
+						// External daemons / remote waits use 0 local CPU; let the deadline govern.
+						isExternalWork: isExternalWorkCommand(command),
 					})
 				: undefined,
 		stampNs: build ? build.stampNs : true,
 		reportShell: true,
 		livePrelude,
+		readyFile,
+		timelineBrief: build?.timelineBrief === true,
+		...(build?.runReady ? { pruneKeep: RUN_RETENTION, pruneAgeSeconds: Math.floor(RUN_MIN_AGE_MS / 1000) } : {}),
 	});
 	if (wrapped) {
 		wrappedCommands++;
@@ -566,7 +572,7 @@ function wrapLine(): string {
 	}
 	const pty = build && !build.pty && wrap.pty !== "off" ? `${wrap.pty} wanted but refused here, so plain pipes` : wrap.pty;
 	const flags = build
-		? `; this build: ${build.stampNs ? "ns stamps" : "us stamps"}, ${build.idleTimeout ? (build.idleCpu ? "silence watchdog (counts CPU use as activity)" : "silence watchdog (output only: off when a call asks for a longer deadline)") : "no silence watchdog"}, ${build.logQuery ? "log queries" : "basic log"}`
+		? `; this build: ${build.stampNs ? "ns stamps" : "us stamps"}, ${build.idleTimeout ? (build.idleCpu ? "silence watchdog (counts CPU use as activity)" : "silence watchdog (output only: off when a call asks for a longer deadline)") : "no silence watchdog"}, ${build.logQuery ? "log queries" : "basic log"}${build.runReady ? ", ready-file" : ""}${build.runCtl ? ", ctl-socket" : ""}${build.timelineBrief ? ", timeline-brief" : ""}`
 		: "";
 	const buffering = wrap.unbuffer
 		? `; buffering switched off for Python, Ruby, Perl, Lua and (macOS) C stdio${wrap.preload ? (findStdbufLib() ? ", and by preload for C stdio on Linux" : "; preload asked for but no libstdbuf.so found") : ""}`
@@ -611,7 +617,7 @@ function setVerbosity(level: string): string {
 	}
 	verbosityOverride = wanted as Verbosity;
 	const wrap = readWrapSettings(process.env, verbosityOverride);
-	return `bash wrapper verbosity: ${wrap.verbosity} (${describeVerbosity(wrap.verbosity)})`;
+	return `bash wrapper verbosity: ${wrap.verbosity} (${describeVerbosity(wrap.verbosity, build?.timelineBrief === true)})`;
 }
 
 function environmentSection(): string {
@@ -636,7 +642,7 @@ function environmentSection(): string {
 		: "";
 	const wrapped =
 		wrap.enabled && busyboxAvailable(BIN_DIR) && build?.ok !== false
-			? ` Every bash command runs inside a timestamped capture (\`busybox run --timestamps\`, ${describeVerbosity(wrap.verbosity)}),`
+			? ` Every bash command runs inside a timestamped capture (\`busybox run --timestamps\`, ${describeVerbosity(wrap.verbosity, build?.timelineBrief === true)}),`
 				+ ` so each line comes back as "${exampleStamp(shape, "out")}" or "${exampleStamp(shape, "err", true)}" (seconds since the command started) in true arrival order:`
 				+ " read the offsets to tell a warning printed before a failure from one printed in a block at the end,"
 				+ ` and a burst sharing one offset is a writer that flushed at once.${compactStampsEnabled() ? ' Dense output is dated once ("[0.012s]", "+0.512s" for a gap of half a second or more) and its stderr lines carry "err| "; a sparse timeline stamps every line, with "[= out]" where the offset repeats.' : ""}${terminal}${buffering}`
@@ -650,11 +656,12 @@ function environmentSection(): string {
 			? ` Then ${APPLET_DIR}, where ${appletNames.length} busybox applet names (xxd, hexdump, sha256sum,`
 				+ " unzip, timeout, nproc, peek, waitfor, ...) are symlinks to the packaged busybox. `sed`, `grep`, `find`, `awk`,"
 				+ " `tar` and `sh` are deliberately not shadowed: write `busybox sed ...` when busybox is wanted."
+				+ " `busybox lua` provides built-in Lua 5.4 scripting with `bb.*` helpers (JSON, PCRE2, SQLite, tree-sitter, Zstd, SHA-256, glob, atomic file I/O — see the `busybox-lua` skill)."
 			: "";
 	cachedEnvSection = [
 		`Commands run under pi's own shell, with ${BIN_DIR} first on PATH, so the packaged`,
 		`binaries are what run${versions ? ` (${versions})` : ""}.${applets}${wrapped} Invoke them by bare name;`,
-		"write multi-step shell logic as busybox sh -c '...'. This is already established —",
+		"use busybox sh -c '...' only for short portable loops/pipelines without heredocs (run heredocs and python3/node scripts directly in bash). This is already established —",
 		"do not spend a turn probing it.",
 	].join(" ");
 	return cachedEnvSection;
@@ -1078,7 +1085,12 @@ export default function (pi: ExtensionAPI) {
 		// How it ended, when that was not the command's own exit, goes FIRST: a timeout
 		// used to open with `exit_code=-1`, then up to 48 KB of output, and only then say
 		// that nothing had failed.
-		const notice = header ? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined, { isCpuAware: build?.idleCpu === true }) : undefined;
+		const notice = header
+			? outcomeNotice(text, wrap.timeoutSeconds || undefined, wrap.idleSeconds || undefined, {
+					isCpuAware: build?.idleCpu === true,
+					command,
+				})
+			: undefined;
 		if (notice) before.push(notice);
 		// A deadline kill raises this session's default, and the next call says so rather
 		// than being cut at the same window again.
@@ -1112,11 +1124,10 @@ export default function (pi: ExtensionAPI) {
 		} else if (header) {
 			wrapperFailureStreak = 0;
 		}
-		// A `command not found` this package can answer in one line (python → python3, a pi
-		// tool name typed in a script, an applet that a stripped PATH lost).
+		// A `command not found` or known portability/cache error this package can answer in one line.
 		if (header) {
 			const hints = missingCommandNotes(text);
-			if (hints.length > 0) noteLedger("missing-command");
+			if (hints.length > 0 && /: command not found/.test(text)) noteLedger("missing-command");
 			extra.push(...hints);
 		}
 		// What the command hid from its own result — or, where the run reported it, what
@@ -1253,6 +1264,9 @@ export default function (pi: ExtensionAPI) {
 					},
 					// Without a UI nobody can type: stdin stays empty, the output is still live.
 					ui: ctx?.hasUI && typeof ctx.ui?.input === "function" ? ctx.ui : undefined,
+					// Use native control FIFO and direct run dir on builds that support them.
+					useCtl: build?.runCtl === true,
+					useRunDir: build?.runReady === true,
 					// A person gets longer than a program: five minutes to answer a question
 					// before the command is stopped, counted only while it waits on them.
 					inputTimeoutMs: readStdinTimeout() * 1000,
@@ -1288,7 +1302,7 @@ export default function (pi: ExtensionAPI) {
 			// whichever bash the host resolved. Stated here as well as in the skill
 			// because a skill only loads when the model decides it is relevant.
 			"Invoke the packed-in binaries by bare name (rg, fd, bat, jq, scc); never by absolute path such as /usr/bin/jq or /opt/homebrew/bin/gh.",
-			"Wrap multi-step shell logic as busybox sh -c '...' — loops, pipelines, several statements — and use plain bash only for arrays, ${v^^} or mapfile.",
+			"Use busybox sh -c '...' only for short, portable shell loops/pipelines without heredocs; run heredocs (<<'EOF'), python3/node scripts, arrays, ${v^^} or mapfile directly in plain bash.",
 		],
 		parameters: Type.Object({
 			action: Type.Union([
@@ -1421,7 +1435,7 @@ export default function (pi: ExtensionAPI) {
 	registerJobTool(pi, BIN_DIR);
 	// Re-register bash so the timeline can be shown to the model and hidden from the
 	// human: pi's own runner executes, only the result renderer differs.
-	registerTimelineBash(pi, { cwd: process.cwd(), wrap: wrapBashCommand });
+	registerTimelineBash(pi, { cwd: process.cwd(), wrap: wrapBashCommand, useReadyFile: () => build?.runReady === true });
 
 	pi.registerCommand("managed-tools", {
 		description: `Show, update, or reinstall pi's managed binaries (${TOOL_LIST})`,

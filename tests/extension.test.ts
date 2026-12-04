@@ -189,7 +189,7 @@ describe("registration", () => {
 			// integration is a small advertised surface over the binary contract.
 			// bash is re-registered so the timeline can be hidden from the human while the
 			// model still reads it; the rest is one tool per agent-facing verb.
-			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_run", "busybox_job", "bash"],
+			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_writefile", "busybox_run", "busybox_job", "bash"],
 			commands: ["managed-tools"],
 			hasParameters: true,
 			description: "Show, update, or reinstall pi's managed binaries (fd, ripgrep, bat, prek, just, gron, shellcheck, ast-grep, ninja, jq, yq, fzf, uv, gh, bd, agent-browser, ruff, mise, scc, duckdb, miller, sd, difftastic, busybox)",
@@ -594,7 +594,11 @@ describe("startup check", () => {
 				return new Response("not found", { status: 404 });
 			};
 			await handlers.session_start[0]({ reason: "startup" }, ctx);
-			await tick(1500);
+			// The startup check fetches a release, verifies its digest and installs it. A fixed
+			// 1.5 s wait was a wall-clock guess that failed under load (the notes list came back
+			// empty with the update still running), so wait for the note itself, bounded.
+			for (let waited = 0; waited < 20000 && notes.length === 0; waited += 50) await tick(50);
+			await tick(100);
 			out({ notes });
 		`,
 			{ agentDir, env: { FIXTURE: fixture } },

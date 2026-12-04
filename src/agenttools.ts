@@ -35,10 +35,12 @@ import {
 	formatPeek,
 	formatReplace,
 	formatRun,
+	formatWritefile,
 	logArgs,
 	type LogPayload,
 	peekArgs,
 	type PeekPayload,
+	replaceAtomicRequestBody,
 	replaceOneArgs,
 	replaceRequestBody,
 	replaceRequestArgs,
@@ -50,6 +52,8 @@ import {
 	runArgs,
 	type RunPayload,
 	salvageRunPayload,
+	writefileArgs,
+	type WritefilePayload,
 	writeRequestFile,
 } from "./agentops.ts";
 
@@ -82,21 +86,36 @@ function ambiguousContexts(message: string, path: string | undefined, maxLines =
 	}
 }
 
+interface CachedCaps {
+	idleCpu: boolean;
+	runReady: boolean;
+	writefile: boolean;
+	logFollow: boolean;
+}
+
 export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
-	// Whether this build's silence watchdog reads CPU use (`idle-cpu`): asked of the binary,
-	// and asked again after ten minutes in case it was updated meanwhile.
-	let cpuAware: { at: number; answer: Promise<boolean> } | undefined;
-	const isCpuAware = (): Promise<boolean> => {
-		if (!cpuAware || Date.now() - cpuAware.at > 600_000) {
-			cpuAware = {
+	// Capabilities of the installed binary (`--caps --format json`), cached for ten minutes
+	// in case the binary is updated mid-session.
+	let capsCache: { at: number; answer: Promise<CachedCaps> } | undefined;
+	const getCaps = (): Promise<CachedCaps> => {
+		if (!capsCache || Date.now() - capsCache.at > 600_000) {
+			capsCache = {
 				at: Date.now(),
 				answer: runAppletJson<{ features?: unknown }>({ binDir, applet: "--caps", args: ["--format", "json"], timeoutMs: 10_000 }).then(
-					(caps) => Array.isArray(caps.json?.features) && caps.json.features.includes("idle-cpu"),
-					() => false,
+					(caps) => {
+						const list = Array.isArray(caps.json?.features) ? (caps.json.features as unknown[]) : [];
+						return {
+							idleCpu: list.includes("idle-cpu"),
+							runReady: list.includes("run-ready"),
+							writefile: list.includes("writefile"),
+							logFollow: list.includes("log-follow"),
+						};
+					},
+					() => ({ idleCpu: false, runReady: false, writefile: false, logFollow: false }),
 				),
 			};
 		}
-		return cpuAware.answer;
+		return capsCache.answer;
 	};
 	pi.registerTool({
 		name: "busybox_peek",
@@ -153,24 +172,24 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 		name: "busybox_replace",
 		label: "BusyBox Replace",
 		description:
-			"Replace exact text in one file through `busybox replace`: each write is atomic, and several edits are first checked together as a dry run, so an edit that would not apply stops the batch before anything is written (only edits that depend on an earlier edit's result can still fail part-way, and the result then says how many applied), " +
-			"and a mismatched 'sha256' (from busybox_peek: the full hash or the short prefix it printed) is refused as stale rather than applied. " +
-			"Each edit states how many matches it expects (default 1); fewer or more matches leaves the file byte-identical and reports the candidate lines. " +
+			"Replace exact text in one file through `busybox replace`: each write is atomic, and several edits are applied together transactionally (or preflighted as a dry run on older builds), so an edit that would not apply leaves the file untouched. " +
+			"A mismatched 'sha256' (from busybox_peek: the full hash or the short prefix it printed) is refused as STALE_INPUT rather than applied. " +
+			"Each item in 'edits' uses keys `old` and `new` (NOT `oldText`/`newText`) and an optional `expect` match count (default 1); fewer or more matches leaves the file byte-identical and reports the candidate lines. " +
 			"Literal matching only. 'dry_run' prints a bounded diff and writes nothing. " +
-			"Use it over edit when you have a version hash to guard against, or when several edits must all be checked first.",
-		promptSnippet: "Guarded, all-or-nothing literal replacement with stale-input rejection (busybox replace)",
+			"Use it over edit when you have a version hash to guard against, or when several edits must succeed or fail together.",
+		promptSnippet: "Guarded, transactional literal replacement with edits:[{old,new}] (busybox replace)",
 		promptGuidelines: [
-			"Prefer busybox_replace over edit when a sha256 version from busybox_peek is available: a stale input is refused instead of applied, and dry_run gives a diff without writing.",
+			"Prefer busybox_replace over edit when a sha256 version from busybox_peek is available or when applying multiple edits atomically: pass edits:[{old, new}] (not oldText/newText); dry_run gives a diff without writing.",
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "File to edit." }),
 			edits: Type.Array(
 				Type.Object({
-					old: Type.String({ description: "Exact text to replace." }),
-					new: Type.String({ description: "Replacement text (empty deletes)." }),
+					old: Type.String({ description: "Exact text to replace (key is 'old', not 'oldText')." }),
+					new: Type.String({ description: "Replacement text (key is 'new', not 'newText'; empty deletes)." }),
 					expect: Type.Optional(Type.Number({ description: "Required match count (default 1)." })),
 				}),
-				{ description: "Edits validated against the file before any write." },
+				{ description: "Edits validated against the file before any write; each item has keys `old` and `new`." },
 			),
 			sha256: Type.Optional(
 				Type.String({
@@ -208,7 +227,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 								type: "text",
 								text:
 									`${params.path}: STALE_INPUT: content version is ${current.version ?? "unknown"}` +
-									"\nNo files changed. Re-read it with busybox_peek to get the current version.",
+									"\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.",
 							},
 						],
 						details: { currentVersion: current.version },
@@ -218,63 +237,76 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				wanted = resolved.full;
 			}
 			let request: { path: string; cleanup: () => void } | undefined;
+			let atomicTx = false;
+			let requestStdin: string | undefined;
 			try {
 				let argsOut: string[];
 				if (edits.length === 1) {
 					argsOut = replaceOneArgs({ ...params, path: params.path, edit: edits[0] as ReplaceEdit, sha256: wanted });
 				} else {
-					// Several edits go through --request, which re-reads the file per edit; the
-					// hash therefore has to be checked here, before the batch starts.
-					if (wanted) {
-						const current = await contentVersion({ binDir, path: params.path, signal });
-						if (current.error) {
-							return {
-								content: [{ type: "text", text: `${params.path}: ${current.error}\nNo files changed.` }],
-								details: undefined,
-								isError: true,
-							};
+					const caps = await getCaps();
+					if (caps.runReady) {
+						// Native transactional multi-edit: checks `sha256` and every edit under one
+						// `flock`, rolling back completely if any edit fails — one spawn, no temp file.
+						atomicTx = true;
+						requestStdin = replaceAtomicRequestBody(params.path, edits as ReplaceEdit[], wanted);
+						argsOut = replaceRequestArgs({ ...params, requestPath: "-" });
+					} else {
+						// Older build (<= 0.7.0): several edits go through a temp --request file,
+						// which re-reads the file per edit; check sha256 and dry-run first.
+						if (wanted) {
+							const current = await contentVersion({ binDir, path: params.path, signal });
+							if (current.error) {
+								return {
+									content: [{ type: "text", text: `${params.path}: ${current.error}\nNo files changed.` }],
+									details: undefined,
+									isError: true,
+								};
+							}
+							if (current.version?.replace(/^sha256:/, "") !== wanted) {
+								return {
+									content: [
+										{
+											type: "text",
+											text:
+												`${params.path}: STALE_INPUT: content version is ${current.version}` +
+												"\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.",
+										},
+									],
+									details: { currentVersion: current.version },
+									isError: true,
+								};
+							}
 						}
-						if (current.version?.replace(/^sha256:/, "") !== wanted) {
-							return {
-								content: [
-									{
-										type: "text",
-										text:
-											`${params.path}: STALE_INPUT: content version is ${current.version}` +
-											"\nNo files changed. Re-read it with busybox_peek to get the current version.",
-									},
-								],
-								details: { currentVersion: current.version },
-								isError: true,
-							};
-						}
-					}
-					request = writeRequestFile(replaceRequestBody(params.path, edits));
-					argsOut = replaceRequestArgs({ ...params, requestPath: request.path });
-					if (params.dry_run !== true) {
-						// The applet applies a batch one edit at a time. Checked first as a dry run: if any
-						// edit would not apply, none is written. (Edits that depend on one another can
-						// still pass here and fail for real — the description says so.)
-						const check = await runAppletJson<ReplacePayload>({
-							binDir,
-							applet: "replace",
-							args: replaceRequestArgs({ ...params, dry_run: true, requestPath: request.path }),
-							signal,
-							timeoutMs: 60_000,
-						});
-						const checkFailure = describeAppletFailure(check);
-						const wouldFail = check.json ? replaceResults(check.json).some((each) => each.status !== "ok") : false;
-						if (checkFailure !== undefined || check.json?.error !== undefined || wouldFail) {
-							return {
-								content: [
-									{
-										type: "text",
-										text: `${checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : "replace printed no result")}${ambiguousContexts(checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : ""), params.path)}\nNo files changed: the edits were checked together before any was written.`,
-									},
-								],
-								details: { replace: check.json ?? undefined, exit: check.status, preflight: true },
-								isError: true,
-							};
+						request = writeRequestFile(replaceRequestBody(params.path, edits));
+						argsOut = replaceRequestArgs({ ...params, requestPath: request.path });
+						if (params.dry_run !== true) {
+							// The applet applies a batch one edit at a time. Checked first as a dry run: if any
+							// edit would not apply, none is written. (Edits that depend on one another can
+							// still pass here and fail for real — the description says so.)
+							const check = await runAppletJson<ReplacePayload>({
+								binDir,
+								applet: "replace",
+								args: replaceRequestArgs({ ...params, dry_run: true, requestPath: request.path }),
+								signal,
+								timeoutMs: 60_000,
+							});
+							const checkFailure = describeAppletFailure(check);
+							const wouldFail = check.json ? replaceResults(check.json).some((each) => each.status !== "ok") : false;
+							if (checkFailure !== undefined || check.json?.error !== undefined || wouldFail) {
+								const rendered = checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : "replace printed no result");
+								const suffix = rendered.includes("The candidates, so you can widen") ? "" : ambiguousContexts(rendered, params.path);
+								return {
+									content: [
+										{
+											type: "text",
+											text: `${rendered}${suffix}\nNo files changed: the edits were checked together before any was written.`,
+										},
+									],
+									details: { replace: check.json ?? undefined, exit: check.status, preflight: true },
+									isError: true,
+								};
+							}
 						}
 					}
 				}
@@ -282,6 +314,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 					binDir,
 					applet: "replace",
 					args: argsOut,
+					...(requestStdin !== undefined ? { stdin: requestStdin } : {}),
 					signal,
 					timeoutMs: 60_000,
 				});
@@ -289,15 +322,115 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				const payload = result.json;
 				return {
 					content: [{ type: "text", text: (() => {
-						const shown = failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true }) : "replace printed no result");
-						return shown + ambiguousContexts(shown, params.path);
+						const shown = failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true, atomic: atomicTx }) : "replace printed no result");
+						// Newer builds embed `candidate_lines` in JSON, already rendered by formatReplace().
+						return shown.includes("The candidates, so you can widen") ? shown : shown + ambiguousContexts(shown, params.path);
 					})() }],
-					details: { replace: payload ?? undefined, exit: result.status },
+					details: { replace: payload ?? undefined, exit: result.status, ...(atomicTx ? { atomic: true } : {}) },
 					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
 				};
 			} finally {
 				request?.cleanup();
 			}
+		},
+	});
+
+	pi.registerTool({
+		name: "busybox_writefile",
+		label: "BusyBox WriteFile",
+		description:
+			"Atomically create or overwrite a file through `busybox writefile` with precondition guards: " +
+			"`must_not_exist: true` refuses if the file already exists (`ALREADY_EXISTS`), `sha256` refuses unless the current file still matches that version (`STALE_INPUT`, full hash or short prefix from `busybox_peek`), " +
+			"`mkdir: true` creates parent directories, and `dry_run: true` validates preconditions and returns the hash without writing. " +
+			"Writes via temp+rename and returns the new file's sha256 version. " +
+			"Use it over `write` when creating a file without clobbering an existing one, or overwriting a whole file guarded by its version hash.",
+		promptSnippet: "Atomic file creation/overwrite with must_not_exist and sha256 version guards (busybox writefile)",
+		promptGuidelines: [
+			"Use busybox_writefile over write when you must not clobber an existing file (must_not_exist: true) or when overwriting a whole file guarded by a sha256 version from busybox_peek.",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "Destination file path." }),
+			content: Type.String({ description: "Full content to write." }),
+			must_not_exist: Type.Optional(Type.Boolean({ description: "Refuse with ALREADY_EXISTS if path already exists." })),
+			sha256: Type.Optional(
+				Type.String({ description: "Require current file to match this sha256 (full or short prefix from busybox_peek)." }),
+			),
+			mkdir: Type.Optional(Type.Boolean({ description: "Create parent directories if missing." })),
+			mode: Type.Optional(Type.String({ description: "Octal file mode, e.g. '0644' or '0755'." })),
+			dry_run: Type.Optional(Type.Boolean({ description: "Validate preconditions and return hash without writing." })),
+			follow: Type.Optional(Type.Boolean({ description: "Allow writing through a symlink (refused by default)." })),
+		}),
+		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			if (params.must_not_exist && params.sha256) {
+				return {
+					content: [{ type: "text", text: "give either must_not_exist or sha256, not both" }],
+					details: undefined,
+					isError: true,
+				};
+			}
+			const caps = await getCaps();
+			if (!caps.writefile) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "installed busybox does not include `writefile` - run managed_tools with action 'update' once the new release is available",
+						},
+					],
+					details: undefined,
+					isError: true,
+				};
+			}
+			let wanted = params.sha256?.replace(/^sha256:/, "");
+			if (wanted && wanted.length < 64) {
+				const current = await contentVersion({ binDir, path: params.path, signal });
+				if (current.error) {
+					return {
+						content: [{ type: "text", text: `${params.path}: ${current.error}\nThe file was not modified.` }],
+						details: undefined,
+						isError: true,
+					};
+				}
+				const resolved = resolveVersion(wanted, current.version);
+				if (!resolved.ok) {
+					return {
+						content: [
+							{
+								type: "text",
+								text:
+									`${params.path}: STALE_INPUT: content version is ${current.version ?? "unknown"}` +
+									"\nThe file was not modified. Re-read it with busybox_peek to get the current version.",
+							},
+						],
+						details: { currentVersion: current.version },
+						isError: true,
+					};
+				}
+				wanted = resolved.full;
+			}
+			const result = await runAppletJson<WritefilePayload>({
+				binDir,
+				applet: "writefile",
+				args: writefileArgs({
+					path: params.path,
+					must_not_exist: params.must_not_exist,
+					sha256: wanted,
+					mkdir: params.mkdir,
+					mode: params.mode,
+					dry_run: params.dry_run,
+					follow: params.follow,
+				}),
+				stdin: params.content,
+				signal,
+				timeoutMs: 30_000,
+			});
+			const failure = describeAppletFailure(result);
+			const payload = result.json;
+			return {
+				content: [{ type: "text", text: failure ?? (payload ? formatWritefile(payload) : "writefile printed no result") }],
+				details: { writefile: payload ?? undefined, exit: result.status },
+				isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.status !== "ok" || payload?.error !== undefined,
+			};
 		},
 	});
 
@@ -311,7 +444,8 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			"Exit codes: the command's own status when it finished, 3 when this wrapper timed out or was cancelled, 1 when it could not start - check timed_out/cancelled in the text rather than the number alone. " +
 			"Give 'argv' to exec directly, or 'shell' for pipelines and shell syntax, never both. " +
 			"A command that asks a question gets its answer from 'stdin'; nobody can type one. " +
-			"bash calls are already wrapped in a timestamped `busybox run`, so use this tool when you need the structured record instead of the timeline. The child gets the same split pseudo-terminal (stdout line-buffered, stderr piped), so a program that buffers on a pipe still reports when each line happened.",
+			"bash calls are already wrapped in a timestamped `busybox run`, so use this tool when you need the structured record instead of the timeline. The child gets the same split pseudo-terminal (stdout line-buffered, stderr piped), so a program that buffers on a pipe still reports when each line happened. " +
+			"Set 'effects' to get what the command created, changed or removed under its cwd.",
 		promptSnippet: "Run a command with captured artifacts, or retrieve part of an earlier run's output (busybox run/log)",
 		promptGuidelines: [
 			"Use busybox_run when a command's output may need re-reading after truncation, or when stdout and stderr must be inspected separately: the capture is kept, so a second call with run_id retrieves lines the view left out. A nonzero exit_code is the command's status, not a failure of the tool.",
@@ -338,6 +472,12 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				}),
 			),
 			meta: Type.Optional(Type.Boolean({ description: "For run_id: print the run's metadata only." })),
+			effects: Type.Optional(
+				Type.Boolean({
+					description:
+						"Report what the command created, changed or removed under its cwd, as an `effects:` section. Costs a bounded tree scan, so ask for it when the command may have written files you care about.",
+				}),
+			),
 		}),
 		async execute(_toolCallId, params, signal, onUpdate): Promise<ToolOutcome> {
 			const retrieving = params.run_id !== undefined;
@@ -425,13 +565,13 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			const budget = params.timeout_s !== undefined && params.timeout_s > 0 ? Math.max(1, Math.ceil(params.timeout_s)) : DEFAULT_TIMEOUT_SECONDS;
 			// The same silence watchdog as bash calls: `idle=true` is a hang signature.
 			// Only where it cannot kill a command that is working: see `idleSecondsFor`.
-			const idle = idleSecondsFor({ idleSeconds: readIdleTimeout(), askedSeconds: params.timeout_s !== undefined && params.timeout_s > 0 ? budget : undefined, isCpuAware: await isCpuAware() });
+			const caps = await getCaps();
+			const idle = idleSecondsFor({ idleSeconds: readIdleTimeout(), askedSeconds: params.timeout_s !== undefined && params.timeout_s > 0 ? budget : undefined, isCpuAware: caps.idleCpu });
 			// `run` prints its JSON at exit and nothing before: the person watching gets the
-			// command’s output as it arrives from the capture instead (live.ts). The guest says
-			// which run folder is its own through one line in front of the script — for argv, a
-			// `sh -c` that writes it and then execs the program, arguments untouched.
-			const live = onUpdate && liveEnabled() ? liveHandshake() : undefined;
-			const guest = !live
+			// command’s output as it arrives from the capture instead (live.ts). Newer builds
+			// support `--ready-file`, so no shell prelude or `sh -c` wrapper is needed at all.
+			const live = onUpdate && liveEnabled() ? liveHandshake(process.platform, { readyFile: caps.runReady }) : undefined;
+			const guest = !live || live.readyFile
 				? { argv: params.argv, shell: params.shell }
 				: params.shell !== undefined
 					? { argv: undefined, shell: live.prelude + params.shell }
@@ -442,7 +582,14 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			const result = await runAppletJson<RunPayload>({
 				binDir,
 				applet: "run",
-				args: runArgs({ ...params, ...guest, timeout_s: budget, idle_s: idle }),
+				args: runArgs({
+					...params,
+					...guest,
+					timeout_s: budget,
+					idle_s: idle,
+					effects: params.effects === true,
+					...(live?.readyFile ? { ready_file: live.readyFile } : {}),
+				}),
 				// `run` passes its own stdin on to the child, through the pty or not, and ends
 				// it with end-of-file; with nothing given the child reads end-of-file at once.
 				...(params.stdin !== undefined ? { stdin: params.stdin } : {}),

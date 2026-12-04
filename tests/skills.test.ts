@@ -4,6 +4,7 @@
  * description that breaks the Agent Skills limit fails here too.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
@@ -13,6 +14,7 @@ import { MANAGED_TOOLS, MANAGED_TOOL_IDS } from "../src/tools.ts";
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SHORT = "managed-tools";
 const REFERENCE = "managed-tools-reference";
+const LUA_SKILL = "busybox-lua";
 
 function readSkill(name: string): { frontmatter: Record<string, string>; body: string } {
 	const path = join(ROOT, "skills", name, "SKILL.md");
@@ -34,7 +36,7 @@ describe("skills", () => {
 		const dirs = readdirSync(join(ROOT, "skills"), { withFileTypes: true })
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => entry.name);
-		assert.deepEqual(dirs.sort(), [REFERENCE, "busybox-applets", SHORT].sort());
+		assert.deepEqual(dirs.sort(), [REFERENCE, "busybox-applets", LUA_SKILL, SHORT].sort());
 		for (const name of dirs) {
 			const { frontmatter } = readSkill(name);
 			assert.equal(frontmatter.name, name);
@@ -83,9 +85,49 @@ describe("skills", () => {
 	});
 
 	test("nothing in the skills advertises rtk", () => {
-		for (const name of [SHORT, REFERENCE, "busybox-applets"]) {
+		for (const name of [SHORT, REFERENCE, "busybox-applets", LUA_SKILL]) {
 			const text = readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf-8");
 			assert.ok(!/\brtk\b/.test(text), `${name} still mentions rtk`);
+		}
+	});
+
+	test("the busybox-lua skill documents every built-in bb.* helper and matches the installed binary", () => {
+		const { frontmatter, body } = readSkill(LUA_SKILL);
+		assert.equal(frontmatter.name, LUA_SKILL);
+		assert.match(frontmatter.description ?? "", /busybox lua/i);
+		assert.match(readSkill(SHORT).frontmatter.description ?? "", new RegExp(LUA_SKILL));
+		const expectedHelpers = [
+			"sha256",
+			"readfile",
+			"writefile",
+			"json_decode",
+			"json_encode",
+			"pcre_match",
+			"pcre_gsub",
+			"sqlite_query",
+			"treesitter_sexp",
+			"glob",
+			"zstd_compress",
+			"zstd_decompress",
+		];
+		for (const helper of expectedHelpers) {
+			assert.ok(body.includes(`bb.${helper}`), `${LUA_SKILL} does not document bb.${helper}`);
+		}
+		// When the packaged busybox binary is on PATH, verify every live bb.* key is documented.
+		let liveKeys: string | undefined;
+		try {
+			liveKeys = execFileSync(
+				"busybox",
+				["lua", "-e", "for k in pairs(bb) do print(k) end"],
+				{ encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] },
+			);
+		} catch {
+			liveKeys = undefined;
+		}
+		if (liveKeys !== undefined) {
+			for (const key of liveKeys.trim().split("\n").filter(Boolean)) {
+				assert.ok(body.includes(`bb.${key}`), `${LUA_SKILL} does not document live helper bb.${key}`);
+			}
 		}
 	});
 
@@ -109,12 +151,12 @@ describe("skills", () => {
 		);
 	});
 
-	test("the busybox skill documents all 279 applets with R/M/M* categories", () => {
+	test("the busybox skill documents all 311 applets with R/M/M* categories", () => {
 		const path = join(ROOT, "skills", "busybox-applets", "SKILL.md");
 		assert.ok(existsSync(path), "missing the busybox-applets skill");
 		const text = readFileSync(path, "utf-8");
-		const roster = `[ [[ add-shell arch ascii ash awk base32 base64 basename bc bench blkid bootchartd brief bunzip2 bzcat bzip2 cal cat chat chattr check chgrp chmod chown chpst chroot chvt cksum clear cmp column comm cp cpio crc32 cttyhack cut date dc dd deallocvt devmem df diff dirname dnsdomainname doctor dos2unix dpkg dpkg-deb du echo ed egrep env envdir envuidgid expand expr factor fakeidentd fallocate false fatattr fatlabel fbset fdformat fdisk fgconsole fgrep find flock fold free fsync ftpd ftpget ftpput fuser getopt getty grep groups gunzip gzip hd head hexdump hexedit hostid hostname httpd hush hwclock id ifconfig inetd install iostat ip ipcalc join json kill killall killall5 less link ln log logger logname lpd lpq lpr ls lsattr lsblk lsof lspci lsscsi lsusb lzcat lzma lzop makedevs man mark md5sum mesg microcom mim mkdir mkfifo mknod mkpasswd mktemp more mount mountpoint mpstat mv nc netstat nice nl nmeter nohup nologin nproc nslookup od outline paste patch patchapply patchcheck peek pgrep pidof ping ping6 pipe_progress pkill printenv printf ps pscan pstree pwd pwdx rdate readahead readlink realpath remove-shell renice replace reset resize resume rev rm rmdir route rpm rpm2cpio rtcwake run run-parts rx script scriptreplay sed seq setconsole setkeycodes setsid setuidgid sh sha1sum sha256sum sha384sum sha3sum sha512sum shred shuf sleep snapshot softlimit sort split ssl_server start-stop-daemon stat strings stty sum svc svok swaplabel sync sysctl tac tail tar tcpsvd tee telnet telnetd test tftp tftpd time timeout top touch tr tree true truncate ts tsort tty ttysize udpsvd umount uname unexpand uniq unix2dos unlink unlzma unxz unzip uptime usleep uudecode uuencode uuidgen vi vmstat volname waitfor watch wc wget which whoami whois why xargs xxd xz xzcat yes zcat`.split(" ");
-		assert.equal(roster.length, 279, "applet roster should list all 279 applets this build has");
+		const roster = `[ [[ add-shell arch ascii ash ast awk base32 base64 basename bc bench blkid bootchartd brief bunzip2 bzcat bzip2 cal cat cert chat chattr check checkpoint chgrp chmod chown chpst chroot chvt cksum clear cmp codec codestat column comm cp cpio crc32 csv cttyhack cut date dc dd deallocvt devmem df diff diffstat dirname dnsdomainname doctor dos2unix dotenv dpkg dpkg-deb du echo ed egrep env envdir envuidgid expand expr factor fakeidentd fallocate false fatattr fatlabel fbset fdformat fdisk fgconsole fgrep file files find flock fold free fswatch fsync ftpd ftpget ftpput fuser getopt getty grep groups gunzip gzip hd head hexdump hexedit hostid hostname http httpd hush hwclock id ifconfig index inetd install iostat ip ipcalc job join json kill killall killall5 less link ln log logger logname lpd lpq lpr ls lsattr lsblk lsof lspci lsscsi lsusb lua lzcat lzma lzop lzopcat makedevs man mark md5sum mesg microcom mim mkdir mkfifo mknod mkpasswd mktemp more mount mountpoint mpstat mv nc netstat nice nl nmeter nohup nologin nproc nslookup od outline paste patch patchapply patchcheck peek pgrep pidof ping ping6 pipe_progress pkill plan ports printenv printf procinfo ps pscan pstree pwd pwdx rdate readahead readlink realpath remove-shell renice replace reset resize resume rev rm rmdir route rpm rpm2cpio rtcwake run run-parts rx script scriptreplay search sed semver seq setconsole setkeycodes setsid setuidgid sh sha1sum sha256sum sha384sum sha3sum sha512sum shred shuf sleep snapshot softlimit sort split sqlite ssl_server start-stop-daemon stat strings stty sum svc svok swaplabel sync sysctl tac tail tar tcpsvd tee telnet telnetd test tftp tftpd time timeout toml top touch tr tree true truncate ts tsort tty ttysize udpsvd umount uname uncompress unexpand uniq unix2dos unlink unlzma unlzop unxz unzip unzstd uptime usleep uudecode uuencode uuidgen vi vmstat volname waitfor watch wc wget which whoami whois why writefile xargs xml xxd xz xzcat yaml yes zcat zip zstd zstdcat`.split(" ");
+		assert.equal(roster.length, 311, "applet roster should list all 311 applets this build has");
 		// Word-set membership, so `ls` inside `lsof` cannot satisfy the check.
 		const words = new Set(text.match(/[A-Za-z0-9_.-]+/g) ?? []);
 		for (const applet of roster) {
@@ -124,6 +166,54 @@ describe("skills", () => {
 		assert.ok(text.includes("[ [["), "the bracket applets are not listed");
 		for (const marker of ["**R**", "**M**", "**M★**", "busybox --install -s"]) {
 			assert.ok(text.includes(marker), `busybox-applets is missing ${marker}`);
+		}
+		// All 64 `--caps` features of the upcoming release must be covered by the skills.
+		const reference = readSkill(REFERENCE).body;
+		const expectedFeatures = [
+			"gnu-long-opts", "peek", "replace", "waitfor", "run", "log", "doctor", "json", "brief",
+			"timeline", "pty", "brief-json", "error-ids", "stamp-ns", "idle-timeout", "idle-cpu",
+			"log-query", "mark", "outline", "patchapply", "why", "check", "snapshot", "patchcheck",
+			"bench", "column", "files", "checkpoint", "plan", "file", "search", "csv", "diffstat",
+			"writefile", "zip", "http", "ports", "toml", "dotenv", "codec", "semver", "run-ready",
+			"log-follow", "waitfor-https", "tree-flags", "lua", "sqlite", "zstd", "pcre2",
+			"treesitter-outline", "ast", "index", "yaml", "cert", "tls-verify", "job", "run-ctl",
+			"timeline-brief", "json-gron", "xml", "fswatch", "codestat", "procinfo", "tar-zstd",
+		];
+		for (const feature of expectedFeatures) {
+			assert.ok(text.includes(feature) || reference.includes(feature), `no skill mentions feature ${feature}`);
+		}
+	});
+
+	/**
+	 * The roster above is a mirror of the build, and mirrors drift: it listed 279 names for a
+	 * 286-applet build, and the skill's own prose said 279 too. When a packaged binary is here,
+	 * ask it — `--list` for the names, `--caps` for the count and for the feature list the
+	 * skills are supposed to cover, so a new applet cannot arrive undocumented.
+	 */
+	test("the roster, the count and the feature list match the installed build", () => {
+		const ask = (args: string[]): string | undefined => {
+			try {
+				return execFileSync("busybox", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+			} catch {
+				return undefined;
+			}
+		};
+		const list = ask(["--list"]);
+		const capsRaw = ask(["--caps", "--format", "json"]);
+		if (list === undefined || capsRaw === undefined) return; // no packaged binary on this machine
+		const names = list.trim().split("\n");
+		const caps = JSON.parse(capsRaw) as { count: number; features: string[] };
+		assert.equal(caps.count, names.length, "the build's own --list and --caps disagree");
+		const text = readFileSync(join(ROOT, "skills", "busybox-applets", "SKILL.md"), "utf-8");
+		const words = new Set(text.match(/[A-Za-z0-9_.-]+/g) ?? []);
+		for (const name of names) {
+			if (name === "[" || name === "[[") continue;
+			assert.ok(words.has(name), `busybox-applets does not document ${name}, which this build has`);
+		}
+		assert.ok(text.includes(`${caps.count} applets`), `busybox-applets must state ${caps.count} applets`);
+		const reference = readSkill(REFERENCE).body;
+		for (const feature of caps.features) {
+			assert.ok(text.includes(feature) || reference.includes(feature), `no skill mentions the build feature ${feature}`);
 		}
 	});
 
@@ -211,8 +301,53 @@ describe("applet invocations in the skills are runnable as written", () => {
 	 * need the `busybox ` prefix. An example without it fails with "command not found",
 	 * which costs a turn and teaches the model the docs are wrong.
 	 */
-	const LINKED = new Set(["peek", "waitfor", "doctor", "brief", "why", "patchcheck"]);
-	const UNLINKED = ["replace", "run", "log", "json", "snapshot", "bench", "check"];
+	const LINKED = new Set([
+		"peek",
+		"waitfor",
+		"doctor",
+		"brief",
+		"why",
+		"patchcheck",
+		"semver",
+		"codec",
+		"codestat",
+		"procinfo",
+		"cert",
+		"ports",
+	]);
+	const UNLINKED = [
+		"replace",
+		"writefile",
+		"run",
+		"log",
+		"job",
+		"json",
+		"yaml",
+		"toml",
+		"dotenv",
+		"xml",
+		"lua",
+		"sqlite",
+		"http",
+		"zip",
+		"ast",
+		"index",
+		"fswatch",
+		"snapshot",
+		"bench",
+		"check",
+		"outline",
+		"mark",
+		"patchapply",
+		"files",
+		"search",
+		"file",
+		"csv",
+		"column",
+		"diffstat",
+		"plan",
+		"checkpoint",
+	];
 
 	test("only the linked applets appear as bare commands", async () => {
 		const { CORE_APPLETS } = await import("../src/tools.ts");
@@ -231,7 +366,7 @@ describe("applet invocations in the skills are runnable as written", () => {
 		}
 		const alwaysOn = readFileSync(join(ROOT, "skills", SHORT, "SKILL.md"), "utf-8");
 		assert.ok(/Never \`2>&1\`/.test(alwaysOn.split("\n---\n", 1)[0] ?? ""), "the always-on description must carry the rule");
-		for (const name of [SHORT, REFERENCE, "busybox-applets"]) {
+		for (const name of [SHORT, REFERENCE, "busybox-applets", LUA_SKILL]) {
 			const text = readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf-8");
 			for (const block of text.matchAll(/```[^\n]*\n([\s\S]*?)```/g)) {
 				assert.ok(!/2>\s*&1|\|&/.test(block[1] as string), `${name} demonstrates a stream merge:\n${block[1]}`);
@@ -242,7 +377,7 @@ describe("applet invocations in the skills are runnable as written", () => {
 	test("every fenced example of an unlinked applet starts with busybox", () => {
 		// Fenced blocks are what a model copies verbatim. Prose and tables legitimately
 		// mention `prek run` / `ruff check`, so the check is limited to code blocks.
-		for (const name of [SHORT, REFERENCE, "busybox-applets"]) {
+		for (const name of [SHORT, REFERENCE, "busybox-applets", LUA_SKILL]) {
 			const text = readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf-8");
 			const blocks = [...text.matchAll(/```(?:bash|sh)\n([\s\S]*?)```/g)].map((match) => match[1] as string);
 			for (const block of blocks) {

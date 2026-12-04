@@ -246,6 +246,11 @@ export function replaceResults(payload: ReplacePayload): ReplaceResult[] {
 	return [];
 }
 
+export interface ReplaceCandidateLine {
+	n: number;
+	text: string;
+}
+
 export interface ReplaceResult {
 	path: string;
 	status: "ok" | "error" | "skipped";
@@ -258,6 +263,24 @@ export interface ReplaceResult {
 	changed?: boolean;
 	diff?: string;
 	diff_truncated?: boolean;
+	candidates?: number[];
+	/** Native candidate line snippets emitted by newer builds on AMBIGUOUS_MATCH. */
+	candidate_lines?: ReplaceCandidateLine[];
+}
+
+export interface WritefilePayload {
+	schema: number;
+	path?: string;
+	status?: "ok" | "error";
+	code?: string;
+	message?: string;
+	created?: boolean;
+	dry_run?: boolean;
+	bytes?: number;
+	eol?: string;
+	final_newline?: boolean;
+	version?: string;
+	error?: { code: string; message: string };
 }
 
 export interface RunPayload {
@@ -283,8 +306,12 @@ export interface RunPayload {
 	stderr_view?: string;
 	/** Set by this wrapper when the build printed an unparseable view (see salvageRunPayload). */
 	view_unparsable?: boolean;
-	/** 0.6.0 metadata: what the command did, not just what it printed. */
+	/** 0.6.0+ metadata: what the command did, not just what it printed. */
 	idle?: boolean;
+	/** Times CPU activity alone reset the idle watchdog (build with `run-ready`). */
+	idle_cpu_resets?: number;
+	/** Elapsed ms when the child itself exited, distinct from when inherited stream fds closed. */
+	child_exit_ms?: number;
 	cpu_user_ms?: number;
 	cpu_sys_ms?: number;
 	max_rss_kb?: number;
@@ -378,7 +405,7 @@ export function formatPeek(payload: PeekPayload): string {
 	return blocks.join("\n\n") || "peek returned nothing";
 }
 
-export function formatReplace(payload: ReplacePayload, options: { dryRun?: boolean } = {}): string {
+export function formatReplace(payload: ReplacePayload, options: { dryRun?: boolean; atomic?: boolean } = {}): string {
 	if (payload.error) return `replace failed: ${payload.error.code}: ${payload.error.message}`;
 	const blocks: string[] = [];
 	const results = replaceResults(payload);
@@ -387,9 +414,17 @@ export function formatReplace(payload: ReplacePayload, options: { dryRun?: boole
 			// The build sends an empty message for a 0-match edit and code INVALID_ARGUMENT;
 			// say what was observed rather than inventing a reason.
 			const message = result.message?.trim() ? result.message : "(the build sent no message)";
-			blocks.push(
-				`${result.path}: ${result.code ?? "FAILED"}: ${message}\n` + "The file was not modified by this edit.",
-			);
+			let block = `${result.path}: ${result.code ?? "FAILED"}: ${message}\n` + "The file was not modified by this edit.";
+			if (result.code === "AMBIGUOUS_MATCH" && Array.isArray(result.candidate_lines) && result.candidate_lines.length > 0) {
+				const shown = result.candidate_lines
+					.slice(0, 6)
+					.map((entry) => `  ${entry.n}: ${entry.text.trim().slice(0, 120)}`);
+				const total = result.candidates?.length ?? result.candidate_lines.length;
+				block +=
+					`\nThe candidates, so you can widen \`old\` without a search:\n${shown.join("\n")}` +
+					`\nPass \`expect: ${total}\` to replace all of them, or include more context to pick one.`;
+			}
+			blocks.push(block);
 			continue;
 		}
 		const header = [
@@ -403,18 +438,36 @@ export function formatReplace(payload: ReplacePayload, options: { dryRun?: boole
 	}
 	const failed = results.filter((result) => result.status !== "ok");
 	if (failed.length > 0 && results.length > 1) {
-		// Batch edits are applied one at a time and the build only stops early for
-		// STALE_INPUT/NOT_FOUND, so a later edit may well have landed: state the count and
-		// point at the per-edit results rather than promising what was skipped.
+		// Batch edits are applied one at a time unless `atomic: true` was used; state which.
 		blocks.push(
 			options.dryRun || results.some((result) => result.dry_run === true)
 				? // "1 of 2 edits applied" under a dry run described writes that never happened.
 					`[${results.length - failed.length} of ${results.length} edits would apply; nothing was written]`
-				: `[${results.length - failed.length} of ${results.length} edits applied; check each result above - ` +
-					"edits are applied one at a time, not as one transaction]",
+				: options.atomic
+					? `[${failed.length} of ${results.length} edits failed; transaction rolled back and the file was left unchanged]`
+					: `[${results.length - failed.length} of ${results.length} edits applied; check each result above - ` +
+						"edits are applied one at a time, not as one transaction]",
 		);
 	}
 	return blocks.join("\n\n") || "replace returned nothing";
+}
+
+export function formatWritefile(payload: WritefilePayload): string {
+	if (payload.error) return `writefile failed: ${payload.error.code}: ${payload.error.message}`;
+	if (payload.status !== "ok") {
+		const who = payload.path ?? "writefile";
+		return `${who}: ${payload.code ?? "FAILED"}: ${payload.message ?? "write refused"}\nThe file was not modified.`;
+	}
+	const parts = [
+		payload.path ?? "(unknown)",
+		`created=${payload.created === true}`,
+		`dry_run=${payload.dry_run === true}`,
+		`bytes=${payload.bytes ?? 0}`,
+		shortVersion(payload.version),
+	];
+	if (payload.eol) parts.push(`eol=${payload.eol}`);
+	if (payload.final_newline === false) parts.push("final_newline=false");
+	return parts.join(" ");
 }
 
 /** True when a view holds fewer bytes than its stream: it was cut, whatever the flag says. */
@@ -464,10 +517,22 @@ export function formatRun(payload: RunPayload, options: { idleSeconds?: number; 
 		facts.push(`cpu=${payload.cpu_user_ms ?? 0}+${payload.cpu_sys_ms ?? 0}ms`);
 	if (payload.max_rss_kb !== undefined) facts.push(`rss=${payload.max_rss_kb}KB`);
 	if (payload.idle === true) facts.push("idle");
+	if (payload.idle_cpu_resets && payload.idle_cpu_resets > 0) facts.push(`idle_cpu_resets=${payload.idle_cpu_resets}`);
 	if (payload.binary === true) facts.push("binary output - the view is a lossy rendering; read the artifacts");
 	if (payload.dropped_bytes) facts.push(`dropped=${payload.dropped_bytes} capture bytes`);
 	if (payload.final_newline === false) facts.push("no trailing newline");
 	if (facts.length > 0) sections.push(`meta ${facts.join(" ")}`);
+	if (
+		payload.child_exit_ms !== undefined &&
+		payload.duration_ms !== undefined &&
+		payload.child_exit_ms >= 0 &&
+		payload.duration_ms - payload.child_exit_ms >= 500
+	) {
+		const heldS = ((payload.duration_ms - payload.child_exit_ms) / 1000).toFixed(2);
+		sections.push(
+			`note: the main command exited at ${(payload.child_exit_ms / 1000).toFixed(2)}s; a child process held stdout/stderr open for ${heldS}s longer.`,
+		);
+	}
 	// A timed-out run must not read as a failed command: the exit code here is the kill.
 	if (payload.timed_out === true) sections.push(describeTimeout({ runId: payload.run, param: "timeout_s" }));
 	else if (payload.cancelled === true) sections.push(describeCancellation(payload.run));
@@ -511,7 +576,11 @@ export function formatRun(payload: RunPayload, options: { idleSeconds?: number; 
 		const name = payload.signal_name ? `SIG${payload.signal_name}` : signal !== undefined ? `signal ${signal}` : "a signal";
 		const ranMs = payload.duration_ms ?? 0;
 		const idleMs = (options.idleSeconds ?? 0) * 1000;
-		const isWatchdog = payload.idle === true || ((signal === undefined || signal === 15) && idleMs > 0 && ranMs >= idleMs - 500);
+		// Newer builds emit `idle: true|false` explicitly in JSON; only fall back to the
+		// timing heuristic when the build omitted `idle` altogether (<= 0.7.0).
+		const isWatchdog =
+			payload.idle === true ||
+			(payload.idle === undefined && (signal === undefined || signal === 15) && idleMs > 0 && ranMs >= idleMs - 500);
 		if (isWatchdog) {
 			const noOutput = (payload.stdout_bytes ?? 0) + (payload.stderr_bytes ?? 0) === 0;
 			sections.push(
@@ -631,6 +700,49 @@ export function replaceRequestBody(path: string, edits: ReplaceEdit[]): string {
 	});
 }
 
+/**
+ * Transactional single-file `--request` payload: validates `sha256` and every edit under
+ * one `flock`, rolling back completely if any edit fails.
+ */
+export function replaceAtomicRequestBody(path: string, edits: ReplaceEdit[], sha256?: string): string {
+	return JSON.stringify({
+		path,
+		atomic: true,
+		...(sha256 ? { sha256 } : {}),
+		edits: edits.map((edit) => ({
+			old: edit.old,
+			new: edit.new,
+			expect: edit.expect ?? 1,
+		})),
+	});
+}
+
+export function writefileArgs(params: {
+	path: string;
+	must_not_exist?: boolean;
+	sha256?: string;
+	mkdir?: boolean;
+	mode?: string;
+	dry_run?: boolean;
+	follow?: boolean;
+}): string[] {
+	return [
+		params.path,
+		"--from",
+		"-",
+		...args([
+			["--must-not-exist", params.must_not_exist === true],
+			["--sha256", params.sha256],
+			["--mkdir", params.mkdir === true],
+			["--mode", params.mode],
+			["--dry-run", params.dry_run === true],
+			["--follow", params.follow === true],
+		]),
+		"--format",
+		"json",
+	];
+}
+
 export function replaceRequestArgs(params: {
 	requestPath: string;
 	dry_run?: boolean;
@@ -691,8 +803,22 @@ export function runArgs(params: {
 	/** Silence watchdog in seconds, emitted with any deadline. */
 	idle_s?: number;
 	max_bytes?: number;
+	/**
+	 * `-x`: report the files the command created, changed or removed under its cwd.
+	 * JSON output only in this build (`text` mode prints no effects section), and the run
+	 * tool always asks for JSON, so this is the switch that makes them visible at all.
+	 */
+	effects?: boolean;
 	/** Defaults to the split pty, so a tool run has the same honest timing as bash. */
 	pty?: "split" | "merged" | "raw" | "off";
+	/** Atomically write run/dir/pgid once started (build with `run-ready`). */
+	ready_file?: string;
+	/** Write artifacts directly into this directory instead of allocating R<n>. */
+	run_dir?: string;
+	/** Redirect child stdin to /dev/null even under --pty. */
+	no_stdin?: boolean;
+	/** 0600 control socket path (build with `run-ctl`). */
+	ctl?: string;
 }): string[] {
 	const pty = params.pty ?? "split";
 	return [
@@ -702,6 +828,11 @@ export function runArgs(params: {
 			["--max-bytes", params.max_bytes],
 			["--cwd", params.cwd],
 			["--shell", params.shell !== undefined],
+			["-x", params.effects === true],
+			["--ready-file", params.ready_file],
+			["--run-dir", params.run_dir],
+			["--no-stdin", params.no_stdin === true],
+			["--ctl", params.ctl],
 		]),
 		// Same terminal as the bash wrapper: stdout line-buffers, stderr keeps its pipe.
 		// Without this a tool run reports one timestamp for a buffered program.
@@ -724,6 +855,10 @@ export function logArgs(params: {
 	stream?: string;
 	meta?: boolean;
 	max_bytes?: number;
+	follow?: boolean;
+	from_byte?: number;
+	wait_for?: string;
+	timeout_s?: number;
 }): string[] {
 	return [
 		params.run_id,
@@ -734,6 +869,10 @@ export function logArgs(params: {
 			["--stream", params.stream],
 			["--meta", params.meta === true],
 			["--max-bytes", params.max_bytes],
+			["--follow", params.follow === true],
+			["--from-byte", params.from_byte],
+			["--wait-for", params.wait_for],
+			["--timeout", params.timeout_s],
 		]),
 		"--format",
 		"json",

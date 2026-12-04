@@ -41,6 +41,7 @@ const WRAPPER_LINE = new RegExp(
 		"^pgid=", // only with --pgid
 		"^--- (timeline|stdout|stderr) ---$", // section markers
 		"^\\[brief\\] ", // brief's own reduction marker
+		"^\\[timeline-brief\\] ", // run -t --brief reduction footer
 		"^pruned=\\d+ keep=\\d+$", // --prune's own report, from a capture made before it was dropped
 		"^timing: ", // the model-facing digest appended by tool_result
 	].join("|"),

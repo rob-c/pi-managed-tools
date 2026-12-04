@@ -95,10 +95,12 @@ export function isSearchPipeline(command: string): boolean {
 	// A capture: the merged text goes into a variable or a substitution, not to the view.
 	if (/\$\(|`|<\(/.test(command)) return true;
 	// The merged stream never becomes the view: it is piped into another stage (tee, grep,
-	// head, tail) or written somewhere by a redirect. Removing the merge tokens first is
-	// what keeps the ">" inside `2>&1` from counting as a redirect.
-	const tail = command.trimEnd().split("\n").pop() ?? "";
-	const afterMerge = tail.replace(/2>\s*&1|\|&|&>>?/g, " ");
+	// head, tail) or written somewhere by a redirect. Inspect the shell-level tail lines
+	// (heredocs and quotes already stripped) so `python - <<'EOF' 2>&1 | head -20` is judged
+	// on the command line rather than the closing `EOF` terminator.
+	const lines = tailLines(command);
+	const target = [...lines].reverse().find((line) => /2>\s*&1|\|&|&>>?/.test(line)) ?? lines[lines.length - 1] ?? "";
+	const afterMerge = target.replace(/2>\s*&1|\|&|&>>?/g, " ");
 	return /[|>]/.test(afterMerge);
 }
 
@@ -151,7 +153,7 @@ export function detectBlockingWait(command: string): WaitHit | undefined {
 export function waitReason(hit: WaitHit): string {
 	return [
 		`Blocked before running: \`sleep ${hit.seconds}\` inside a bash call (\`${hit.excerpt}\`) is a blocking wait. Measured over 48 h: 508 such calls, median 300 s, the longest 3,304 s — the single thing a human most often presses Esc on, because nothing can watch or steer a turn that is asleep.`,
-		"Wait properly instead: the `busybox_job` **tool** (`{\"action\":\"start\",\"shell\":\"<the long command>\"}` then `{\"action\":\"status\",\"job\":\"J1\",\"wait_for\":\"<a line it prints>\"}` — a tool call, not a shell command); or in bash `busybox waitfor -f PATH` / `busybox waitfor -x \"<check>\"` / `busybox waitfor -t host:port`; or background it with its own log and check that log in a later call.",
+		"Wait properly instead: the `busybox_job` **tool** (`{\"action\":\"start\",\"shell\":\"<the long command>\"}` then `{\"action\":\"status\",\"job\":\"J1\",\"wait_for\":\"<a line it prints>\"}` — a tool call, not a shell command); or in bash `busybox waitfor -f PATH` / `busybox waitfor --file-match FILE --literal STR` / `busybox waitfor -x \"<check>\"` / `busybox waitfor -t host:port` / `busybox waitfor --http https://…`; or background it with its own log and check that log in a later call.",
 		`If a real sleep is genuinely wanted — testing a timeout, say — use a value under ${BLOCKING_WAIT_SECONDS}s, or declare it with \`${OVERRIDE_MARKER}\`.`,
 	].join("\n");
 }
@@ -170,6 +172,7 @@ export const PI_TOOL_NAMES = [
 	"busybox_run",
 	"busybox_peek",
 	"busybox_replace",
+	"busybox_writefile",
 	"managed_tools",
 	"docs_record",
 	"docs_lookup",
@@ -199,7 +202,9 @@ function toolCallShape(name: string): string | undefined {
 		case "busybox_peek":
 			return '{"path":"src/a.ts","lines":"120:180"}';
 		case "busybox_replace":
-			return '{"path":"src/a.ts","old":"…","new":"…"}';
+			return '{"path":"src/a.ts","edits":[{"old":"…","new":"…"}]}';
+		case "busybox_writefile":
+			return '{"path":"src/new.ts","content":"…","must_not_exist":true}';
 		case "managed_tools":
 			return '{"action":"status"}';
 		default:
@@ -254,7 +259,7 @@ export function toolCommandReason(hit: ToolAsCommandHit): string {
 			? `Call the tool instead: \`${hit.name}\` with ${shape}.`
 			: `Call the \`${hit.name}\` tool instead of typing its name in bash.`,
 		hit.name === "busybox_job"
-			? "In bash, the command that does the same job is `busybox run -- <cmd>`, and a long one belongs in the `busybox_job` tool."
+			? "In bash, use `busybox run -- <cmd>` (or the `busybox job` CLI applet); a long background command belongs in the `busybox_job` tool."
 			: "Tool names never have a shell form; only `busybox …` applets run in bash.",
 	];
 	return lines.join("\n");
@@ -287,7 +292,25 @@ export function missingCommandNotes(text: string): string[] {
 		// The applet directory is only on this shell's PATH: a script started with a stripped
 		// environment loses it, and `busybox <applet>` is the portable spelling.
 		const applet = [...missing].some((name) => /^(setsid|timeout|nohup|xxd|hexdump|unzip|nproc|waitfor|sha256sum)$/.test(name));
-		if (applet) notes.push("that name is a busybox applet here: `busybox <applet> …` works even when a script runs with a stripped `PATH`.");
+		if (applet) {
+			notes.push("that name is a busybox applet here: `busybox <applet> …` works even when a script runs with a stripped `PATH`.");
+		} else {
+			const managed = [...missing].some((name) =>
+				/^(rg|fd|jq|yq|bat|scc|uv|gh|ruff|ast-grep|duckdb|mlr|sd|difft|just|ninja|gron|shellcheck|prek|fzf)$/.test(name),
+			);
+			if (managed) {
+				notes.push("that managed binary lives in pi's bin directory: a subprocess started with a stripped `PATH` loses it — preserve `$PATH` or call it directly from bash.");
+			}
+		}
+	}
+	if (/\bcat: illegal option -- [A-Za-z]/.test(text)) {
+		notes.push("macOS BSD `cat` lacks GNU flags like `-A`: use `busybox cat -A`, `bat -A`, or `cat -vet`.");
+	}
+	if (/\[bat error\]: The binary caches\b[^\n]*not compatible/i.test(text)) {
+		notes.push("`bat`'s user syntax/theme cache is incompatible with the upgraded binary: run `bat cache --build` (or `bat cache --clear`).");
+	}
+	if (/Non-UTF-8 code starting with '\\x81'|import \uFFFD\{|\uFFFD[,}]/.test(text)) {
+		notes.push("`busybox sh` currently injects `\\x81` before `{`, `,`, `}` inside quoted heredocs: run heredocs directly in bash (drop the `busybox sh -c` wrapper) or write files with `write`/`busybox_writefile`.");
 	}
 	return notes;
 }
@@ -419,8 +442,8 @@ export function resultNotes(command: string, options: NoteOptions = {}): string[
 	) {
 		note(
 			"heredoc-edit",
-			"this call edited files through a script: `edit` (one targeted change) or `busybox_replace` (atomic, version-guarded, every edit checked before any write) are immediate and report what changed — a script is for generating content, not for patching it.",
-			"edited through a script again: `edit`/`busybox_replace` are immediate and report the change.",
+			"this call edited files through a script: `edit` (one targeted change), `busybox_replace` (atomic, version-guarded, transactional multi-edit), or `busybox_writefile` (atomic create/overwrite with `must_not_exist` or `sha256`) are immediate and report what changed — a script is for generating content, not for patching it.",
+			"edited through a script again: `edit`/`busybox_replace`/`busybox_writefile` are immediate and report the change.",
 		);
 	}
 	if (options.escaped) {
@@ -465,9 +488,16 @@ export function resultNotes(command: string, options: NoteOptions = {}): string[
 	// findable from where the *next* call starts.
 	const { cwdStart, cwdFinal } = options.facts ?? {};
 	if (cwdStart !== undefined && cwdFinal !== undefined) {
-		// Known: name the two directories, and say nothing when it ended where it began.
+		// Known: name the two directories once per session; after that, suppress when the
+		// command explicitly started with `cd ...` (measured: 14,424 repeated notices in 5 d).
 		if (cwdFinal !== cwdStart) {
-			notes.push(`this command ended in ${cwdFinal}; the next bash call starts back in ${cwdStart} — \`cd\` does not carry.`);
+			const isRepeat = options.seen?.has("cd") === true;
+			options.seen?.add("cd");
+			if (!isRepeat) {
+				notes.push(`this command ended in ${cwdFinal}; the next bash call starts back in ${cwdStart} — \`cd\` does not carry.`);
+			} else if (!/^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*cd\s/.test((command.split("\n")[0] ?? "").trim())) {
+				notes.push(`cwd ended in ${cwdFinal} (next call starts in ${cwdStart}).`);
+			}
 		}
 	} else {
 		// First line only: heredoc bodies and nested `sh -c` strings are not this call's shell.
@@ -593,13 +623,16 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
 			return { label: "a pager waits for keys nobody can press", rewrite: "drop the pager: the output is captured whole (or read the file with the read tool)" };
 		case "htop":
 		case "btop":
-			return { label: "a full-screen monitor never exits", rewrite: "`ps aux` (or `top -l 1` on macOS, `top -b -n 1` on Linux) prints once" };
+			return { label: "a full-screen monitor never exits", rewrite: "`ps aux`, `procinfo --tree`, or `top -l 1` (macOS) / `top -b -n 1` (Linux) prints once" };
 		case "top":
 			if (has(/\s-(?:l|b|n)\b/)) return undefined;
-			return { label: "`top` redraws until interrupted", rewrite: "`top -l 1` on macOS or `top -b -n 1` on Linux prints once; `ps aux` also does" };
+			return { label: "`top` redraws until interrupted", rewrite: "`top -l 1` on macOS, `top -b -n 1` on Linux, `procinfo --tree`, or `ps aux` prints once" };
 		case "tail":
 			if (!isLast || !has(/\s(?:-[A-Za-z0-9]*[fF][A-Za-z0-9]*\b|--follow\b)/) || has(/\s--pid\b/)) return undefined;
-			return { label: "`tail -f` follows until interrupted", rewrite: "read what is there now (`tail -n 50 FILE`), or wait for a line with `busybox waitfor`; inside a pipeline that ends (`tail -f FILE | grep -m1 ready`) it is fine" };
+			return { label: "`tail -f` follows until interrupted", rewrite: "read what is there now (`tail -n 50 FILE`), or wait for a line with `busybox waitfor --file-match FILE --literal STR`; inside a pipeline that ends (`tail -f FILE | grep -m1 ready`) it is fine" };
+		case "fswatch":
+			if (!isLast || has(/\s(?:--once|-T|--timeout)\b/)) return undefined;
+			return { label: "`fswatch` watches until interrupted", rewrite: "bound it with `busybox fswatch --once -T 15 PATH`, or run it in `busybox_job`" };
 		case "journalctl":
 			if (!isLast || !has(/\s(?:-[A-Za-z]*f\b|--follow\b)/)) return undefined;
 			return { label: "`journalctl -f` follows until interrupted", rewrite: "drop `-f` and bound it (`-n 100`, `--since`)" };
@@ -609,6 +642,14 @@ function endlessStage(stage: string, isLast: boolean): Omit<EndlessHit, "excerpt
 		case "sleep":
 			if (!has(/\s(?:infinity|inf)\s/)) return undefined;
 			return { label: "`sleep infinity` never returns", rewrite: "sleep for a number of seconds, or wait for a condition with `busybox waitfor`" };
+		case "gh":
+			if (isLast && has(/\srun\s+watch\b/)) {
+				return {
+					label: "`gh run watch` blocks until the remote workflow finishes",
+					rewrite: 'start it with `busybox_job` (`{"action":"start","shell":"gh run watch …"}`), or check once with `gh run view`',
+				};
+			}
+			return undefined;
 		case "git":
 			if (!/(?:^|\s)(?:GIT_SEQUENCE_EDITOR=|(?:-c\s+)?sequence\.editor=)/.test(stage) && has(/\srebase\s(?:.*\s)?(?:-i|--interactive)\s/)) {
 				return { label: "an interactive rebase opens an editor", rewrite: "`git rebase <base>` without `-i`, or script the todo list with `GIT_SEQUENCE_EDITOR`" };

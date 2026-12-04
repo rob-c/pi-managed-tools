@@ -1402,7 +1402,7 @@ describe("busybox applets", () => {
 		assert.equal(readAppletPolicy({}), "core");
 		assert.equal(readAppletPolicy({ PI_MANAGED_TOOLS_APPLETS: "all" }), "all");
 		assert.equal(readAppletPolicy({ PI_MANAGED_TOOLS_APPLETS: "OFF" }), "off");
-		// An unrecognised value is the default, not a silent opt-in to all 236.
+		// An unrecognised value is the default, not a silent opt-in to all 286.
 		assert.equal(readAppletPolicy({ PI_MANAGED_TOOLS_APPLETS: "yes-please" }), "core");
 	});
 });
@@ -1521,5 +1521,39 @@ describe("busybox_replace on an ambiguous match", () => {
 		assert.match(text, /1: same/, "shows what is on the line");
 		assert.match(text, /Pass `expect: 2`/, "names the fix");
 		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("bat cache repair on upgrade", () => {
+	test("rebuilds or clears stale bat caches when probe reports incompatibility", async () => {
+		const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { repairBatCache } = await import("../src/tools.ts");
+		const dir = mkdtempSync(join(tmpdir(), "bat-cache-"));
+		try {
+			const okBat = join(dir, "bat-ok");
+			writeFileSync(okBat, "#!/bin/sh\nexit 0\n");
+			chmodSync(okBat, 0o755);
+			assert.equal(repairBatCache(okBat), "ok");
+
+			const rebuildBat = join(dir, "bat-rebuild");
+			writeFileSync(
+				rebuildBat,
+				"#!/bin/sh\nif [ \"$1\" = \"cache\" ] && [ \"$2\" = \"--build\" ]; then exit 0; fi\necho '[bat error]: The binary caches in /tmp/.cache/bat are not compatible with this version of bat (0.27.0).' >&2\nexit 1\n",
+			);
+			chmodSync(rebuildBat, 0o755);
+			assert.equal(repairBatCache(rebuildBat), "rebuilt");
+
+			const clearBat = join(dir, "bat-clear");
+			writeFileSync(
+				clearBat,
+				"#!/bin/sh\nif [ \"$1\" = \"cache\" ] && [ \"$2\" = \"--clear\" ]; then exit 0; fi\nif [ \"$1\" = \"cache\" ] && [ \"$2\" = \"--build\" ]; then exit 1; fi\necho '[bat error]: The binary caches in /tmp/.cache/bat are not compatible with this version of bat (0.27.0).' >&2\nexit 1\n",
+			);
+			chmodSync(clearBat, 0o755);
+			assert.equal(repairBatCache(clearBat), "cleared");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

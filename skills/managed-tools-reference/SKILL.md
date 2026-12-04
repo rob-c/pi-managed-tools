@@ -1,6 +1,6 @@
 ---
 name: managed-tools-reference
-description: "Exact flags and worked examples for the pinned fd, rg, bat, just, gron, shellcheck, ast-grep, ninja, prek and busybox binaries. Load before invoking any of them, especially for structural edits (ast-grep), build invocation (ninja, just) or reducing a long log (brief)."
+description: "Exact flags and worked examples for all 24 managed binaries (fd, rg, bat, jq, yq, just, gron, shellcheck, ast-grep, ninja, prek, uv, gh, bd, ruff, mise, scc, duckdb, mlr, sd, difft, fzf, agent-browser) and busybox agent applets (ast, index, sqlite, json/yaml/toml/dotenv/xml, writefile, job, brief, waitfor, fswatch). Load for exact flags, mutation rules, structural edits, or reducing long logs."
 ---
 
 # Managed tools — exact reference
@@ -8,11 +8,11 @@ description: "Exact flags and worked examples for the pinned fd, rg, bat, just, 
 Versions are fixed by `pi-managed-tools`; every flag listed exists in the
 installed build and nothing else is needed.
 
-fd 10.5.2 · rg 15.2.0 · bat 0.26.1 · just 1.59.0 · gron 0.7.1 ·
-shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.11
-jq 1.8.2 · yq 4.54.3 · fzf 0.75.0 · uv 0.13.9 · gh 2.105.0 · bd 1.3.4
-agent-browser 0.43.0 · ruff 0.17.6 · mise 2026.11.11
-scc 4.1.0 · duckdb 2.0.1 · miller 6.22.0 · sd 1.1.0 · difftastic 0.72.0 · busybox 1.39.0
+fd 10.5.2 · rg 16.0.0 · bat 0.27.0 · just 1.59.0 · gron 0.7.1 ·
+shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.12
+jq 1.8.2 · yq 4.54.3 · fzf 0.75.0 · uv 0.13.10 · gh 2.106.0 · bd 1.3.4
+agent-browser 0.45.0 · ruff 0.17.6 · mise 2026.11.14
+scc 4.1.0 · duckdb 2.0.1 · miller 6.23.1 · sd 1.1.0 · difftastic 0.72.0 · busybox 1.39.0 (311 applets, release 0.8.0)
 
 ## Policy
 
@@ -85,7 +85,7 @@ Dry-run when unsure: `just -n` · `ninja -n` · `uv --dry-run` · `mise -n` ·
 | uv | `pip list`, `pip freeze`, `pip tree`, `pip check`, `lock --check`, `python list`, `tree`, `--dry-run` forms | ★`run`/`sync`/`add`/`remove`/`lock` modify env and lockfile with no flag; `pip install`/`pip uninstall`; ★`venv --clear`; `python install`; `tool install`; ★`publish` (remote, irreversible); ★`cache clean`; `auth login`/`auth logout` |
 | gh | subcommand decides; `gh api` is a GET unless `-f`/`-F`/`--input`/`-X` is given | `pr create`/`pr merge`, `issue`, `release`, `run rerun`, `secret set`, `auth login` (writes `hosts.yml`); ★`repo delete`, ★`release delete`, ★`cache delete`, ★`secret delete` |
 | bd | `list`, `show`, `query`, `status`, `count`, `graph`, `history`, `stale`, `lint`; `--readonly` blocks writes | write verbs: `create`, `q`, `update`, `close`, ★`delete`, `comment`, `dep`, `label`; ★`init` also rewrites `AGENTS.md`; writes auto-commit by default |
-| busybox | applet decides; R/M/M★ for all 236 are in `busybox-applets`. `busybox <applet>` only | ★`busybox --install -s DIR` (236 symlinks), ★`bb <mutating applet>` |
+| busybox | applet decides; R/M/M★/E for all 311 are in `busybox-applets`. `busybox <applet>` only | ★`busybox --install -s DIR` (311 symlinks), ★`bb <mutating applet>` |
 | agent-browser | `snapshot`, `get`, `read`, `vitals`, `console`, `errors` | `open`/`click`/`fill`/`type`/`eval` drive the live page; ★`screenshot` writes a file even with no path; `pdf`, `download`, `state save`, ★`close --all`; starts a background daemon |
 
 ## fd — files
@@ -502,16 +502,18 @@ echo 'x=1' | sd 'x' 'y'
 
 Always preview with `-p` first: without it the matched files are rewritten.
 
-## busybox — 276 applets in one binary
+## busybox — 311 applets in one binary
 
-`busybox <applet> [args]` · v1.39.0, statically linked. Dispatches on **argv[0]**, so
-the installed file must stay named `busybox`.
+`busybox <applet> [args]` · v1.39.0 (build 1.39.0.git, statically linked; older 0.7.0 builds have 286 applets). Dispatches on **argv[0]**, so the installed file must stay named `busybox`.
+`busybox --caps --format json` is the authority for the applet count and for which
+agent-ops features this build carries (`--caps --tools` lists every agent applet as NDJSON).
 
 ```bash
-busybox --list                 # all 276 applet names
+busybox --list                 # all 311 applet names
 busybox hexdump -C file.bin
 busybox sha256sum file
 busybox unzip archive.zip
+busybox tar --zstd -xf archive.tar.zst
 busybox date -u +%FT%TZ
 ```
 
@@ -520,13 +522,13 @@ write, is in the `busybox-applets` skill — load it before running any applet t
 is not obviously an inspection command.
 
 **Do not run `busybox --install -s <dir>`.** In pi's bin directory (first on `PATH`)
-it would put 276 applets ahead of the real coreutils, and busybox `sed`, `grep`,
+it would put 311 applets ahead of the real coreutils, and busybox `sed`, `grep`,
 `find`, `tar` and `awk` are not GNU-compatible. Prefer this package's dedicated
 tools (`rg`, `fd`, `bat`, `jq`, `scc`, `difft`) and use busybox for what nothing
-else covers: `hexdump`, `xxd`, `unzip`, `gzip`, `patch`, `cpio`, `dpkg-deb`,
-`sha*sum`, `date`, `hostname`.
+else covers: `hexdump`, `xxd`, `unzip`, `zstd`, `gzip`, `patch`, `cpio`, `dpkg-deb`,
+`sha*sum`, `date`, `hostname`, plus the agent-facing applets below.
 
-### The three pi tools, and which applet each wraps
+### The four pi tools, and which applet each wraps
 
 The tools are registered by this package; `/managed-tools status` says whether the wrapper is
 on and at which verbosity/pty mode.
@@ -534,8 +536,11 @@ on and at which verbosity/pty mode.
 | tool | wraps | use it when |
 |---|---|---|
 | `busybox_peek` (a tool, not a command) | `peek PATH --lines/--around … --format json` as its parameters | you need the file's `sha256` to guard an edit, lines around a literal match, or a byte-bounded read with a continuation cursor |
-| `busybox_replace` (a tool, not a command) | the `busybox replace` applet's flags as its parameters | you have a version from `busybox_peek` and want stale-input rejection, `dry_run` diffs, and all edits validated before any write |
-| `busybox_run` (a tool, not a command) | `busybox run --timestamps --pty-split --format json`'s options, and `busybox log RUN` when `run_id` is given | you need the structured record rather than the timeline: separate stdout/stderr, artifacts, `--stream timeline`, or a retrieval by `lines`/`match` |
+| `busybox_replace` (a tool, not a command) | `busybox replace` (and atomic `--request -` on builds with `run-ready`) | you have a version from `busybox_peek` and want stale-input rejection, `dry_run` diffs, transactional multi-edit rollback under `flock`, and `candidate_lines` on ambiguity |
+| `busybox_writefile` (a tool, not a command) | `busybox writefile PATH --from - … --format json` | you want atomic file creation (`must_not_exist: true` → `ALREADY_EXISTS`) or version-guarded full overwrite (`sha256` → `STALE_INPUT`) with `mkdir` and `dry_run` |
+| `busybox_run` (a tool, not a command) | `busybox run --timestamps --pty-split --format json` and `busybox log RUN` when `run_id` is given | you need the structured record rather than the timeline: separate stdout/stderr, artifacts, `--stream timeline`, a retrieval by `lines`/`match`, or `effects: true` for what the command changed on disk |
+
+(Plus `busybox_job` for detached background jobs: `start` with optional `interactive: true`, `status` with `wait_for`/`wait_s`, `send` for live stdin/`eof`/`signal`/`resize` via `run --ctl`, `stop`, and `list`.)
 
 Both `--sha256` and the tools' `sha256` accept the 12-character prefix `peek` prints. A
 `match` with no `stream` searches stdout and then stderr before reporting NOT_FOUND.
@@ -554,7 +559,10 @@ whole or not at all: the byte budget drops records, it never truncates one.
 | `-t N` | order groups by count, highest first |
 | `-m N` | only groups seen at least N times |
 | `-o STR` / `-x STR` | show only / drop records containing STR (repeatable, OR) |
-| `-R STR` | a record *starts* at each line containing STR — **literal, not a regex**; `-R '^FAILED'` matches nothing |
+| `-R STR` | a record *starts* at each line containing STR — **literal, not a regex** by default (add `-E/--regex` to match POSIX ERE in `-o`, `-x`, `-k` and `-R`) |
+| `-E, --regex` | treat `-o`, `-x`, `-k` and `-R` patterns as POSIX extended regexes |
+| `--strip-ansi` | strip ANSI escape codes before matching and grouping |
+| `--head-tail` | when budget cuts, keep 75% head and 25% tail of records |
 | `-k STR` | keep records containing STR verbatim, never merged |
 | `-c LIST` | group by these 1-based fields (`1`, `3-4`) and count them |
 | `-f LIST` | show only these fields; `-i SEP` input separators, `-S SEP` join |
@@ -577,7 +585,7 @@ Measured on a 646-line pytest log (33 500 B): `-s` returned 8 records in 381 B
 (`merged=638`); `-d` alone left 162 records and hit the budget, because every line had a
 different index. `-o error` returned the 40 diagnostic lines exactly (`truncated_by=selection`).
 
-Two build behaviours to know before trusting a number: `-R` matches **literal** text, so an anchored pattern reports `matched=1, shown_lines=0` and shows nothing, and `-B 0` is a *zero* budget — it prints the marker and no records, even though the JSON hint calls it "no limit". Verify with the marker rather than the hint.
+Two build behaviours to know before trusting a number: `-R` matches **literal** text unless `-E/--regex` is set (without `-E`, an anchored pattern reports `matched=1, shown_lines=0` and shows nothing), and `-B 0` is a *zero* budget — it prints the marker and no records. Verify with the marker rather than guessing.
 
 **The marker line is the honest part.** `[brief] lines_in=… records=… kept=… shown_lines=…
 merged=… dropped_records=… dropped_lines=… nul=… bytes=… truncated=… shown_groups=…
@@ -596,24 +604,53 @@ for anything you must see verbatim; never reduce the only copy of the evidence; 
 `brief` output you are about to parse or diff — that is what a pipe, a redirect and `busybox_run` are
 for.
 
-### The other agent-facing applets: waitfor, doctor, json, snapshot, patchcheck, bench, why, mark, outline, patchapply
+### The other agent-facing applets
 
-The six applets with a full section above (`peek`, `replace`, `run`, `log`, `brief`) and the
-three pi tools cover reads, edits and runs. These ten cover everything else a session
-tends to hand-roll:
+The applets with a full section above (`peek`, `replace`, `run`, `log`, `brief`) and the
+pi tools cover reads, edits, atomic writes and runs. Everything else a session tends to hand-roll
+to a one-liner:
 
 | applet | what it is for | example |
 |---|---|---|
-| `waitfor` | bounded readiness: `--file`, `--tcp host:port`, `--unix`, `--http url --expect 200`; `-T` deadline, `-i` poll interval | `busybox waitfor --tcp 127.0.0.1:8080 --timeout 20` |
-| `doctor` | what this CLI is: `platform`, `cwd`, `exe`, `shell`, `tmp` writability, `--deps a,b` paths | `busybox doctor --deps git,python3` |
-| `json` | query without `jq` (`-f FILE`, `-g '.a.b[2]'`, `-k`/`-t`/`-n`, `-c` validate) and now **edit guarded**: `-g PATH --set --value S` or `--json-value JSON`, `-g PATH --delete`, `--dry-run` previews; parses first, a missing parent is refused (exit 1), temp+rename | `busybox json -f pkg.json -g '.version' --set --json-value '"2.0.0"'`, `busybox json -f d.json -g '.stale' --delete --dry-run` |
-| `snapshot` | hash a tree in one pass (`<sha256> <bytes> <path>` per file), `-o FILE`, `--diff A B` | `busybox snapshot -d src -o before.txt`, then `--diff before.txt after.txt` |
-| `patchcheck` | every `*.patch` in a directory parses: `ok <file>` + `checked=N bad=M` | `busybox patchcheck -d patches` |
+| `waitfor` | bounded readiness: `--file`, `--tcp host:port`, `--unix`, `--http url --expect 200` (HTTP & HTTPS via in-tree TLS `waitfor-https`), `--glob PATTERN`, `-x CMD`, `--file-match PATH --literal STR`; `-T` deadline, `-i` poll interval | `busybox waitfor --file-match srv.log --literal READY -T 20` |
+| `doctor` | what this CLI is: `platform`, `cwd`, `exe`, `shell`, `tmp` writability, `--deps a,b` paths, `--project` manifest detection, `-b/--build` | `busybox doctor --project --deps git,python3` |
+| `writefile` | atomic file create/overwrite via temp+rename (`-c`/`-i FILE`/`-`), `-x/--must-not-exist`, `-S/--sha256`, `-p/--mkdir`, `-m MODE`, `-n/--dry-run` | `busybox writefile -p -x -c 'hello' -F json out/a.txt` |
+| `job` | detached background job supervisor (`start`/`status`/`send`/`stop`/`list`, `-D ROOT`, backed by `run --ctl`) | `busybox job start -F json --wait-for READY -- ./srv` |
+| `json` | query (`-f FILE`, `-g '.a.b[2]'`, `-k`/`-t`/`-n`, `-c`), flatten/reconstruct (`--gron`/`--ungron`, feature `json-gron`), and **edit guarded** (`--set`, `--delete`, `--dry-run`) | `busybox json -f pkg.json -g '.version' --set --json-value '"2.0.0"'` |
+| `yaml` | libyaml query/edit (`-f FILE`, `--doc N`, `-g PATH`, `-k`/`-t`/`-n`/`-c`, `--set`/`--delete`, `-F json`) | `busybox yaml -f cfg.yaml -g '.service.port'` |
+| `toml` | TOML query/edit (`-f FILE`, `-g PATH`, `-k`/`-t`/`-n`/`-c`, `--set`/`--delete`, `-F json`) | `busybox toml -f Cargo.toml -g '.package.version'` |
+| `dotenv` | `.env` / `--ini` query/edit (`-g KEY`, `-k`, `-r` redact secrets, `-c`, `--set KEY=VAL`, `--delete KEY`, `-F json`) | `busybox dotenv -f .env -r -F json` |
+| `xml` | XML & HTML (`--html`) DOM queries via XPath or CSS `-s SELECTOR`, `--attr NAME`, `--text`, `-c`, `-F json` | `busybox xml --html -f page.html -s '#main a' --attr href` |
+| `snapshot` | hash a tree in one pass (respects `.gitignore` unless `--no-ignore`), `-o FILE`, `--diff A B` | `busybox snapshot -d src -o before.txt` |
+| `patchcheck` | every `*.patch` in a directory parses: `ok <file>` + `checked=N bad=M` | `patchcheck -d patches` |
 | `bench` | time a command N times after warmup: `run=1 ms=5.530 status=0` + `min/median/max` | `busybox bench -n 5 -w 1 -- ./build.sh` |
-| `why` | is this applet in the binary, and which config line decided it (`-C .config`, `-p prune`) | `busybox why grep --format json` |
+| `why` | is this applet in the binary, and which config line decided it (`-C .config`, `-p prune`) | `why grep --format json` |
 | `mark` | name a moment inside the current run's timeline (`<run>/marks`, µs + name) | `busybox mark built-ok` inside a script, then `busybox log <R> --marks` |
-| `outline` | a file's definitions with line, byte offset and a version each — the index to `peek`/`busybox_replace` | `busybox outline -f json src/tools.ts` |
-| `patchapply` | apply a unified diff with every hunk verified first; `-c PATH=HASH` refuses on drift; `-n` dry-run | `busybox patchapply -c src/a.ts=<sha256> fix.patch` |
+| `outline` | tree-sitter AST definitions (`treesitter-outline`; `--no-ast` heuristic) with `line`/`end_line`/`end_byte`/version, `-k KIND`, `-q NAME`, `-I/--imports` | `busybox outline -f json -I src/tools.ts` |
+| `ast` | tree-sitter structural analysis across 14 languages (`def`, `query`, `diff`, `dump`, `langs`); `def` returns exact body + `sha256` version | `busybox ast def src/app.ts serve -F json` |
+| `index` | incremental SQLite FTS5 + tree-sitter workspace symbol index (`build`, `sym`, `search`, `stats`, `-d DB`) | `busybox index build src && busybox index sym Server -F json` |
+| `patchapply` | apply a unified diff (file or stdin) with every hunk verified first; `-p N`, `-R/--reverse`, `-c PATH=HASH`, `-n` dry-run, multi-file JSON | `busybox patchapply -p 1 -c src/a.ts=<sha256> fix.patch` |
+| `files` | a tree as records (respects `.gitignore` unless `--no-ignore`): `-G`/`-X`, `-t f\|d\|l`, `-m`, `-c`, `-B`, `-A`; `-f json` emits one object (`records[]`, `next`), `-f ndjson` emits NDJSON | `busybox files -t f -s -f ndjson src/` |
+| `search` | content search & guarded replace (respects `.gitignore` unless `--no-ignore`): ERE, `-F` literal, or `-P` PCRE2 (`pcre2`); `--replace STR [--dry-run]` (`$1` captures with `-P`), `-m N`, `-B`; NDJSON | `busybox search -P --replace 'item_$1' --dry-run 'val_(\d+)' src/` |
+| `file` | identify by magic bytes: `-b` brief, `--mime` | `busybox file --mime blob.bin` |
+| `csv` | rows out of CSV: `-d CHAR`, `-H/--header`, `-c/--columns`; TSV or NDJSON (`-f json`) | `busybox csv -H -f json data.csv` |
+| `column` | align fields into columns: `-t`, `-s SEP`, `-o SEP` | `busybox column -t -s , out.csv` |
+| `diffstat` | `+added -removed` per file in a unified diff: `-H/--hunks`, `-f json` or `-f ndjson` | `git diff \| busybox diffstat -H -f json` |
+| `check` | run a case table, one `name\|command\|expected` per line: `ok`/`FAIL`, `-v`, `--list`, `--only NAME`, `-f json` | `busybox check -v -f cases.txt` |
+| `plan` | persistent task state under `.busybox-agent/plan.tsv`, atomic under a lock: `add`, `next`, `done`, `list`, `status` | `busybox plan add 'wire the parser'` |
+| `checkpoint` | content-addressed file snapshots: `save`, `list`, `diff`, `restore [--version H\|--tag T] [--dry-run]` | `busybox checkpoint save a.ts` |
+| `http` | bounded HTTP/HTTPS client (Mbed TLS 3.6, `tls-verify`): `-X`, `-H`, `-d`, `-L`, `-i`, `-f`, `-T`, `-B`, `-o FILE`, `-F json` | `busybox http -F json https://example.com/health` |
+| `cert` | X.509 certificate inspection and TLS chain/host verification (`inspect`, `verify`) | `cert inspect -F json cert.pem` |
+| `codec` | `url-encode`/`decode`/`parse`, `b64url-encode`/`decode`, `jwt`, `jwt-verify --secret S`, `hmac` | `codec jwt -F json "$TOKEN"` |
+| `semver` | `parse`, `compare`, `sort`, `satisfies VER RANGE` | `semver satisfies 1.9.0 '^1.2.0'` |
+| `ports` | listening TCP/UDP sockets with PID/process (`-a`, `-p PORT`, `--pid PID`, `-F json`) | `ports -F json` |
+| `procinfo` | process inspector (`--tree`, `--fds`, `-F json`, `[PID...]`) | `procinfo --tree -F json` |
+| `codestat` | language/LOC/comment/blank breakdown respecting `.gitignore` (`--no-ignore`, `-F json`) | `codestat -F json src/` |
+| `fswatch` | kqueue/inotify file watcher (`-r`, `--once`, `--no-ignore`, `-T SECS`, `-F json`) — bound with `--once`/`-T` | `busybox fswatch --once -T 15 -F json src/` |
+| `sqlite` | embedded SQLite 3 (JSON1 + FTS5) with `-r`, `--tables`, `--schema`, `--import TBL=FILE` (CSV/NDJSON), `--max-rows N`, `-B`, `-F json` | `busybox sqlite :memory: --import s=scores.csv -F json "SELECT * FROM s;"` |
+| `lua` | embedded Lua 5.4 with `bb.*` (`sha256`, `json_decode`/`encode`, `readfile`/`writefile`, `pcre_match`/`gsub`, `zstd_compress`/`decompress`, `sqlite_query`, `treesitter_sexp`, `glob`) | `busybox lua -e 'print(bb.sha256("hello"))'` |
+| `zip` / `zstd` | `.zip` creator (`-rqj0-9`), `.zst` (`zstd`/`unzstd`/`zstdcat`), and `busybox tar --zstd` (`tar-zstd`) | `busybox tar --zstd -cf out.tar.zst src/` |
+| `tree` | directory tree with `-L`, `-a`, `-d`, `-I`, `-J` (JSON), `--gitignore`, `--noreport` (`tree-flags`) | `busybox tree --gitignore -L 2 -J src/` |
 
 Each takes `--format json` (schema 1) and follows the same exit codes (0 ok, 1 refused, 2
 usage, 3 timeout). Details worth knowing before trusting an answer:
@@ -626,11 +663,19 @@ usage, 3 timeout). Details worth knowing before trusting an answer:
   still reports `ok`, so use it as a format gate, not an apply test.
 - `bench` discards the command's output and reports timing only; `-w` warmup runs are not
   counted.
+- `-x/--effects` reports files created/changed/removed in both JSON and text modes on newer builds (JSON-only on <= 0.7.0).
 - `why` needs a `.config` (`-C`). With none it answers `unknown <applet>` plus `symbol=…` and
   `config: (no <APPLET> entry in .config)`, and exits **0** even though the JSON payload
   carries `"status":"error","code":"NOT_FOUND"` — read the payload, not the exit code.
 - `waitfor --tcp` proves the port accepts connections, not that the application behind it is
-  ready; `--http` is implemented for `http://` only.
+  ready; `--http` supports both `http://` and `https://` on builds with `waitfor-https`.
+- `files` and `search` respect `.gitignore` by default (pass `--no-ignore` to include ignored files) and cap bytes with `-B`: `files -f json` emits one object (`.records[]`, resume from `.next`), `files -f ndjson` and `search -f json` emit NDJSON.
+- `check` reads its table as one `name|command|expected` per line (the block `case:` form
+  reports `total=0` and exit 0 — check `total=` before trusting a green run), and it has no
+  fixtures or isolation.
+- `plan` and `checkpoint` keep state under `.busybox-agent/` in the current directory unless
+  `-p`/`-d` says otherwise: `plan add` prints `added 1: TEXT`, `checkpoint save` prints
+  `saved PATH version=sha256:…`, `restore` rewrites the file (use `--dry-run` first).
 
 ### Agent-facing applets: peek, replace, run, log, waitfor, doctor
 
@@ -652,6 +697,9 @@ busybox peek src/server.ts --around handleConnection --context 20
 busybox peek src/server.ts --around 'def \w+' --regex --context 5
 busybox peek big.log --from-byte 2841 --max-bytes 16000   # continue a truncated read
 busybox peek --request reads.json --format json     # batch, one shared budget
+busybox peek -e crlf.txt                            # header reports eol=crlf final_newline=true
+busybox peek -p blob.bin                            # hex preview instead of "binary file"
+busybox peek -M 1048576 huge.bin                    # refuse above this size (default 32 MiB)
 ```
 
 `replace` — literal, validated-before-write, atomic; `--expect` defaults to 1 and a
@@ -662,14 +710,16 @@ busybox replace a.ts --old 'const timeout = 1000;' --new 'const timeout = 5000;'
 busybox replace a.ts --old 'timeout = 1000' --new 'timeout = 5000' --sha256 <hex from peek>
 busybox replace a.ts --old 'x' --new 'y' --expect 3
 busybox replace --request edits.json --format json  # {"edits":[{"path","old","new","expect"}]}
+busybox replace a.ts --lines 40:52 --with-file block.txt   # replace a whole range
+busybox replace a.ts --insert-after 'import x' --text 'import y'   # one insertion
+busybox replace a.ts --old 'CAPS' --new 'lower' --regex --backup .bak
 ```
 
 `run`/`log` — argv is exec'd verbatim, or `--shell` for a shell line; stdout and
 stderr are separate 0600 artifacts and the view is a bounded head+tail. `-t` is the
 timeline (`[0.011354789 out] line`, ns stamps with `-n`, interleaved by arrival; a truncated view keeps the head and the tail and marks the cut between them), `-q` drops the summary,
-`-b WHICH` reduces a stream through `brief`, `-e NAME=VALUE` sets one variable for the
-child, `-P` prints the child's process group, `-i FILE` feeds stdin, `-r N` prunes old runs, `-W SECS` is an idle timeout (kill after silence; the wrapper always applies 120s), `-C N` bounds capture bytes per stream, `-d DIR` sets the child's cwd, `-x/--effects` reports files created/changed/removed under the run's cwd (**JSON output only** — text mode does not print it in this build), and `--format json` reports what the command *did*: `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary`, `dropped_bytes`, `final_newline`, `cwd_start`, `argv`, `effects` and a re-runnable `replay` line
-runs. `--timestamps` overrides `--brief` in this build. **Do not use `2>&1` in any command
+`-b WHICH` reduces a stream through `brief` (combinable with `-t` on builds with `timeline-brief`), `-j/--brief-json` makes brief's schema-1 payload the body, `-e NAME=VALUE` sets one variable for the
+child, `-P` prints the child's process group, `-i FILE` feeds stdin, `--no-stdin` wires stdin to `/dev/null` even under `--pty`, `--ready-file FILE` atomically writes `run/dir/pgid` at start (`run-ready`), `--run-dir PATH` writes directly into PATH, `--ctl PATH` opens a 0600 control FIFO (`run-ctl`: `stdin`/`stdin_raw`/`eof`/`sig`/`resize`), `--jsonl-chunks` flushes partial lines with `idle_ms`, `-r N --prune-age SECS` prunes safely by age, `-W SECS` is an idle timeout, `-C N` bounds capture bytes per stream, `-d DIR` sets the child's cwd, `-I/--error-ids` puts ids on stdout and messages on stderr, `-Y/--pty` gives the child a terminal (`--pty-split` is the wrapper's default, `--pty-raw` leaves the line discipline alone, `--pty-size COLSxROWS` sets its size), `-x/--effects` reports files created/changed/removed under the run's cwd, and `--format json` reports what the command *did*: `idle`, `idle_cpu_resets`, `child_exit_ms`, `cpu_user_ms`/`cpu_sys_ms`, `max_rss_kb`, `binary`, `dropped_bytes`, `final_newline`, `cwd_start`, `argv`, `effects`, `replay`, and flat `SPAWN_FAILED` (exit 1) when exec fails. `log --follow [--from-byte N] [--wait-for STR] [--timeout SECS]` (`log-follow`) tails a live run. **Do not use `2>&1` in any command
 here**: it points the child's fd 2 at stdout before the wrapper ever sees the bytes, so
 stderr arrives tagged `[out]` and the timeline cannot tell a warning from program output
 (`echo err >&2` alone is fine — that is a *demonstration* of the `err` tag; it is the merge
@@ -707,7 +757,11 @@ busybox log R7 --stream timeline
 busybox log R7 --match FAILED --context 8
 busybox log R7 --lines 200:280 --stream stderr
 busybox log R7 --meta
+busybox log R7 --summary                 # one line: lines, stderr, first/last _us, longest gap, exit
+busybox log R7 --around-gap 0.1          # the widest silences (which phase was slow)
+busybox log R7 --sample 20 --stream stderr   # first and last 20 stderr lines
 busybox log --diff R7:R8
+busybox log --diff-timeline R7:R8        # shape only: lines, gaps, duration
 busybox brief -d -t 5 -- less /tmp/build.log
 ```
 

@@ -42,12 +42,13 @@
  * parser and the sentences — are exported so they can be tested without a binary.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { runAppletJson } from "./agentops.ts";
 import { busyboxAvailable, busyboxBinaryPath } from "./agenttools.ts";
 import { blockReason, guardEnabled, guardVerdict, toolCommandReason, toolCommandVerdict } from "./guard.ts";
 import { UNBUFFERED_ENV } from "./wrap.ts";
@@ -274,9 +275,11 @@ export interface JobMeta {
 	timedOut: boolean;
 	cancelled: boolean;
 	durationMs: number;
+	/** Elapsed ms when the child itself exited, distinct from when inherited stream fds closed. */
+	childExitMs?: number;
 	/**
-	 * False for the placeholder `run` writes when it starts (no process group yet): its
-	 * `exit_code=0` is not a result.
+	 * False for the placeholder `run` writes when it starts (`state=running`, or no process
+	 * group yet on older builds): its `exit_code=0` is not a result.
 	 */
 	isFinal: boolean;
 }
@@ -302,13 +305,18 @@ export function parseMeta(text: string): JobMeta | undefined {
 		const raw = (fields.get(key) ?? "").trim();
 		return raw === "1" || raw === "true";
 	};
+	const state = fields.get("state")?.trim();
+	const isFinal = state !== undefined ? state === "done" : number("pgid") > 0;
+	const childExitRaw = fields.get("child_exit_ms");
+	const childExitParsed = childExitRaw !== undefined ? Number.parseInt(childExitRaw, 10) : Number.NaN;
 	return {
 		exitCode: number("exit_code"),
 		signal: number("signal"),
 		timedOut: flag("timed_out"),
 		cancelled: flag("cancelled"),
 		durationMs: number("duration_ms"),
-		isFinal: number("pgid") > 0,
+		...(Number.isFinite(childExitParsed) && childExitParsed >= 0 ? { childExitMs: childExitParsed } : {}),
+		isFinal,
 	};
 }
 
@@ -369,7 +377,11 @@ export function describeEnding(options: {
 		};
 	}
 	if (!meta || !meta.isFinal) {
-		const how = options.wrapperSignal ? `\`busybox run\` was killed by ${options.wrapperSignal}` : "`busybox run` ended without recording a result";
+		const how = options.wrapperSignal
+			? `\`busybox run\` was killed by ${options.wrapperSignal}`
+			: options.wrapperCode !== undefined && options.wrapperCode !== null
+				? `\`busybox run\` exited with code ${options.wrapperCode} without recording a final result`
+				: "`busybox run` ended without recording a result";
 		return options.stopRequested
 			? { kind: "stopped", text: "stopped", note: `${how}; the command's exit status is unknown` }
 			: { kind: "unknown", text: "ended with an unknown status", note: how };
@@ -418,15 +430,100 @@ export const LIMIT_BACKSTOP_SECONDS = 15;
  */
 export const EMPTY_STDIN = "exec </dev/null; ";
 
+/**
+ * Format control commands for `busybox run --ctl PATH` (0600 control FIFO).
+ *
+ * `stdin <text>` delivers `<text>\n`; `stdin_raw <hex>` delivers exact bytes (used when
+ * `raw` is set or `input` contains newlines/control bytes); `eof` sends VEOF / closes stdin;
+ * `sig <NAME>` signals the child's process group; `resize COLSxROWS` updates the PTY size.
+ */
+export function formatControlCommands(options: {
+	input?: string;
+	raw?: boolean;
+	eof?: boolean;
+	signal?: string;
+	resize?: string;
+}): { ok: true; lines: string[] } | { ok: false; error: string } {
+	const lines: string[] = [];
+	if (options.input !== undefined) {
+		if (options.raw === true) {
+			lines.push(`stdin_raw ${Buffer.from(options.input, "utf8").toString("hex")}`);
+		} else if (/[\r\n\0]/.test(options.input)) {
+			const payload = options.input.endsWith("\n") ? options.input : `${options.input}\n`;
+			lines.push(`stdin_raw ${Buffer.from(payload, "utf8").toString("hex")}`);
+		} else {
+			lines.push(`stdin ${options.input}`);
+		}
+	}
+	if (options.eof === true) lines.push("eof");
+	if (options.signal !== undefined) {
+		const sig = options.signal.trim().toUpperCase();
+		if (!/^(?:SIG)?[A-Z0-9]+$/.test(sig)) {
+			return { ok: false, error: `invalid signal "${options.signal}": use a name like INT, TERM, HUP, USR1 or a number` };
+		}
+		lines.push(`sig ${sig}`);
+	}
+	if (options.resize !== undefined) {
+		const size = options.resize.trim();
+		if (!/^[1-9]\d*x[1-9]\d*$/.test(size)) {
+			return { ok: false, error: `invalid resize "${options.resize}": use COLSxROWS, e.g. 120x40` };
+		}
+		lines.push(`resize ${size}`);
+	}
+	if (lines.length === 0) {
+		return { ok: false, error: "send needs at least one of: input, eof, signal or resize" };
+	}
+	return { ok: true, lines };
+}
+
+/**
+ * Write one or more control lines to a `run --ctl` FIFO without blocking.
+ */
+export function sendControl(ctlPath: string, lines: readonly string[]): { ok: true } | { ok: false; error: string } {
+	let fd: number | undefined;
+	try {
+		fd = openSync(ctlPath, constants.O_WRONLY | constants.O_NONBLOCK);
+		const payload = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+		const written = writeSync(fd, payload);
+		if (written !== payload.length) return { ok: false, error: "control FIFO only accepted part of the command" };
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Already closed.
+			}
+		}
+	}
+}
+
 /** The argv of the `run` that carries a job. */
-export function jobArgs(options: { root: string; shell: string; cwd?: string; maxRuntimeS: number }): string[] {
+export function jobArgs(options: {
+	root: string;
+	shell: string;
+	cwd?: string;
+	maxRuntimeS: number;
+	/** Write artifacts directly into this path (`--run-dir`), skipping `R<n>` scanning. */
+	runDir?: string;
+	/** Use native `--no-stdin` instead of prepending `EMPTY_STDIN`. */
+	noStdin?: boolean;
+	/** Keep child stdin open for `run --ctl` (`action: "send"`). */
+	interactive?: boolean;
+	/** 0600 control FIFO path (`run --ctl PATH`). */
+	ctlPath?: string;
+}): string[] {
+	const shellCommand = options.interactive || options.noStdin ? options.shell : EMPTY_STDIN + options.shell;
 	return [
 		"run",
 		"--timestamps",
 		"--stamp-ns",
 		"--pty-split",
-		"--dir",
-		options.root,
+		...(options.runDir ? ["--run-dir", options.runDir] : ["--dir", options.root]),
+		...(!options.interactive && options.noStdin ? ["--no-stdin"] : []),
+		...(options.ctlPath ? ["--ctl", options.ctlPath] : []),
 		// The limit is enforced by `endAtLimit`, which can also end what `run` cannot: a
 		// descendant that left the command's process group. `run`'s own deadline stays, later.
 		"--timeout",
@@ -437,7 +534,7 @@ export function jobArgs(options: { root: string; shell: string; cwd?: string; ma
 		"--",
 		"/bin/bash",
 		"-c",
-		EMPTY_STDIN + options.shell,
+		shellCommand,
 	];
 }
 
@@ -567,7 +664,7 @@ interface StreamFollower {
  * streams go to one screen; its callback does not carry the stream, and a job's view is
  * labelled by it. So the loop is repeated here with the name passed along.
  */
-function followStreams(root: string, onData: (stream: StreamName, data: Buffer) => void): StreamFollower {
+function followStreams(root: string, onData: (stream: StreamName, data: Buffer) => void, directRunDir?: string): StreamFollower {
 	let runDir: string | undefined;
 	const streams = [
 		{ name: "out" as StreamName, file: "stdout", fd: undefined as number | undefined, offset: 0 },
@@ -577,11 +674,17 @@ function followStreams(root: string, onData: (stream: StreamName, data: Buffer) 
 	return {
 		poll() {
 			if (!runDir) {
-				try {
-					const found = readdirSync(root).find((name) => /^R\d+$/.test(name));
-					if (found) runDir = join(root, found);
-				} catch {
-					// Nothing to read until `run` has made its folder.
+				if (directRunDir) {
+					if (existsSync(join(directRunDir, "meta")) || existsSync(join(directRunDir, "stdout"))) {
+						runDir = directRunDir;
+					}
+				} else {
+					try {
+						const found = readdirSync(root).find((name) => /^R\d+$/.test(name));
+						if (found) runDir = join(root, found);
+					} catch {
+						// Nothing to read until `run` has made its folder.
+					}
 				}
 				if (!runDir) return;
 			}
@@ -629,6 +732,12 @@ interface Job {
 	command: string;
 	/** The private artifact root; undefined once it has been removed. */
 	root: string | undefined;
+	/** Direct run directory when started with `--run-dir`. */
+	directRunDir?: string;
+	/** 0600 control FIFO path when started with `--ctl`. */
+	ctlPath?: string;
+	/** Whether child stdin was left open for `action: "send"`. */
+	interactive: boolean;
 	child: ChildProcess;
 	startedAt: number;
 	endedAt?: number;
@@ -651,6 +760,8 @@ interface Job {
 	returnedTail: Record<StreamName, string>;
 	/** Some output was not valid UTF-8: what is shown stands for those bytes, and counts are of the text. */
 	hasUndecodable: boolean;
+	/** Consecutive status polls that returned zero new bytes while running. */
+	emptyPolls: number;
 }
 
 /** Every job of this process, by id. Ended ones stay until they are forgotten. */
@@ -733,8 +844,19 @@ function deliver(job: Job, stream: StreamName, text: string): void {
 	for (const watch of job.watchers) watch.feed(stream, text);
 }
 
-function startJob(options: { binary: string; shell: string; cwd?: string; maxRuntimeS: number }): Job {
+function startJob(options: {
+	binary: string;
+	shell: string;
+	cwd?: string;
+	maxRuntimeS: number;
+	runReady?: boolean;
+	runCtl?: boolean;
+	interactive?: boolean;
+}): Job {
 	const root = mkdtempSync(join(tmpdir(), "pi-job-"));
+	const directRunDir = options.runReady ? join(root, "run") : undefined;
+	const ctlPath = options.runCtl ? join(root, "ctl") : undefined;
+	const interactive = options.interactive === true && ctlPath !== undefined;
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	// The same quiet, unbuffered environment a bash call gets: under the pty a dev server
 	// would otherwise colour its log, and the view would be escape codes.
@@ -743,7 +865,20 @@ function startJob(options: { binary: string; shell: string; cwd?: string; maxRun
 	try {
 		// Detached: its own process group, so a Ctrl-C in pi's terminal does not reach it and
 		// it does not hold pi open. Nothing is read from its pipes — the files are the output.
-		child = spawn(options.binary, jobArgs({ root, ...options }), { detached: true, stdio: "ignore", env });
+		child = spawn(
+			options.binary,
+			jobArgs({
+				root,
+				shell: options.shell,
+				cwd: options.cwd,
+				maxRuntimeS: options.maxRuntimeS,
+				runDir: directRunDir,
+				noStdin: options.runReady === true && !interactive,
+				interactive,
+				ctlPath,
+			}),
+			{ detached: true, stdio: "ignore", env },
+		);
 	} catch (error) {
 		rmSync(root, { recursive: true, force: true });
 		throw error;
@@ -754,10 +889,13 @@ function startJob(options: { binary: string; shell: string; cwd?: string; maxRun
 		id: `J${lastJobNumber}`,
 		command: options.shell,
 		root,
+		directRunDir,
+		ctlPath,
+		interactive,
 		child,
 		startedAt: Date.now(),
 		maxRuntimeS: options.maxRuntimeS,
-		follower: followStreams(root, (stream, data) => deliver(job, stream, job.decoders[stream].write(data))),
+		follower: followStreams(root, (stream, data) => deliver(job, stream, job.decoders[stream].write(data)), directRunDir),
 		decoders: { out: new StringDecoder("utf8"), err: new StringDecoder("utf8") },
 		unread: new UnreadOutput(),
 		watchers: new Set(),
@@ -769,6 +907,7 @@ function startJob(options: { binary: string; shell: string; cwd?: string; maxRun
 		limitTimer: undefined,
 		returnedTail: { out: "", err: "" },
 		hasUndecodable: false,
+		emptyPolls: 0,
 	};
 	child.once("error", (error) => finishJob(job, { spawnError: error.message }));
 	child.once("exit", (code, signal) => finishJob(job, { code, signal }));
@@ -947,8 +1086,13 @@ async function endAtLimit(job: Job): Promise<void> {
 function hasFinalRecord(job: Job): boolean {
 	if (job.root === undefined) return true;
 	try {
-		const runDir = join(job.root, "R1");
-		return existsSync(join(runDir, "timeline")) && parseMeta(readFileSync(join(runDir, "meta"), "utf8"))?.isFinal === true;
+		const runDir = job.directRunDir ?? join(job.root, "R1");
+		const raw = readFileSync(join(runDir, "meta"), "utf8");
+		const parsed = parseMeta(raw);
+		if (!parsed?.isFinal) return false;
+		// Newer builds write `state=done` atomically and keep `timeline` open live; older
+		// builds only create `timeline` on exit.
+		return /^state=done$/m.test(raw) || existsSync(join(runDir, "timeline"));
 	} catch {
 		return false;
 	}
@@ -1091,42 +1235,68 @@ function unknownJob(id: string | undefined): ToolOutcome {
 }
 
 export const JOB_TOOL_DESCRIPTION =
-	"Run a command as a background job that outlives this call: a dev server, a watcher, anything a normal bash call would hit its deadline on. " +
+	"Run a command as a background job that outlives this call: a dev server, a watcher, an interactive REPL/debugger, anything a normal bash call would hit its deadline on. " +
 	"'start' runs 'shell' through bash -c under its own `busybox run` and returns a job id (J1) with its first output; " +
 	"'status' returns only the output that is new since the last start/status call for that job, and whether it is still running or how it ended (exit code, runtime limit, stopped); " +
+	"'send' delivers stdin (`input`, `raw`, `eof`), a signal (`signal`, e.g. INT/HUP), or a PTY `resize` (`COLSxROWS`) to a running job (pass `interactive: true` on start to keep stdin open); " +
 	"'stop' ends the job and its whole process group and returns the last output; 'list' shows every job. " +
 	"'wait_for' (a literal string) with 'wait_s' returns as soon as that text appears, and the result says whether it appeared, the time ran out, or the job exited first. " +
-	"stdout lines come back bare, stderr lines start with `err| `. The job's stdin is empty. " +
+	"stdout lines come back bare, stderr lines start with `err| `. By default the job's stdin is empty unless `interactive: true` is set. " +
 	`A job is killed at 'max_runtime_s' (default ${DEFAULT_MAX_RUNTIME_SECONDS}); at most ${JOB_LIMIT} run at once. ` +
 	"A command that finishes on its own belongs in a normal bash call.";
 
 export const JOB_TOOL_GUIDELINES: string[] = [
-	"Use the `busybox_job` **tool** — `{\"action\":\"start\",\"shell\":\"<command>\"}`, a tool call and not a shell command — for a command that must outlive one call (a server, a watcher): a normal bash call would end in a TIMEOUT, and `&` would lose the output. Anything that finishes on its own still belongs in a normal bash call.",
+	"Use the `busybox_job` **tool** — `{\"action\":\"start\",\"shell\":\"<command>\"}`, a tool call and not a shell command — for a command that must outlive one call (a server, a watcher, a REPL): a normal bash call would end in a TIMEOUT, and `&` would lose the output. Anything that finishes on its own still belongs in a normal bash call.",
 	"After starting a job, wait for readiness with `{\"action\":\"status\",\"job\":\"<id>\",\"wait_for\":\"<literal>\",\"wait_s\":30}` instead of `sleep`: it returns the moment the text appears and says whether it did.",
+	"For an interactive job (REPL, debugger, prompt), pass `interactive: true` on `start` and use `{\"action\":\"send\",\"job\":\"<id>\",\"input\":\"<line>\"}` (or `eof: true`, `signal: \"INT\"`) to interact with it.",
 	"Call it again with `{\"action\":\"stop\",\"job\":\"<id>\"}` when you are done: a job keeps running until stopped.",
 ];
 
-/** Register `busybox_job`: start, watch, wait on and stop a long-running command. */
+/** Register `busybox_job`: start, watch, interact with, wait on and stop a long-running command. */
 export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
+	let capsCache: { at: number; answer: Promise<{ runReady: boolean; runCtl: boolean }> } | undefined;
+	const getCaps = (): Promise<{ runReady: boolean; runCtl: boolean }> => {
+		if (!capsCache || Date.now() - capsCache.at > 600_000) {
+			capsCache = {
+				at: Date.now(),
+				answer: runAppletJson<{ features?: unknown }>({ binDir, applet: "--caps", args: ["--format", "json"], timeoutMs: 10_000 }).then(
+					(caps) => {
+						const list = Array.isArray(caps.json?.features) ? (caps.json.features as unknown[]) : [];
+						return { runReady: list.includes("run-ready"), runCtl: list.includes("run-ctl") };
+					},
+					() => ({ runReady: false, runCtl: false }),
+				),
+			};
+		}
+		return capsCache.answer;
+	};
 	pi.registerTool({
 		name: "busybox_job",
 		label: "BusyBox Job",
 		description: JOB_TOOL_DESCRIPTION,
-		promptSnippet: "Start a long-running command in the background, read its new output, wait for a line, stop it",
+		promptSnippet: "Start a long-running command in the background, read its new output, send stdin/signals, wait for a line, stop it",
 		promptGuidelines: JOB_TOOL_GUIDELINES,
 		parameters: Type.Object({
-			action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("stop"), Type.Literal("list")], {
-				description: "start a job, read a job's new output (status), stop a job, or list all jobs.",
+			action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("send"), Type.Literal("stop"), Type.Literal("list")], {
+				description: "start a job, read a job's new output (status), send stdin/signal/resize to a running job (send), stop a job, or list all jobs.",
 			}),
 			shell: Type.Optional(Type.String({ description: "start: the command line, run through bash -c. Do not background it with & and do not merge its streams." })),
 			cwd: Type.Optional(Type.String({ description: "start: working directory for the command." })),
-			job: Type.Optional(Type.String({ description: "status/stop: the job id that start returned, e.g. J1." })),
+			interactive: Type.Optional(
+				Type.Boolean({ description: "start: keep the job's stdin open so action 'send' can deliver input and eof (default false: stdin is /dev/null)." }),
+			),
+			job: Type.Optional(Type.String({ description: "status/send/stop: the job id that start returned, e.g. J1." })),
+			input: Type.Optional(Type.String({ description: "send: text to deliver to the job's stdin (a trailing newline is added unless raw=true)." })),
+			raw: Type.Optional(Type.Boolean({ description: "send: deliver 'input' bytes verbatim without adding a newline." })),
+			eof: Type.Optional(Type.Boolean({ description: "send: deliver end-of-file to the job's stdin." })),
+			signal: Type.Optional(Type.String({ description: "send: signal name or number to deliver to the job's process group (e.g. INT, HUP, USR1)." })),
+			resize: Type.Optional(Type.String({ description: "send: resize the job's PTY to COLSxROWS (e.g. 120x40)." })),
 			wait_for: Type.Optional(
-				Type.String({ description: "start/status: a literal string; the call returns as soon as it appears in output not returned before." }),
+				Type.String({ description: "start/status/send: a literal string; the call returns as soon as it appears in output not returned before." }),
 			),
 			wait_s: Type.Optional(
 				Type.Number({
-					description: `start/status: how long to wait for wait_for, or for the job to exit, before returning (default ${DEFAULT_START_WAIT_SECONDS} for start, 0 for status; max ${MAX_WAIT_SECONDS}).`,
+					description: `start/status/send: how long to wait for wait_for, or for the job to exit, before returning (default ${DEFAULT_START_WAIT_SECONDS} for start, 0 for status/send; max ${MAX_WAIT_SECONDS}).`,
 				}),
 			),
 			max_runtime_s: Type.Optional(
@@ -1157,11 +1327,23 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 				}
 				const full = limitRefusal(runningJobCount());
 				if (full) return refuse(full, { running: runningJobCount() });
+				const caps = await getCaps();
+				if (params.interactive && !caps.runCtl) {
+					return refuse("interactive jobs need a busybox build with `run-ctl` (`run --ctl`) - run managed_tools with action 'update' once the new release is available");
+				}
 				const maxRuntimeS = Math.ceil(clamp(params.max_runtime_s, DEFAULT_MAX_RUNTIME_SECONDS, 1, 7 * 24 * 3600));
 				const waitS = clamp(params.wait_s, DEFAULT_START_WAIT_SECONDS, 0, MAX_WAIT_SECONDS);
 				let job: Job;
 				try {
-					job = startJob({ binary: busyboxBinaryPath(binDir), shell, cwd: params.cwd, maxRuntimeS });
+					job = startJob({
+						binary: busyboxBinaryPath(binDir),
+						shell,
+						cwd: params.cwd,
+						maxRuntimeS,
+						runReady: caps.runReady,
+						runCtl: caps.runCtl,
+						interactive: params.interactive === true,
+					});
 				} catch (error) {
 					return refuse(`the job could not be started: ${error instanceof Error ? error.message : String(error)}`);
 				}
@@ -1171,13 +1353,53 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 					since: "so far",
 					wait: describeWaitOutcome(outcome, { literal: params.wait_for, waitS }),
 					...(job.ending === undefined
-						? { hint: `Next: busybox_job action=status job=${job.id} (with wait_for and wait_s to wait for a line); action=stop job=${job.id} when done.` }
+						? {
+								hint: `Next (call the \`busybox_job\` tool, not bash): {"action":"status","job":"${job.id}","wait_for":"<literal>","wait_s":60}${job.interactive ? `, {"action":"send","job":"${job.id}","input":"…"}` : ""}, or {"action":"stop","job":"${job.id}"} when done.`,
+							}
 						: {}),
 				});
 			}
 
 			const job = params.job !== undefined ? jobs.get(params.job.trim().toUpperCase()) : undefined;
 			if (!job) return unknownJob(params.job);
+
+			if (params.action === "send") {
+				if (job.ending !== undefined) return refuse(`${job.id} has already ended (${job.ending.text}); nothing can be sent to it`);
+				if (!job.ctlPath) {
+					return refuse(`${job.id} has no control channel: this busybox build does not support \`run --ctl\``);
+				}
+				if ((params.input !== undefined || params.eof === true) && !job.interactive) {
+					return refuse(
+						`${job.id} was started with stdin closed (interactive=false): start it with interactive=true to send stdin or eof. Signals (signal="INT") work on any job.`,
+					);
+				}
+				const formatted = formatControlCommands({
+					input: params.input,
+					raw: params.raw,
+					eof: params.eof,
+					signal: params.signal,
+					resize: params.resize,
+				});
+				if (!formatted.ok) return refuse(formatted.error);
+				// The control FIFO is created as soon as `run` starts; allow a brief settle if `send` immediately follows `start`.
+				const waitUntil = Date.now() + 500;
+				while (!existsSync(job.ctlPath) && job.ending === undefined && Date.now() < waitUntil) {
+					await pause(20, signal);
+				}
+				const ended = job.ending as Ending | undefined;
+				if (ended !== undefined) return refuse(`${job.id} ended before the command could be sent (${ended.text})`);
+				const delivered = sendControl(job.ctlPath, formatted.lines);
+				if (!delivered.ok) return refuse(`could not send to ${job.id}: ${delivered.error}`);
+				const waitS = clamp(params.wait_s, params.wait_for !== undefined ? DEFAULT_START_WAIT_SECONDS : 0, 0, MAX_WAIT_SECONDS);
+				const outcome = waitS > 0 || params.wait_for !== undefined
+					? await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal })
+					: undefined;
+				return report(job, {
+					maxBytes,
+					since: "since the last call",
+					wait: outcome ? describeWaitOutcome(outcome, { literal: params.wait_for, waitS }) : `sent to ${job.id}.`,
+				});
+			}
 
 			if (params.action === "stop") {
 				const wasRunning = job.ending === undefined;
@@ -1192,11 +1414,18 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 
 			const waitS = clamp(params.wait_s, 0, 0, MAX_WAIT_SECONDS);
 			const outcome = await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal });
+			const isSilentRunning = job.ending === undefined && job.unread.peek().length === 0;
+			job.emptyPolls = isSilentRunning ? job.emptyPolls + 1 : 0;
+			const pollHint =
+				isSilentRunning && job.emptyPolls >= 2 && waitS < 60
+					? `Tip: this job had no new output on ${job.emptyPolls} consecutive polls — pass wait_s: 60–110 (and wait_for if waiting for a specific line) instead of rapid polling.`
+					: undefined;
 			return report(job, {
 				maxBytes,
 				since: "since the last call",
 				// On a job that had ended before this call there was nothing to wait for.
 				wait: job.isReported ? undefined : describeWaitOutcome(outcome, { literal: params.wait_for, waitS }),
+				...(pollHint ? { hint: pollHint } : {}),
 			});
 		},
 	});

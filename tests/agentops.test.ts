@@ -191,6 +191,13 @@ describe("argument builders", () => {
 		assert.ok(runArgs({ argv: ["true"], pty: "merged" }).includes("--pty"));
 	});
 
+	test("effects are opt-in, because the scan costs the run", () => {
+		// `-x` is JSON-only in this build, and the run tool always asks for JSON: without the
+		// flag the payload has no `effects` key at all, so the formatter has nothing to print.
+		assert.ok(!runArgs({ argv: ["true"] }).includes("-x"));
+		assert.ok(runArgs({ argv: ["true"], effects: true }).includes("-x"));
+	});
+
 	test("log targets one run, and meta is a flag", () => {
 		assert.deepEqual(logArgs({ run_id: "R7", match: "FAILED", context: 8, stream: "stderr" }), [
 			"R7",

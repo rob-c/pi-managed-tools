@@ -502,10 +502,34 @@ export interface WrapOptions {
 	 */
 	artifactDir?: string;
 	/**
+	 * Direct artifact directory (`run --run-dir`), skipping `R<n>` allocation.
+	 */
+	runDir?: string;
+	/**
+	 * 0600 control FIFO (`run --ctl PATH`) for delivering live stdin, eof, signals and PTY resize.
+	 */
+	ctlFile?: string;
+	/**
 	 * A line for the very front of the guest script (live.ts: it tells the host which run
 	 * folder is this command’s, so a person can watch the capture while it runs).
 	 */
 	livePrelude?: string;
+	/**
+	 * Path handed to `run --ready-file`: `run` atomically writes `run/dir/pgid` once started,
+	 * eliminating the need for `livePrelude`.
+	 */
+	readyFile?: string;
+	/**
+	 * True when the build supports combining `--timestamps` with `--brief` (`timeline-brief`).
+	 * When enabled, `verbosity: "brief"` keeps timestamps while collapsing repeats.
+	 */
+	timelineBrief?: boolean;
+	/**
+	 * Native age-gated pruning (`run --prune N --prune-age SECS`), safe across concurrent sessions.
+	 * Emitted only when both are positive and no private `artifactDir` is set.
+	 */
+	pruneKeep?: number;
+	pruneAgeSeconds?: number;
 }
 
 /**
@@ -527,16 +551,28 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 	} else {
 		// ns stamps: 0.5.0-era us stamps could not tell two events in the same microsecond
 		// apart, and the clock is ns anyway. Old captures (us) stay parsable everywhere.
-		if (ladder.timestamps) parts.push("--timestamps", ...(options.stampNs === false ? [] : ["--stamp-ns"]));
+		const useTimeline = ladder.timestamps || (options.verbosity === "brief" && options.timelineBrief === true);
+		if (useTimeline) parts.push("--timestamps", ...(options.stampNs === false ? [] : ["--stamp-ns"]));
 		parts.push(...ladder.flags);
 	}
 	// The terminal goes after the view flags: it changes how the child buffers, not what
 	// the view means.
 	parts.push(...ptyFlags(options.pty ?? "off"));
-	// No `--prune`: the artifact root is shared by every session on the machine, and
-	// "keep the newest 20" let twenty commands in one session delete the capture another
-	// session had just been pointed at. The extension sweeps by age instead.
-	if (options.artifactDir) parts.push("--dir", shellQuote(options.artifactDir));
+	if (options.runDir) {
+		parts.push("--run-dir", shellQuote(options.runDir));
+	} else if (options.artifactDir) {
+		parts.push("--dir", shellQuote(options.artifactDir));
+	} else if (
+		options.pruneKeep !== undefined &&
+		options.pruneKeep > 0 &&
+		options.pruneAgeSeconds !== undefined &&
+		options.pruneAgeSeconds > 0
+	) {
+		// Age-gated native pruning: safe across concurrent sessions because recent runs are kept.
+		parts.push("--prune", String(Math.floor(options.pruneKeep)), "--prune-age", String(Math.floor(options.pruneAgeSeconds)));
+	}
+	if (options.readyFile && !options.passthrough) parts.push("--ready-file", shellQuote(options.readyFile));
+	if (options.ctlFile) parts.push("--ctl", shellQuote(options.ctlFile));
 	if (options.stdinFile) parts.push("--stdin", shellQuote(options.stdinFile));
 	if (options.timeoutSeconds !== undefined) {
 		// Emitted verbatim: the caller decides the number. The extension pre-empts pi's own
@@ -702,12 +738,27 @@ export function idleSecondsFor(options: {
 	 * window, not hold the turn for 25 minutes.
 	 */
 	looksLikeWait?: boolean;
+	/**
+	 * The command delegates work to an external daemon or remote service (e.g. `docker build`,
+	 * `podman build`, `gh run watch`), where local process-group CPU stays ~0 even while real
+	 * work is progressing. Let the deadline govern instead of falsely killing as IDLE.
+	 */
+	isExternalWork?: boolean;
 }): number | undefined {
 	if (!(options.idleSeconds > 0)) return undefined;
-	if (options.isCpuAware) return options.idleSeconds;
 	if (options.looksLikeWait) return options.idleSeconds;
+	if (options.isExternalWork) return undefined;
+	if (options.isCpuAware) return options.idleSeconds;
 	if (options.askedSeconds !== undefined && options.askedSeconds > options.idleSeconds) return undefined;
 	return options.idleSeconds;
+}
+
+const EXTERNAL_WORK =
+	/(?:^|[\s;&|("'])(?:docker\s+(?:compose\s+)?(?:build|pull|push)|podman\s+(?:build|pull|push)|gh\s+run\s+watch)(?:[\s;&|)]|$)/;
+
+/** True when a command delegates work outside the local process group (Docker daemon, CI watch). */
+export function isExternalWorkCommand(command: string): boolean {
+	return EXTERNAL_WORK.test(command);
 }
 
 /**
@@ -721,7 +772,7 @@ export function idleSecondsFor(options: {
 export const LONG_COMMAND_SECONDS = 600;
 
 const LONG_RUNNER =
-	/(?:^|[\s;&|=(\"'])(?:pytest|py\.test|tox|nox|cargo\s+(?:test|build|check|bench)|go\s+(?:test|build|vet)|npm\s+(?:test|run\s+build|ci)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|jest|vitest|mocha|rspec|rake|ctest|cmake|make|bazel|gradle|mvn|dotnet\s+(?:test|build)|sphinx-build|mkdocs\s+build|mypy|ruff\s+check|tsc\b)(?:[\s;&|)]|$)/;
+	/(?:^|[\s;&|=(\"'])(?:pytest|py\.test|tox|nox|cargo\s+(?:test|build|check|bench)|go\s+(?:test|build|vet)|npm\s+(?:test|run\s+build|ci)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|node\s+--test|docker\s+(?:compose\s+)?build|podman\s+build|jest|vitest|mocha|rspec|rake|ctest|cmake|make|bazel|gradle|mvn|dotnet\s+(?:test|build)|sphinx-build|mkdocs\s+build|mypy|ruff\s+check|tsc\b)(?:[\s;&|)]|$)/;
 
 /** The longer baseline for a command that names a test/build runner, else undefined. */
 export function longCommandSeconds(command: string): number | undefined {
@@ -755,14 +806,14 @@ export const RAW_ESCAPE =
 	"What runs inside a command already sees exact bytes — a pipe into `jq`, a redirect, a checksum; only the result read back carries the offsets, and `command x` is just the shell builtin, wrapped like anything else. Ending a command with `# pitime-raw` returns that one result unwrapped: no timeline, no stream tags, no timing. Almost never needed.";
 
 /** Plain-English meaning of each level, so choosing one is not a guess. */
-export function describeVerbosity(level: Verbosity): string {
+export function describeVerbosity(level: Verbosity, timelineBrief = false): string {
 	switch (level) {
 		case "quiet":
 			return "timeline, 6 KB view";
 		case "verbose":
 			return "timeline, 49 KB view (the most pi passes on)";
 		case "brief":
-			return "repeats collapsed, no timeline";
+			return timelineBrief ? "timeline with repeats collapsed, 12 KB view" : "repeats collapsed, no timeline";
 		default:
 			return "timeline, 48 KB view";
 	}

@@ -5,11 +5,13 @@ this plugin actually executes and parses, captured from a real build rather than
 from the design notes. If a change to the binary breaks one of these, the plugin
 breaks silently — most of these fields are read with a default when missing.
 
-- **Build this was verified against:** project release **v0.5.0**, busybox
-  `1.39.0.git`, asset `busybox-static-1.39.0-aac079e-darwin-universal`, **276 applets**,
-  `--caps` features `gnu-long-opts,peek,replace,waitfor,run,log,doctor,json`.
-- **Plugin side:** `src/agentops.ts` (argv building, payload parsing, salvage) and
-  the three tools in `src/extension.ts`.
+- **Build this was verified against:** `busybox-static` **v0.8.0** (commit `643e1e2`, patches `0001`–`0045`), busybox
+  `1.39.0.git`, asset `busybox-static-1.39.0-aac079e-darwin-universal`, **311 applets**,
+  `--caps` features `gnu-long-opts,peek,replace,waitfor,run,log,doctor,json,brief,timeline,pty,brief-json,error-ids,stamp-ns,idle-timeout,idle-cpu,log-query,mark,outline,patchapply,why,check,snapshot,patchcheck,bench,column,files,checkpoint,plan,file,search,csv,diffstat,writefile,zip,http,ports,toml,dotenv,codec,semver,run-ready,log-follow,waitfor-https,tree-flags,lua,sqlite,zstd,pcre2,treesitter-outline,ast,index,yaml,cert,tls-verify,job,run-ctl,timeline-brief,json-gron,xml,fswatch,codestat,procinfo,tar-zstd`
+  (verified 2026-12-04; backward-compatible with v0.7.0's 286 applets / 33 features via `BuildProbe`; patch `0045` also fixed `check` stdin on macOS).
+- **Plugin side:** `src/agentops.ts` (argv building, payload parsing, salvage),
+  `src/agenttools.ts` (`busybox_peek`, `busybox_replace`, `busybox_writefile`, `busybox_run`),
+  `src/jobs.ts` (`busybox_job`), `src/live.ts`, `src/userstdin.ts`, and `src/wrap.ts`.
 - **Re-capture it yourself:** `./scripts/capture-busybox-contract.sh` in this repo
   prints every invocation below with its real payload.
 
@@ -128,8 +130,24 @@ shapes must stay:
 ```
 
 **Fields depended on:** `status`, `path`, `code`, `message`, `changes`, `dry_run`,
-`changed`, `old_version`, `new_version`, `diff`, `diff_truncated`, and `results[]`
-for batch. `candidates[]` is not read (the message carries the lines).
+`changed`, `old_version`, `new_version`, `diff`, `diff_truncated`, `candidates[]`,
+`candidate_lines[]` (`[{n, text}]`, used directly on `AMBIGUOUS_MATCH` when present),
+and `results[]` for batch.
+
+On builds advertising `run-ready`, multi-edit `busybox_replace` sends
+`{"path":…,"atomic":true,"sha256":…,"edits":[…]}` to `replace --request - --format json`
+over stdin for a single-spawn, `flock`-guarded all-or-nothing transaction (falling back to
+temp-file dry-run + apply on <= 0.7.0).
+
+### `writefile` — atomic guarded create / overwrite (feature `writefile`)
+
+```sh
+busybox writefile PATH --from - [--must-not-exist] [--sha256 HEX] [--mkdir] \
+                  [--mode OCTAL] [--dry-run] [--follow] --format json
+```
+
+Returns `{"schema":1,"path":…,"status":"ok","created":true,"dry_run":false,"bytes":N,"eol":…,"final_newline":…,"version":"sha256:…"}`
+or `status:"error"` with `ALREADY_EXISTS` / `STALE_INPUT`. Wrapped by `busybox_writefile`.
 
 The plugin resolves a **short version prefix** (the 12 characters `peek` prints)
 against the current file before handing the full hash to `--sha256`, so the exact
@@ -238,17 +256,16 @@ Expected fix: build one buffer (head + an omission marker + tail), escape it onc
 keep `stdout_view` a single JSON string. A schema-compatible alternative is an array of
 strings, but a string is what the current consumers expect.
 
-### Defect 2: a spawn failure is reported as a child exit code
+### Fixed (post-0.7.0): Defect 2 — spawn failure now exits 1 with `SPAWN_FAILED` JSON
 
 ```sh
-busybox run --format json -- /nonexistent/prog ; echo $?   # exit_code:127, exit 127
+busybox run --format json -- /nonexistent/prog ; echo $?
+# {"schema":1,"status":"error","code":"SPAWN_FAILED","message":"command not found: /nonexistent/prog"}
+# exit 1
 ```
 
-`--help` documents exit 1 for "when the command could not be started", and the shared
-contract says wrapper failures are distinguishable. At `127` the plugin cannot tell a
-missing binary from a child that chose 127, and must not guess from the
-`run: can't execute …` text. Suggested: exit 1 plus `"code":"UNSUPPORTED"` (or a new
-`SPAWN_FAILED`) in the JSON, keeping `exit_code` for children that actually ran.
+Verified fixed on the 2026-12-04 build: wrapper spawn failures are now cleanly
+distinguishable from a child exiting 127. `formatRun()` renders the flat error object directly.
 
 ---
 
@@ -301,19 +318,29 @@ correctly (verified: `k.txt` present in `ex/`, rc 0). The plugin's extraction st
 resolves the system unzip/bsdtar first — deliberate defense in depth, not a workaround
 that needs undoing.
 
-### Gap (open): `run -x/--effects` prints nothing in text mode
+### Closed (post-0.7.0): `run -x/--effects` now prints in text mode too
 
-`-x` reports `effects: [{op, path, size}]` in `--format json` only; text mode (including
-`--timestamps` and `-q`) prints no effects section at all. The bash path reads text, so
-the model never sees a wrapped call's effects — add a text section (e.g. after the views:
-`effects: +new.txt, -old.txt`) for parity. The busybox_run tool surfaces them from the
-JSON payload meanwhile.
+Verified fixed on the 2026-12-04 build: `-x` emits effects in both text and JSON modes.
 
-### Gap (open, re-verified on the 2026-11-24 09:42 build): the `run --format json` payload does not report the idle kill
+### Closed (post-0.7.0): `run --format json` now reports `idle`, `idle_cpu_resets` and `child_exit_ms`
 
-`-W` firing sets `idle=true` in the text-mode header, but the JSON payload reports only
-`timed_out:false, cancelled:false, exit_code:-1` — the plugin detects the signature from
-those. Add `idle` to the JSON payload for parity.
+Verified fixed on the 2026-12-04 build: `run --format json` includes `"idle":true|false`,
+`"idle_cpu_resets":N`, and `"child_exit_ms":N` (distinct from `duration_ms` when an inherited
+child holds stdout/stderr open after the main command exits). The plugin uses `payload.idle`
+authoritatively when present (keeping the SIGTERM timing heuristic only when `idle` is absent
+on <= 0.7.0), surfaces `idle_cpu_resets`, and notes when `duration_ms - child_exit_ms >= 500`.
+
+### New `run`/`log` primitives relied on when advertised in `--caps`
+
+- `run-ready`: `--ready-file FILE` (atomic `run=/dir=/pgid=` replacing the live shell prelude),
+  `--run-dir PATH`, `--no-stdin` (replacing `exec </dev/null; `), `--prune-age SECS`,
+  `--jsonl-chunks` (flushes partial lines with `idle_ms`), `meta` `state=running`/`state=done`,
+  and live `timeline` appends.
+- `run-ctl`: `--ctl PATH` (0600 control FIFO accepting `stdin`, `stdin_raw <hex>`, `eof`, `sig <NAME>`,
+  `resize COLSxROWS`) — powers `busybox_job` `action: "send"` and interactive `!` commands (`userstdin.ts`).
+- `timeline-brief`: `run -t --brief both` now collapses repeats inside the timeline and prints a
+  `[timeline-brief] lines_in=… shown=… collapsed=…` footer (stripped by `display.ts` for humans).
+- `log-follow`: `log RUN --follow [--from-byte N] [--wait-for STR] [--timeout SECS]` on live runs.
 
 ### Defect (fixed in 0.6.0): `--prune N` used to be ignored whenever `--timestamps` was set
 
@@ -324,27 +351,33 @@ for i in $(seq 6); do run -t --prune 3 -- true ; done   # 3 directories left (0.
 Verified fixed on the 0.6.0 build (279 applets): six runs with `--timestamps --prune 3`
 left exactly 3 directories. The plugin's own sweep (`sweepRunArtifacts`, newest 20) stays
 as belt-and-braces — it also covers paths `run` does not prune, and older builds where the
-defect still stands
+defect still stands. Re-checked on the 0.7.0 build (286 applets): unchanged.
 
-### Behaviour worth stating: the text timeline keeps only the head
+### Fixed in 0.7.0: the text timeline used to keep only the head
 
-`run -t` prints `timeline_lines=N shown=M truncated=true` and then the first M lines — no
-tail, unlike the JSON `stdout_view`, which keeps head and tail around an omission marker.
-For a failing test suite the interesting part is the end, so the plugin's digest names
-`busybox log RUN --lines <N-40>:<N>`. A `--tail-lines N` (or head+tail in text mode) would
-remove that round trip.
+`run -t` printed `timeline_lines=N shown=M truncated=true` and then the first M lines — no
+tail, unlike the JSON `stdout_view`, which kept head and tail around an omission marker.
+For a failing test suite the interesting part is the end, so the plugin's digest named
+`busybox log RUN --lines <N-40>:<N>`.
 
-### Defect (open): `-B 0` shows nothing, while the JSON hint calls it "no limit"
+On the 2026-11-29 0.7.0 build the text view keeps **both** ends:
 
 ```sh
-brief -B 0 pytest.log            # marker only: shown_lines=0 bytes=0 truncated=1 truncated_by=budget
-brief -B 40000 pytest.log        # the whole body (33719 bytes) — a big number is how you say "all"
-brief -d -B 400 -F json …        # hints: ["the byte budget stopped the view: raise -B, or -B 0 for no limit"]
+run -t -B 400 -- sh -c 'i=0; while [ $i -lt 60 ]; do echo line $i; i=$((i+1)); done'
+# timeline_lines=60 shown=10 truncated=true   → line 0..2, then
+# ... [timeline truncated: 10 of 60 lines shown (50 omitted); `log R… --stream timeline' has them] ...
+# ... then line 58, line 59
 ```
 
-The hint tells the caller to use `-B 0` for "no limit"; `-B 0` is a *zero* budget. Either
-the flag should treat 0 as unlimited (matching the hint) or the hint should stop saying so.
-The plugin's skills document the real behaviour, since the hint is the thing a model reads.
+So a wrapped bash call now shows the end of a long run without a second call. The digest's
+`busybox log` hint is still printed (the omitted middle is only in the capture) — it is now
+the exception rather than the only way to see the tail.
+
+### Partially closed (post-0.7.0): `-B 0` still means a zero budget, and the misleading JSON hint is fixed
+
+`-B 0` remains a zero-byte budget (prints only the marker), and the JSON hint now accurately
+says `"records larger than the whole budget were dropped: raise -B"` rather than calling `-B 0`
+unlimited. `-R` remains literal by default, and `-E/--regex` now enables POSIX ERE in `-o`/`-x`/`-k`/`-R`.
 
 ### Behaviour worth stating: `-R` matches literal text, not a regex
 
@@ -405,11 +438,20 @@ from it while being accepted by `getopt32long`, and `log --help` still describes
 without `timeline`. The plugin documents these itself, but a binary should not hide its own
 features.
 
+## 6c. `files` JSON vs NDJSON (closed post-0.7.0)
+
+`files -f json` continues to emit one object (`{"records":[…],"count":N,"truncated":…,"next":PATH|null,"errors":0}`),
+and `files -f ndjson` is now explicitly supported for streaming NDJSON records alongside `search -f json`.
+
 ## 7. Compatibility checklist
 
 Safe to change without telling anyone:
 
-- adding applets (the plugin intersects with its own list and reports `--caps` counts);
+- adding applets (the plugin intersects with its own list and reports `--caps` counts) — but the
+  **skills carry a roster and a stated count**, so a new applet needs the roster here, an entry in
+  `busybox-applets` and, if it is agent-facing, a row in `managed-tools-reference`.
+  `tests/skills.test.ts` compares all three against `busybox --list` and `--caps`, so an applet
+  added without documentation fails the suite instead of drifting;
 - adding JSON fields (unknown keys are ignored);
 - the text (non-`--format json`) output of anything, since no tool parses it.
 

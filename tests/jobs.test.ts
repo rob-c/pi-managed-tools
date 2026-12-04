@@ -342,6 +342,9 @@ describe("how a job ended", () => {
 		assert.equal(stopped.kind, "stopped");
 		assert.match(stopped.note ?? "", /exit status is unknown/);
 		assert.equal(describeEnding({ ...base, meta: undefined }).kind, "unknown");
+		const withCode = describeEnding({ ...base, meta: undefined, wrapperCode: 0 });
+		assert.equal(withCode.kind, "unknown");
+		assert.match(withCode.note ?? "", /exited with code 0 without recording a final result/);
 	});
 
 	test("a command that never ran is not a job that failed", () => {
@@ -562,7 +565,8 @@ describe("against the real binary", { skip: !existsSync(binary) }, () => {
 		assert.match(textOf(started), new RegExp(`^${id} running for \\d`));
 		assert.match(textOf(started), /wait_for: `ready` appeared after \d+\.\ds\./);
 		assert.equal(outputOf(started), "first\nerr| careful\nready");
-		assert.match(textOf(started), new RegExp(`action=stop job=${id} when done`));
+		assert.match(textOf(started), new RegExp(`\\{"action":"stop","job":"${id}"\\} when done`));
+		assert.doesNotMatch(textOf(started), /busybox_job action=status/);
 		assert.equal(started.details?.state, "running");
 		// It returned on the line, not at the end of the wait: "later" is half a second off.
 		assert.equal(started.details?.new_bytes, 20);

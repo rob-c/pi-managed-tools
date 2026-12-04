@@ -1627,6 +1627,7 @@ export async function updateTools(
 			// The probe that matters is the one installBinary just ran.
 			report.damaged = undefined;
 			report.action = forced || wasDamaged ? "reinstalled" : report.previousVersion ? "updated" : "installed";
+			if (toolId === "bat" && result.path) repairBatCache(result.path);
 		} catch (error) {
 			report.action = "failed";
 			report.error = errorMessage(error);
@@ -1652,6 +1653,37 @@ export async function updateTools(
 	const allFailed = supportedReports.length > 0 && supportedReports.every((tool) => tool.action === "failed");
 	writeState(options.binDir, report, { advance: !allFailed });
 	return report;
+}
+
+/**
+ * Smoke-test `bat` after an install/upgrade and rebuild/clear its user cache if an older
+ * binary syntax/theme cache makes the new release fail on every invocation.
+ */
+export function repairBatCache(batPath: string): "ok" | "rebuilt" | "cleared" | "failed" {
+	try {
+		const probe = spawnSync(batPath, ["--no-config", "/dev/null"], {
+			encoding: "utf8",
+			timeout: 3_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (probe.status === 0) return "ok";
+		const err = `${probe.stderr ?? ""}\n${probe.stdout ?? ""}`;
+		if (!/The binary caches\b[^\n]*not compatible/i.test(err)) return "ok";
+		const rebuild = spawnSync(batPath, ["cache", "--build"], {
+			encoding: "utf8",
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (rebuild.status === 0) return "rebuilt";
+		const clear = spawnSync(batPath, ["cache", "--clear"], {
+			encoding: "utf8",
+			timeout: 5_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return clear.status === 0 ? "cleared" : "failed";
+	} catch {
+		return "failed";
+	}
 }
 
 export function errorMessage(error: unknown): string {
@@ -1910,7 +1942,7 @@ export function readSettings(env: NodeJS.ProcessEnv = process.env): ToolSettings
  * (one file per dedicated static tool) is listed first, this directory second, and
  * only then the user's and the system's directories.
  *
- * `busybox --install -s <dir>` is deliberately not used: it links all 236 applets,
+ * `busybox --install -s <dir>` is deliberately not used: it links all 286 applets,
  * including `sh`, `rm`, `mount` and `init`.
  */
 export const APPLET_DIRNAME = "busybox-applets";
@@ -1970,8 +2002,8 @@ export const CORE_APPLETS: readonly string[] = [
 	"ts",
 	"tsort",
 	"unexpand",
-	// Archives and compression: cpio, dpkg-deb and rpm2cpio have no macOS build,
-	// and the gzip family is used for its flags, not for host-specific output.
+	// Archives and compression: cpio, dpkg-deb, rpm2cpio, zstd and lzop have no
+	// macOS stock build, and the gzip family is used for its flags, not host output.
 	"bzcat",
 	"bunzip2",
 	"bzip2",
@@ -1981,23 +2013,37 @@ export const CORE_APPLETS: readonly string[] = [
 	"gzip",
 	"lzcat",
 	"lzma",
+	"lzopcat",
 	"rpm2cpio",
+	"uncompress",
 	"unlzma",
+	"unlzop",
 	"unxz",
 	"unzip",
+	"unzstd",
 	"xzcat",
 	"zcat",
+	"zstd",
+	"zstdcat",
 	// Agent-facing applets, linked by bare name: read-only, distinctive and not a
-	// name any host tool claims. `replace`, `run`, `log`, `bench`, `check`, `json`,
-	// `snapshot` and `brief` are NOT linked: some run a command, some write a file, and
-	// the rest are words a project script or another tool already owns. They are
-	// reached as `busybox <applet>` or through the plugin's own tools.
+	// name any host tool claims. `replace`, `writefile`, `run`, `log`, `job`, `bench`,
+	// `check`, `json`, `yaml`, `toml`, `dotenv`, `xml`, `lua`, `sqlite`, `http`, `zip`,
+	// `ast`, `index`, `fswatch`, `snapshot`, `files`, `search`, `file`, `csv`, `column`,
+	// `diffstat`, `plan`, `checkpoint`, `outline`, `mark` and `patchapply` are NOT linked:
+	// some run a command, some write a file, and the rest are words a project script or
+	// another tool already owns. Reached via `busybox <applet>` or the plugin's own tools.
 	"peek",
 	"waitfor",
 	"doctor",
 	"why",
 	"patchcheck",
 	"brief",
+	"semver",
+	"codec",
+	"codestat",
+	"procinfo",
+	"cert",
+	"ports",
 	// Process, network and path helpers a host commonly does not provide.
 	"ipcalc",
 	"nproc",
@@ -2007,9 +2053,8 @@ export const CORE_APPLETS: readonly string[] = [
 	"timeout",
 	"usleep",
 	"wget",
-	// Out on purpose despite fitting the rule: busybox `tree` takes a directory and
-	// no flags at all, so the near-universal `tree -L 2` fails. It stays reachable
-	// as `busybox tree`.
+	// `tree` is added dynamically by syncBusyboxApplets() ONLY when the build advertises
+	// `tree-flags` in `--caps` (older builds ship a flagless `tree` that rejects `-L`).
 ];
 
 /**
@@ -2110,10 +2155,34 @@ export function listBusyboxApplets(busyboxPath: string): string[] | undefined {
 	return names.length > 0 ? [...new Set(names)].sort() : undefined;
 }
 
+/** Feature list advertised by `busybox --caps --format json`, or empty if unsupported. */
+export function listBusyboxFeatures(busyboxPath: string): string[] {
+	const result = spawnSync(busyboxPath, ["--caps", "--format", "json"], {
+		encoding: "utf-8",
+		timeout: 5_000,
+		windowsHide: true,
+	});
+	if (result.error || result.status !== 0 || typeof result.stdout !== "string") return [];
+	try {
+		const parsed = JSON.parse(result.stdout) as { features?: unknown };
+		return Array.isArray(parsed.features) ? parsed.features.filter((f): f is string => typeof f === "string") : [];
+	} catch {
+		return [];
+	}
+}
+
+/** Applets added to `core` only when the build advertises a required `--caps` feature. */
+const FEATURE_GATED_CORE_APPLETS: ReadonlyArray<{ name: string; feature: string }> = [
+	// Older busybox `tree` rejected `-L`; only link once `tree-flags` is present.
+	{ name: "tree", feature: "tree-flags" },
+];
+
 /** Names a policy asks for, before asking what this build actually has. */
-function policyWanted(policy: AppletPolicy, available: readonly string[]): string[] {
+function policyWanted(policy: AppletPolicy, available: readonly string[], features: readonly string[] = []): string[] {
 	if (policy === "off") return [];
-	return policy === "all" ? [...available] : [...CORE_APPLETS];
+	if (policy === "all") return [...available];
+	const extra = FEATURE_GATED_CORE_APPLETS.filter((entry) => features.includes(entry.feature)).map((entry) => entry.name);
+	return [...CORE_APPLETS, ...extra];
 }
 
 /**
@@ -2128,10 +2197,11 @@ export function chooseApplets(
 	available: readonly string[],
 	policy: AppletPolicy,
 	blocked: readonly string[] = [],
+	features: readonly string[] = [],
 ): string[] {
 	const present = new Set(available);
 	const skip = new Set<string>([...NEVER_APPLETS, ...blocked, ...managedBinaryNames()]);
-	return [...new Set(policyWanted(policy, available))]
+	return [...new Set(policyWanted(policy, available, features))]
 		.filter((name) => present.has(name) && !skip.has(name) && APPLET_NAME.test(name))
 		.sort();
 }
@@ -2216,9 +2286,10 @@ export function syncBusyboxApplets(options: AppletSyncOptions): AppletSync {
 		if (!available) {
 			result.error = "busybox --list failed";
 		} else {
-			desired = chooseApplets(available, policy, options.blocked);
+			const features = policy === "core" ? listBusyboxFeatures(busyboxPath) : [];
+			desired = chooseApplets(available, policy, options.blocked, features);
 			const present = new Set(available);
-			result.unavailable = [...new Set(policyWanted(policy, available))]
+			result.unavailable = [...new Set(policyWanted(policy, available, features))]
 				.filter((name) => !present.has(name))
 				.sort();
 		}
