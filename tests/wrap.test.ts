@@ -364,3 +364,53 @@ describe("the child's terminal", () => {
 		assert.equal(readPtyMode("pipe"), "off");
 	});
 });
+
+describe("nested runs, external agent CLIs, expanded long runners, and headless verbosity", () => {
+	test("wrapCommand scrubs inherited BUSYBOX_RUN_DIR and scrubRunEnv removes it cleanly", async () => {
+		const { scrubRunEnv } = await import("../src/wrap.ts");
+		const out = wrapCommand("echo ok", BASE) ?? "";
+		assert.ok(out.startsWith("unset BUSYBOX_RUN_DIR; "), out);
+		assert.equal(isWrapped(out), true, "isWrapped recognises the unset prefix");
+		const env = { PATH: "/usr/bin", BUSYBOX_RUN_DIR: "/tmp/busybox-run/R1" };
+		const clean = scrubRunEnv(env);
+		assert.equal(clean.BUSYBOX_RUN_DIR, undefined);
+		assert.equal(clean.PATH, "/usr/bin");
+		assert.equal(env.BUSYBOX_RUN_DIR, "/tmp/busybox-run/R1", "input env is not mutated");
+	});
+
+	test("nested agent CLIs and real-world build runners are classified accurately", async () => {
+		const { isExternalWorkCommand, longCommandSeconds } = await import("../src/wrap.ts");
+		for (const command of [
+			"pi-run task 'fix bug'",
+			"pi-run fan tasks.json",
+			"pi-run scout src/",
+			"pi --mode json -- 'hello'",
+			"pi -p 'summarise'",
+			"claude -p 'check this'",
+			"agy --print 'run checks'",
+		]) {
+			assert.equal(isExternalWorkCommand(command), true, `${command} should be external work`);
+			assert.equal(longCommandSeconds(command), 600, `${command} should get 600s baseline`);
+		}
+		for (const command of [
+			"dotnet publish -c Release",
+			"dotnet restore",
+			"./build.sh",
+			"./build-all.sh",
+			"uv sync",
+			"uv run pytest",
+		]) {
+			assert.equal(longCommandSeconds(command), 600, `${command} should be a long runner`);
+		}
+	});
+
+	test("readHeadlessVerbosity respects explicit overrides and defaults to brief with timeline-brief", async () => {
+		const { readHeadlessVerbosity } = await import("../src/wrap.ts");
+		assert.equal(readHeadlessVerbosity({}, true), "brief");
+		assert.equal(readHeadlessVerbosity({}, false), undefined);
+		assert.equal(readHeadlessVerbosity({ PI_MANAGED_TOOLS_HEADLESS_VERBOSITY: "quiet" }, true), "quiet");
+		assert.equal(readHeadlessVerbosity({ PI_MANAGED_TOOLS_HEADLESS_VERBOSITY: "off" }, true), undefined);
+		// Explicit session/user verbosity always wins over headless defaults.
+		assert.equal(readHeadlessVerbosity({ PI_MANAGED_TOOLS_VERBOSITY: "normal" }, true), undefined);
+	});
+});

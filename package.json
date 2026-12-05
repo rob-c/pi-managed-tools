@@ -1,6 +1,6 @@
 {
 	"name": "@rob-c/pi-managed-tools",
-	"version": "0.26.0",
+	"version": "0.27.0",
 	"description": "Keeps pi's managed binaries, and a few PATH-only extras, at the latest upstream release",
 	"keywords": [
 		"pi-package",

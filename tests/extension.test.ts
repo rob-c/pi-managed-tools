@@ -924,7 +924,7 @@ describe("the timeline wrapper on every bash call", () => {
 		// A known long runner gets the ten-minute baseline; the takeover rule is asserted on a
 		// plain command below.
 		const command = wrapOne(agentDir, "ls -la");
-		assert.ok(command.startsWith(`'${binDir}/busybox' run --timestamps`), command);
+		assert.ok(command.startsWith(`unset BUSYBOX_RUN_DIR; '${binDir}/busybox' run --timestamps`), command);
 		// The child keeps pi's shell, so [[ ]] and arrays still work.
 		// The command shares its first line with the trap that reports how the shell ended.
 		assert.match(command, /-- '\/bin\/bash' -c 'trap .* EXIT; ls -la'$/);
@@ -1098,5 +1098,150 @@ describe("the bash renderer hides the timeline from the human", () => {
 		);
 		const got = result as { text: string };
 		assert.equal(got.text, "tail line\n(full output: /tmp/full.txt)");
+	});
+});
+
+describe("headless mode, toggles, doctor, hook telemetry, and structured details", () => {
+	const onlyOnPosix: { skip?: string } =
+		process.platform === "win32" ? { skip: "the wrapper shells out through bash" } : {};
+
+	test("headless sessions emit a compact environment section and honor toggle/doctor actions", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-headless");
+		mkdirSync(join(agentDir, "bin"), { recursive: true });
+		writeFileSync(join(agentDir, "bin", "busybox"), "#!/bin/sh\nexit 0\n");
+		answerProbe(join(agentDir, "bin"));
+
+		const { result } = runScenario(
+			`
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const interactivePrompt = { systemPromptOptions: { promptGuidelines: [], sections: {} } };
+			handlers.before_agent_start[0](interactivePrompt);
+			const interactiveEnv = interactivePrompt.systemPromptOptions.sections.managed_tools_environment;
+
+			const headlessCtx = { ...ctx, hasUI: false };
+			await handlers.session_start[0]({ reason: "startup" }, headlessCtx);
+			const headlessPrompt = { systemPromptOptions: { promptGuidelines: [], sections: {} } };
+			handlers.before_agent_start[0](headlessPrompt);
+			const headlessEnv = headlessPrompt.systemPromptOptions.sections.managed_tools_environment;
+
+			const offRes = await tools.managed_tools.execute("t1", { action: "off" }, undefined, undefined, ctx);
+			const afterOff = await tools.bash.execute("c1", { command: "echo hi" }, undefined, undefined, ctx);
+			const guardOff = handlers.tool_call[0]({ toolName: "bash", toolCallId: "c2", input: { command: "cmd 2>&1" } }, ctx);
+			const onRes = await tools.managed_tools.execute("t2", { action: "on" }, undefined, undefined, ctx);
+			const guardOn = handlers.tool_call[0]({ toolName: "bash", toolCallId: "c3", input: { command: "cmd 2>&1" } }, ctx);
+			const docRes = await tools.managed_tools.execute("t3", { action: "doctor" }, undefined, undefined, ctx);
+
+			out({
+				interactiveLen: interactiveEnv.length,
+				headlessLen: headlessEnv.length,
+				headlessEnv,
+				offText: offRes.content[0].text,
+				afterOff: afterOff.content[0].text,
+				guardOffBlocked: Boolean(guardOff?.block),
+				onText: onRes.content[0].text,
+				guardOnBlocked: Boolean(guardOn?.block),
+				docText: docRes.content[0].text,
+			});
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_OFFLINE: "1" } },
+		);
+
+		const got = result as {
+			interactiveLen: number;
+			headlessLen: number;
+			headlessEnv: string;
+			offText: string;
+			afterOff: string;
+			guardOffBlocked: boolean;
+			onText: string;
+			guardOnBlocked: boolean;
+			docText: string;
+		};
+		assert.ok(got.headlessLen < got.interactiveLen * 0.7, `headless (${got.headlessLen}) should be much shorter than interactive (${got.interactiveLen})`);
+		assert.match(got.headlessEnv, /busybox run --timestamps/);
+		assert.match(got.offText, /OFF/);
+		assert.equal(got.afterOff, "ran: echo hi", "wrapping stops immediately on /managed-tools off");
+		assert.equal(got.guardOffBlocked, false, "guard pauses immediately on /managed-tools off");
+		assert.match(got.onText, /ON/);
+		assert.equal(got.guardOnBlocked, true, "guard resumes on /managed-tools on");
+		assert.match(got.docText, /pi-managed-tools doctor/);
+		assert.match(got.docText, /PATH precedence:/);
+		assert.match(got.docText, /recent hook errors:/);
+	});
+
+	test("tool_result marks wrapperBroken in details and emits a one-time brief tip on 40KB+ truncation", onlyOnPosix, () => {
+		const agentDir = join(temp, "agent-details");
+		mkdirSync(join(agentDir, "bin"), { recursive: true });
+		writeFileSync(join(agentDir, "bin", "busybox"), "#!/bin/sh\nexit 0\n");
+		answerProbe(join(agentDir, "bin"));
+
+		const { result } = runScenario(
+			`
+			await handlers.session_start[0]({ reason: "startup" }, ctx);
+			const brokenRes = await handlers.tool_result[0]({
+				toolName: "bash",
+				input: { command: "'/x/busybox' run --timestamps -- /bin/bash -c 'ls'" },
+				content: [{ type: "text", text: "Killed: 9" }],
+				details: {},
+				isError: true,
+			}, ctx);
+
+			const bigBody = "run=R42 exit_code=0 timed_out=false cancelled=false duration_ms=50\\ntimeline_lines=500 shown=200 truncated=true\\n--- timeline ---\\n" + ("[0.010000000 out] " + "x".repeat(200) + "\\n").repeat(210);
+			const trunc1 = await handlers.tool_result[0]({
+				toolName: "bash",
+				input: { command: "seq 1 500" },
+				content: [{ type: "text", text: bigBody }],
+				details: {},
+				isError: false,
+			}, ctx);
+			const trunc2 = await handlers.tool_result[0]({
+				toolName: "bash",
+				input: { command: "seq 1 500" },
+				content: [{ type: "text", text: bigBody }],
+				details: {},
+				isError: false,
+			}, ctx);
+
+			out({
+				wrapperBroken: brokenRes?.details?.wrapperBroken,
+				trunc1Text: trunc1?.content?.map((c) => c.text).join("\\n") ?? "",
+				trunc2Text: trunc2?.content?.map((c) => c.text).join("\\n") ?? "",
+			});
+		`,
+			{ agentDir, env: { PATH: "/usr/bin:/bin", PI_OFFLINE: "1" } },
+		);
+
+		const got = result as { wrapperBroken?: boolean; trunc1Text: string; trunc2Text: string };
+		assert.equal(got.wrapperBroken, true);
+		assert.match(got.trunc1Text, /brief -s -t 15/);
+		assert.doesNotMatch(got.trunc2Text, /brief -s -t 15/, "brief tip fires at most once per session");
+	});
+
+	test("hook-errors.jsonl persists entries with rotation and toggle files round-trip", async () => {
+		const { appendHookError, readRecentHookErrors, HOOK_ERRORS_MAX_BYTES, readToggleFile, writeToggleFile } = await import("../src/extension.ts");
+		const dir = join(temp, "telemetry-test");
+		mkdirSync(dir, { recursive: true });
+		appendHookError(dir, { at: "2026-12-05T00:00:00Z", hook: "tool_call", error: "boom 1" });
+		appendHookError(dir, { at: "2026-12-05T00:01:00Z", hook: "tool_result", error: "boom 2" });
+		const recent = readRecentHookErrors(dir, 5);
+		assert.equal(recent.length, 2);
+		assert.equal(recent[1]?.error, "boom 2");
+		// Fill past 128 KB and verify rotation keeps the file bounded and readable.
+		const big = "x".repeat(4000);
+		for (let i = 0; i < 40; i++) {
+			appendHookError(dir, { at: `2026-12-05T00:${String(i).padStart(2, "0")}:00Z`, hook: "tool_call", error: `${i}:${big}` });
+		}
+		const after = readRecentHookErrors(dir, 3);
+		assert.equal(after.length, 3);
+		assert.ok(after[2]?.error.startsWith("39:"));
+		const { statSync } = await import("node:fs");
+		assert.ok(statSync(join(dir, ".hook-errors.jsonl")).size <= HOOK_ERRORS_MAX_BYTES + 8192);
+
+		const togglePath = join(dir, ".pi", "managed-tools.json");
+		assert.equal(readToggleFile(togglePath), undefined);
+		writeToggleFile(togglePath, false);
+		assert.equal(readToggleFile(togglePath), false);
+		writeToggleFile(togglePath, true);
+		assert.equal(readToggleFile(togglePath), true);
 	});
 });

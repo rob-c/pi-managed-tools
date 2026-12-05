@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { blockReason, guardEnabled, guardVerdict, toolCommandReason, toolCommandVerdict, waitReason, waitVerdict } from "./guard.ts";
 import { liveEnabled, liveHandshake, startLiveFeed } from "./live.ts";
-import { DEFAULT_TIMEOUT_SECONDS, idleSecondsFor, readIdleTimeout } from "./wrap.ts";
+import { DEFAULT_TIMEOUT_SECONDS, idleSecondsFor, isExternalWorkCommand, readIdleTimeout } from "./wrap.ts";
 import { Type } from "typebox";
 import {
 	contentVersion,
@@ -162,7 +162,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			const payload = result.json;
 			return {
 				content: [{ type: "text", text: failure ?? (payload ? formatPeek(payload) : "peek printed no result") }],
-				details: { peek: payload ?? undefined, exit: result.status },
+				details: { paths: [params.path], peek: payload ?? undefined, exit: result.status },
 				isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
 			};
 		},
@@ -230,7 +230,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 									"\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.",
 							},
 						],
-						details: { currentVersion: current.version },
+						details: { paths: [params.path], changed: false, currentVersion: current.version },
 						isError: true,
 					};
 				}
@@ -273,7 +273,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 												"\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.",
 										},
 									],
-									details: { currentVersion: current.version },
+									details: { paths: [params.path], changed: false, currentVersion: current.version },
 									isError: true,
 								};
 							}
@@ -303,7 +303,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 											text: `${rendered}${suffix}\nNo files changed: the edits were checked together before any was written.`,
 										},
 									],
-									details: { replace: check.json ?? undefined, exit: check.status, preflight: true },
+									details: { paths: [params.path], changed: false, replace: check.json ?? undefined, exit: check.status, preflight: true },
 									isError: true,
 								};
 							}
@@ -320,14 +320,16 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				});
 				const failure = describeAppletFailure(result);
 				const payload = result.json;
+				const isError = failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined;
+				const changed = !isError && params.dry_run !== true && payload?.changed !== false;
 				return {
 					content: [{ type: "text", text: (() => {
 						const shown = failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true, atomic: atomicTx }) : "replace printed no result");
 						// Newer builds embed `candidate_lines` in JSON, already rendered by formatReplace().
 						return shown.includes("The candidates, so you can widen") ? shown : shown + ambiguousContexts(shown, params.path);
 					})() }],
-					details: { replace: payload ?? undefined, exit: result.status, ...(atomicTx ? { atomic: true } : {}) },
-					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
+					details: { paths: [params.path], changed, replace: payload ?? undefined, exit: result.status, ...(atomicTx ? { atomic: true } : {}) },
+					isError,
 				};
 			} finally {
 				request?.cleanup();
@@ -402,7 +404,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 									"\nThe file was not modified. Re-read it with busybox_peek to get the current version.",
 							},
 						],
-						details: { currentVersion: current.version },
+						details: { paths: [params.path], changed: false, currentVersion: current.version },
 						isError: true,
 					};
 				}
@@ -426,10 +428,12 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			});
 			const failure = describeAppletFailure(result);
 			const payload = result.json;
+			const isError = failure !== undefined || (result.status ?? 0) !== 0 || payload?.status !== "ok" || payload?.error !== undefined;
+			const changed = !isError && params.dry_run !== true;
 			return {
 				content: [{ type: "text", text: failure ?? (payload ? formatWritefile(payload) : "writefile printed no result") }],
-				details: { writefile: payload ?? undefined, exit: result.status },
-				isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.status !== "ok" || payload?.error !== undefined,
+				details: { paths: [params.path], changed, writefile: payload ?? undefined, exit: result.status },
+				isError,
 			};
 		},
 	});
@@ -526,7 +530,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				const payload = result.json;
 				return {
 					content: [{ type: "text", text: failure ?? (payload ? formatLog(payload) : "log printed no result") }],
-					details: { log: payload ?? undefined, exit: result.status },
+					details: { paths: [], log: payload ?? undefined, exit: result.status },
 					isError: failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined,
 				};
 			}
@@ -566,7 +570,12 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			// The same silence watchdog as bash calls: `idle=true` is a hang signature.
 			// Only where it cannot kill a command that is working: see `idleSecondsFor`.
 			const caps = await getCaps();
-			const idle = idleSecondsFor({ idleSeconds: readIdleTimeout(), askedSeconds: params.timeout_s !== undefined && params.timeout_s > 0 ? budget : undefined, isCpuAware: caps.idleCpu });
+			const idle = idleSecondsFor({
+				idleSeconds: readIdleTimeout(),
+				askedSeconds: params.timeout_s !== undefined && params.timeout_s > 0 ? budget : undefined,
+				isCpuAware: caps.idleCpu,
+				isExternalWork: params.shell !== undefined && isExternalWorkCommand(params.shell),
+			});
 			// `run` prints its JSON at exit and nothing before: the person watching gets the
 			// command’s output as it arrives from the capture instead (live.ts). Newer builds
 			// support `--ready-file`, so no shell prelude or `sh -c` wrapper is needed at all.
@@ -613,9 +622,12 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				// An idle kill stopped the command. Reaching this clause already means the
 				// timeout and cancellation clauses were false: no exit code is the tell.
 				payload?.exit_code === -1;
+			const touchedPaths = Array.isArray(payload?.effects)
+				? payload.effects.map((entry) => entry.path).filter((path): path is string => typeof path === "string")
+				: [];
 			return {
 				content: [{ type: "text", text: failure ?? (payload ? formatRun(payload, { idleSeconds: idle, cwd: params.cwd }) : "run printed no result") }],
-				details: { run: payload ?? undefined, exit: result.status, salvaged: result.json === undefined && payload !== undefined },
+				details: { paths: touchedPaths, run: payload ?? undefined, exit: result.status, salvaged: result.json === undefined && payload !== undefined },
 				isError: wrapperFailed,
 			};
 		},

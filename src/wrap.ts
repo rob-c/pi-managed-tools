@@ -236,6 +236,7 @@ export function readStdinTimeout(env: NodeJS.ProcessEnv = process.env): number {
 export const SETTINGS_KEYS: Readonly<Record<string, string>> = {
 	wrap: "PI_MANAGED_TOOLS_WRAP",
 	verbosity: "PI_MANAGED_TOOLS_VERBOSITY",
+	headlessVerbosity: "PI_MANAGED_TOOLS_HEADLESS_VERBOSITY",
 	pty: "PI_MANAGED_TOOLS_PTY",
 	timeout: "PI_MANAGED_TOOLS_TIMEOUT",
 	idle: "PI_MANAGED_TOOLS_IDLE",
@@ -295,6 +296,25 @@ export function readSwitch(raw: string | undefined, fallback: boolean): boolean 
 	if (value === "1" || value === "on" || value === "true" || value === "yes") return true;
 	if (value === "0" || value === "off" || value === "false" || value === "no") return false;
 	return fallback;
+}
+
+/**
+ * Effective verbosity for a headless (`!ctx.hasUI`) session when the caller did not set
+ * an explicit `PI_MANAGED_TOOLS_VERBOSITY` or session override.
+ *
+ * `PI_MANAGED_TOOLS_HEADLESS_VERBOSITY` overrides it (`quiet`, `normal`, `verbose`, `brief`,
+ * or `off`/`none` to keep the normal default). Unset defaults to `brief` when the binary
+ * supports `timeline-brief`, otherwise `normal`.
+ */
+export function readHeadlessVerbosity(
+	env: NodeJS.ProcessEnv = process.env,
+	hasTimelineBrief = false,
+): Verbosity | undefined {
+	if ((env.PI_MANAGED_TOOLS_VERBOSITY ?? "").trim() !== "") return undefined;
+	const raw = (env.PI_MANAGED_TOOLS_HEADLESS_VERBOSITY ?? "").trim().toLowerCase();
+	if (raw === "off" || raw === "none" || raw === "0" || raw === "false") return undefined;
+	if ((VERBOSITIES as readonly string[]).includes(raw)) return raw as Verbosity;
+	return hasTimelineBrief ? "brief" : undefined;
 }
 
 /** `PI_MANAGED_TOOLS_WRAP=off` (or 0/false/no) turns the wrapper off entirely. */
@@ -413,11 +433,19 @@ const RUNNER_APPLETS: readonly string[] = ["sh", "ash", "hush", "env", "timeout"
  * A direct call to a runner applet is not that: it is wrapped like any other command.
  */
 export function isWrapped(command: string): boolean {
-	const match = /^(?:busybox|'[^']*\/busybox'|[^'\s]*\/busybox)\s+(\S+)/.exec(command.trimStart());
+	const cleaned = command.trimStart().replace(/^unset\s+BUSYBOX_RUN_DIR\s*;\s*/, "");
+	const match = /^(?:busybox|'[^']*\/busybox'|[^'\s]*\/busybox)\s+(\S+)/.exec(cleaned);
 	if (match === null || RUNNER_APPLETS.includes(match[1] as string)) return false;
 	// One applet call only: `busybox waitfor … && npm test` is the model's own script.
-	const bare = command.replace(/'\\''/g, "").replace(/'[^']*'/g, "''").replace(/"(?:[^"\\]|\\[\s\S])*"/g, '""').trim();
+	const bare = cleaned.replace(/'\\''/g, "").replace(/'[^']*'/g, "''").replace(/"(?:[^"\\]|\\[\s\S])*"/g, '""').trim();
 	return !/[;&|\n]/.test(bare);
+}
+
+/** Return a shallow copy of `env` with inherited `BUSYBOX_RUN_DIR` removed for nested runs. */
+export function scrubRunEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const copy: NodeJS.ProcessEnv = { ...env };
+	delete copy.BUSYBOX_RUN_DIR;
+	return copy;
 }
 
 /** What a command ends with to come back unwrapped. Spelled like the guard's `# pitime-safe`. */
@@ -590,7 +618,9 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 	const prelude = options.reportShell && !options.passthrough ? reportTrap(options.shell) : "";
 	const live = options.livePrelude && !options.passthrough ? options.livePrelude : "";
 	parts.push("--", shellQuote(options.shell), "-c", shellQuote(live + prelude + command));
-	return parts.join(" ");
+	// Clear any inherited BUSYBOX_RUN_DIR from an outer wrapped shell before launching
+	// `busybox run` (which exports its own fresh BUSYBOX_RUN_DIR for the inner child).
+	return `${options.noEnv ? "" : "unset BUSYBOX_RUN_DIR; "}${parts.join(" ")}`;
 }
 
 /** The file, in the run's own folder, where the guest leaves its last pipeline's statuses. */
@@ -754,9 +784,9 @@ export function idleSecondsFor(options: {
 }
 
 const EXTERNAL_WORK =
-	/(?:^|[\s;&|("'])(?:docker\s+(?:compose\s+)?(?:build|pull|push)|podman\s+(?:build|pull|push)|gh\s+run\s+watch)(?:[\s;&|)]|$)/;
+	/(?:^|[\s;&|("'])(?:docker\s+(?:compose\s+)?(?:build|pull|push)|podman\s+(?:build|pull|push)|gh\s+run\s+watch|pi-run\s+(?:task|fan|repair|follow|check|scout)\b|(?:pi|claude|agy)\s+(?:-p|--print|--mode\s+json)\b)(?:[\s;&|)]|$)/;
 
-/** True when a command delegates work outside the local process group (Docker daemon, CI watch). */
+/** True when a command delegates work outside the local process group (Docker daemon, CI watch, nested agent CLIs). */
 export function isExternalWorkCommand(command: string): boolean {
 	return EXTERNAL_WORK.test(command);
 }
@@ -772,7 +802,7 @@ export function isExternalWorkCommand(command: string): boolean {
 export const LONG_COMMAND_SECONDS = 600;
 
 const LONG_RUNNER =
-	/(?:^|[\s;&|=(\"'])(?:pytest|py\.test|tox|nox|cargo\s+(?:test|build|check|bench)|go\s+(?:test|build|vet)|npm\s+(?:test|run\s+build|ci)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|node\s+--test|docker\s+(?:compose\s+)?build|podman\s+build|jest|vitest|mocha|rspec|rake|ctest|cmake|make|bazel|gradle|mvn|dotnet\s+(?:test|build)|sphinx-build|mkdocs\s+build|mypy|ruff\s+check|tsc\b)(?:[\s;&|)]|$)/;
+	/(?:^|[\s;&|=(\"'])(?:pytest|py\.test|tox|nox|cargo\s+(?:test|build|check|bench)|go\s+(?:test|build|vet)|npm\s+(?:test|run\s+build|ci)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|node\s+--test|docker\s+(?:compose\s+)?build|podman\s+build|jest|vitest|mocha|rspec|rake|ctest|cmake|make|bazel|gradle|mvn|dotnet\s+(?:test|build|publish|restore)|(?:\.\/)?build(?:-all)?\.sh|uv\s+(?:sync|run)|pi-run\s+(?:task|fan|repair|follow|check|scout)\b|(?:pi|claude|agy)\s+(?:-p|--print|--mode\s+json)\b|sphinx-build|mkdocs\s+build|mypy|ruff\s+check|tsc\b)(?:[\s;&|)]|$)/;
 
 /** The longer baseline for a command that names a test/build runner, else undefined. */
 export function longCommandSeconds(command: string): number | undefined {

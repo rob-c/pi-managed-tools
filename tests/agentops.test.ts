@@ -33,6 +33,7 @@ import {
 	runArgs,
 	salvageRunPayload,
 	sweepRunArtifacts,
+	sweepStaleTempDirs,
 	writeRequestFile,
 	type PeekPayload,
 	type ReplacePayload,
@@ -590,6 +591,28 @@ describe("run artifact housekeeping", () => {
 
 	test("a missing root is not an error", () => {
 		assert.deepEqual(sweepRunArtifacts({ root: join(workDir, "nope"), keep: 5 }), { scanned: 0, removed: 0 });
+	});
+
+	test("sweepStaleTempDirs prunes old pi-job-* and pi-time-live-* dirs while preserving recent and unrelated ones", () => {
+		const root = join(workDir, "stale-tmp");
+		mkdirSync(root, { recursive: true });
+		const now = Date.now();
+		const old = new Date(now - 30 * 3_600_000);
+		const fresh = new Date(now - 2 * 3_600_000);
+		for (const name of ["pi-job-old1", "pi-time-live-old2", "unrelated-old"]) {
+			const p = join(root, name);
+			mkdirSync(p, { recursive: true });
+			utimesSync(p, old, old);
+		}
+		for (const name of ["pi-job-fresh", "pi-time-live-fresh"]) {
+			const p = join(root, name);
+			mkdirSync(p, { recursive: true });
+			utimesSync(p, fresh, fresh);
+		}
+		symlinkSync(join(root, "unrelated-old"), join(root, "pi-job-symlink"));
+		const swept = sweepStaleTempDirs({ root, minAgeMs: 24 * 3_600_000, now });
+		assert.equal(swept.removed, 2);
+		assert.deepEqual(readdirSync(root).sort(), ["pi-job-fresh", "pi-job-symlink", "pi-time-live-fresh", "unrelated-old"]);
 	});
 });
 

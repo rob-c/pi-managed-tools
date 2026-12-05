@@ -28,7 +28,7 @@
  * installed for `bash` only, and are reported that way rather than implied to
  * be part of pi's own tool surface.
  */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,9 +43,8 @@ import {
 	isToolCallEventType,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type LogPayload, type PeekPayload, formatLog, formatPeek, formatReplace, formatRun, runApplet, runAppletJson } from "./agentops.ts";
+import { type LogPayload, type PeekPayload, formatLog, formatPeek, formatReplace, formatRun, runApplet, runAppletJson, sweepRunArtifacts, sweepStaleTempDirs } from "./agentops.ts";
 import { busyboxAvailable, busyboxBinaryPath, registerAgentTools } from "./agenttools.ts";
-import { sweepRunArtifacts } from "./agentops.ts";
 import { registerTimelineBash } from "./bashtool.ts";
 import { type BuildProbe, DEFAULT_STAMP, exampleStamp, probeBuild } from "./build.ts";
 import { ageOutMessages, type ContextMessage, swapUserBash, type UserView } from "./context.ts";
@@ -108,6 +107,7 @@ import {
 	idleSecondsFor,
 	STDBUF_LIBS,
 	wantsRaw,
+	readHeadlessVerbosity,
 	readStdinTimeout,
 	readUserStdinEnabled,
 	readUserWrapEnabled,
@@ -131,7 +131,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.26.0 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.27.0 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**
@@ -241,6 +241,122 @@ let wrappedCommands = 0;
 let verbosityOverride: Verbosity | undefined;
 /** Session override for the terminal mode, from `/managed-tools pty`. */
 let ptyOverride: PtyMode | undefined;
+/** Session override for wrapping and guards, from `/managed-tools off|on|toggle`. */
+let enabledOverride: boolean | undefined;
+/** True when pi runs without an interactive UI (`--mode json`, `-p`, headless subagents). */
+let isHeadless = false;
+/** Working directory of the active session, used for per-repo toggle lookups. */
+let sessionCwd: string | undefined;
+/** Timestamp of the last opportunistic stale-temp-dir sweep (throttled to once per 24 h). */
+let lastTempSweepAt = 0;
+
+export const HOOK_ERRORS_FILE = ".hook-errors.jsonl";
+export const HOOK_ERRORS_MAX_BYTES = 128 * 1024;
+export const TOGGLE_FILE = ".pi-managed-tools-toggle.json";
+export const REPO_TOGGLE_REL = join(".pi", "managed-tools.json");
+
+export interface HookErrorEntry {
+	at: string;
+	hook: string;
+	error: string;
+}
+
+/** Persist a caught hook exception to `<binDir>/.hook-errors.jsonl` with 128 KB rotation. */
+export function appendHookError(binDir: string, entry: HookErrorEntry): void {
+	try {
+		mkdirSync(binDir, { recursive: true });
+		const logPath = join(binDir, HOOK_ERRORS_FILE);
+		const line = `${JSON.stringify(entry)}\n`;
+		if (existsSync(logPath) && statSync(logPath).size >= HOOK_ERRORS_MAX_BYTES) {
+			const existing = readFileSync(logPath, "utf8");
+			const half = existing.slice(Math.floor(existing.length / 2));
+			const nl = half.indexOf("\n");
+			writeFileSync(logPath, (nl >= 0 ? half.slice(nl + 1) : "") + line, "utf8");
+		} else {
+			appendFileSync(logPath, line, "utf8");
+		}
+	} catch {
+		// Telemetry must never break a live session.
+	}
+}
+
+/** Read the last `limit` persisted hook errors, newest last. */
+export function readRecentHookErrors(binDir: string, limit = 10): HookErrorEntry[] {
+	try {
+		const logPath = join(binDir, HOOK_ERRORS_FILE);
+		if (!existsSync(logPath)) return [];
+		const lines = readFileSync(logPath, "utf8").split("\n").filter(Boolean);
+		const entries: HookErrorEntry[] = [];
+		for (const line of lines.slice(-limit)) {
+			try {
+				const parsed = JSON.parse(line) as Partial<HookErrorEntry>;
+				if (typeof parsed.hook === "string" && typeof parsed.error === "string") {
+					entries.push({ at: String(parsed.at ?? ""), hook: parsed.hook, error: parsed.error });
+				}
+			} catch {
+				// Skip malformed lines.
+			}
+		}
+		return entries;
+	} catch {
+		return [];
+	}
+}
+
+/** Read `{ enabled: boolean }` from a global or per-repo toggle file, or undefined when absent. */
+export function readToggleFile(filePath: string): boolean | undefined {
+	try {
+		if (!existsSync(filePath)) return undefined;
+		const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { enabled?: unknown };
+		return typeof parsed.enabled === "boolean" ? parsed.enabled : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Write `{ enabled: boolean }` to a global or per-repo toggle file, creating parent dirs. */
+export function writeToggleFile(filePath: string, enabled: boolean): void {
+	mkdirSync(dirname(filePath), { recursive: true });
+	writeFileSync(filePath, `${JSON.stringify({ enabled }, null, 2)}\n`, "utf8");
+}
+
+function configuredToggle(cwd?: string): boolean | undefined {
+	if (cwd) {
+		const repo = readToggleFile(join(cwd, REPO_TOGGLE_REL));
+		if (repo !== undefined) return repo;
+	}
+	return readToggleFile(join(BIN_DIR, TOGGLE_FILE));
+}
+
+function effectiveWrapSettings() {
+	const headlessVerbosity = isHeadless ? readHeadlessVerbosity(process.env, build?.timelineBrief === true) : undefined;
+	const wrap = readWrapSettings(process.env, verbosityOverride ?? headlessVerbosity);
+	if (ptyOverride) wrap.pty = ptyOverride;
+	if (enabledOverride !== undefined) {
+		wrap.enabled = enabledOverride;
+	} else if ((process.env.PI_MANAGED_TOOLS_WRAP ?? "").trim() === "") {
+		const saved = configuredToggle(sessionCwd);
+		if (saved !== undefined) wrap.enabled = saved;
+	}
+	return wrap;
+}
+
+function effectiveGuardEnabled(): boolean {
+	if (enabledOverride === false) return false;
+	if ((process.env.PI_MANAGED_TOOLS_GUARD ?? "").trim() === "") {
+		const saved = configuredToggle(sessionCwd);
+		if (saved === false) return false;
+	}
+	return guardEnabled();
+}
+
+function hasMissingManagedBinary(binDir: string): boolean {
+	const ext = process.platform === "win32" ? ".exe" : "";
+	for (const id of MANAGED_TOOL_IDS) {
+		if (!existsSync(join(binDir, MANAGED_TOOLS[id].binaryName + ext))) return true;
+	}
+	return false;
+}
 /**
  * What the installed binary said about itself when it was run at session start; undefined
  * until then (and in tests that never start a session), in which case the wrapper acts as
@@ -381,8 +497,7 @@ function streamOptions(wrap: ReturnType<typeof readWrapSettings>): {
 }
 
 function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?: string, readyFile?: string): string | undefined {
-	const wrap = readWrapSettings(process.env, verbosityOverride);
-	if (ptyOverride) wrap.pty = ptyOverride;
+	const wrap = effectiveWrapSettings();
 	if (!wrap.enabled) return undefined;
 	if (wrapperTripped) return undefined;
 	if (!busyboxAvailable(BIN_DIR)) return undefined;
@@ -562,8 +677,7 @@ function appletLine(): string {
 
 /** One line for status output: how bash commands are being wrapped right now. */
 function wrapLine(): string {
-	const wrap = readWrapSettings(process.env, verbosityOverride);
-	if (ptyOverride) wrap.pty = ptyOverride;
+	const wrap = effectiveWrapSettings();
 	if (!wrap.enabled) return "bash wrapper: off";
 	if (wrapperTripped) return "bash wrapper: OFF for this session — it failed twice in a row (see the note on that result); /managed-tools reinstall fixes a damaged busybox";
 	if (!busyboxAvailable(BIN_DIR)) return "bash wrapper: on, but busybox is not installed";
@@ -626,11 +740,21 @@ function environmentSection(): string {
 	const versions = ENV_HIGHLIGHTS.filter((id) => installed[id])
 		.map((id) => `${MANAGED_TOOLS[id].binaryName} ${String(installed[id]).replace(/-.*$/, "")}`)
 		.join(", ");
-	const wrap = readWrapSettings(process.env, verbosityOverride);
-	if (ptyOverride) wrap.pty = ptyOverride;
+	const wrap = effectiveWrapSettings();
 	// Every claim below is checked against the binary at session start: the example line
 	// is this build's own shape, and the terminal is only described if one was granted.
 	const shape = build?.stamp ?? DEFAULT_STAMP;
+	if (isHeadless) {
+		// Compact headless section (~40% fewer tokens): omits TUI/!-command prose that never
+		// applies under `--mode json` / `-p` subagents.
+		const tl =
+			wrap.enabled && busyboxAvailable(BIN_DIR) && build?.ok !== false
+				? ` Bash calls run in \`busybox run --timestamps\` (${describeVerbosity(wrap.verbosity, build?.timelineBrief === true)}): lines carry "${exampleStamp(shape, "out")}"/"${exampleStamp(shape, "err", true)}" offsets; inner pipes/redirects see raw bytes; \`truncated=true\` keeps head+tail and names the \`busybox log\` range.`
+				: "";
+		const applets = appletNames.length > 0 ? ` ${APPLET_DIR} exposes ${appletNames.length} busybox applets by bare name; \`busybox lua\` embeds Lua 5.4 with \`bb.*\` helpers.` : "";
+		cachedEnvSection = `PATH starts with ${BIN_DIR}${versions ? ` (${versions})` : ""}.${applets}${tl} Invoke managed tools by bare name; run heredocs and python3/node scripts directly in bash.`;
+		return cachedEnvSection;
+	}
 	const hasPty = wrap.pty !== "off" && build?.pty !== false;
 	const terminal = !hasPty
 		? " The child's streams are plain pipes here (`isatty()` is false)."
@@ -794,7 +918,56 @@ export function guardHook<Args extends unknown[], Result>(
 }
 
 function noteHookFailure(hook: string, error: unknown): void {
-	if (hookFailures.length < 20) hookFailures.push({ hook, error: errorMessage(error) });
+	const message = errorMessage(error);
+	if (hookFailures.length < 20) hookFailures.push({ hook, error: message });
+	appendHookError(BIN_DIR, { at: new Date().toISOString(), hook, error: message });
+}
+
+function setToggle(mode: "on" | "off" | "toggle", scope: "session" | "repo" | "global", cwd?: string): string {
+	const current = effectiveWrapSettings().enabled;
+	const next = mode === "toggle" ? !current : mode === "on";
+	if (scope === "global") {
+		const target = join(BIN_DIR, TOGGLE_FILE);
+		writeToggleFile(target, next);
+		enabledOverride = next;
+		cachedEnvSection = undefined;
+		return `managed tools wrapping & guards: ${next ? "ON" : "OFF"} (saved globally in ${target})`;
+	}
+	if (scope === "repo") {
+		const target = join(cwd ?? sessionCwd ?? process.cwd(), REPO_TOGGLE_REL);
+		writeToggleFile(target, next);
+		enabledOverride = next;
+		cachedEnvSection = undefined;
+		return `managed tools wrapping & guards: ${next ? "ON" : "OFF"} (saved for repo in ${target})`;
+	}
+	enabledOverride = next;
+	cachedEnvSection = undefined;
+	return `managed tools wrapping & guards: ${next ? "ON" : "OFF"} (this session)`;
+}
+
+async function formatDoctorReport(report: Report): Promise<string> {
+	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const entries = (process.env[pathKey] ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
+	const binFirst = entries[0] === BIN_DIR;
+	const appletIdx = entries.indexOf(APPLET_DIR);
+	const damaged = report.tools.filter((tool) => tool.damaged);
+	const missing = report.tools.filter((tool) => !tool.path && tool.supported);
+	const persisted = readRecentHookErrors(BIN_DIR, 5);
+	const caps = await capsLine();
+	const lines = [
+		`pi-managed-tools doctor (${report.plat}/${report.architecture})`,
+		`binaries: ${report.tools.length - missing.length - damaged.length}/${report.tools.length} healthy, ${missing.length} missing, ${damaged.length} damaged`,
+		...(damaged.length > 0 ? [`  damaged: ${damaged.map((t) => `${t.name} (${t.damaged})`).join(", ")}`] : []),
+		...(missing.length > 0 ? [`  missing: ${missing.map((t) => t.name).join(", ")}`] : []),
+		`PATH precedence: bin dir first=${binFirst ? "yes" : `NO (PATH[0]=${entries[0] ?? "empty"})`}; applet dir index=${appletIdx >= 0 ? appletIdx : "not on PATH"}`,
+		appletLine(),
+		wrapLine(),
+		...(caps ? [caps] : ["busybox build: unavailable"]),
+		`mode: ${isHeadless ? "headless" : "interactive"}; guard=${effectiveGuardEnabled() ? "on" : "off"}`,
+		`recent hook errors: ${hookFailures.length} in-memory, ${persisted.length} persisted (${join(BIN_DIR, HOOK_ERRORS_FILE)})`,
+		...persisted.map((entry) => `  [${entry.at}] ${entry.hook}: ${entry.error}`),
+	];
+	return lines.join("\n");
 }
 
 export default function (pi: ExtensionAPI) {
@@ -811,6 +984,9 @@ export default function (pi: ExtensionAPI) {
 	 */
 	const refreshInBackground = (ctx: ExtensionContext) => {
 		if (!settings.enabled) return;
+		// Short-lived headless subagents (`pi --mode json --no-session` / `pi-run fan`) should
+		// not stampede GitHub or race on `.pi-managed-tools.json` unless a binary is missing.
+		if (!ctx.hasUI && !hasMissingManagedBinary(BIN_DIR)) return;
 		if (!shouldCheck(readState(BIN_DIR), settings.intervalHours, BIN_DIR)) return;
 
 		autoUpdate?.abort();
@@ -893,9 +1069,10 @@ export default function (pi: ExtensionAPI) {
 			const entries = (ctx.sessionManager as { getEntries?: () => Array<{ type: string; customType?: string; data?: unknown }> } | undefined)?.getEntries?.() ?? [];
 			for (const entry of entries) {
 				if (entry.type !== "custom" || entry.customType !== STATE_ENTRY) continue;
-				const data = (entry.data ?? {}) as { verbosity?: string; pty?: string };
+				const data = (entry.data ?? {}) as { verbosity?: string; pty?: string; enabled?: unknown };
 				verbosityOverride = (VERBOSITIES as readonly string[]).includes(data.verbosity ?? "") ? (data.verbosity as Verbosity) : undefined;
 				ptyOverride = (PTY_MODES as readonly string[]).includes(data.pty ?? "") ? (data.pty as PtyMode) : undefined;
+				enabledOverride = typeof data.enabled === "boolean" ? data.enabled : undefined;
 			}
 		} catch {
 			// A session that cannot be read starts from the environment, as before.
@@ -905,7 +1082,7 @@ export default function (pi: ExtensionAPI) {
 	/** Record the switches, so a resumed or reloaded session keeps them. Never in the model's context. */
 	const rememberSwitches = () => {
 		try {
-			pi.appendEntry?.(STATE_ENTRY, { verbosity: verbosityOverride, pty: ptyOverride });
+			pi.appendEntry?.(STATE_ENTRY, { verbosity: verbosityOverride, pty: ptyOverride, enabled: enabledOverride });
 		} catch {
 			// Not every host can append: the switch still holds for this process.
 		}
@@ -917,6 +1094,10 @@ export default function (pi: ExtensionAPI) {
 		resetLedger();
 		wrapperFailureStreak = 0;
 		wrapperTripped = false;
+		enabledOverride = undefined;
+		isHeadless = ctx?.hasUI === false;
+		sessionCwd = ctx?.cwd;
+		cachedEnvSection = undefined;
 		// Settings from pi's own settings file, under the environment: `managedTools` there
 		// holds the same knobs the PI_MANAGED_TOOLS_* variables do.
 		applySettings((pi as { getSettings?: () => unknown }).getSettings?.());
@@ -927,6 +1108,11 @@ export default function (pi: ExtensionAPI) {
 		integrateBusybox();
 		// Housekeeping: every wrapped call leaves a run directory in a root all sessions share.
 		sweepRuns();
+		const now = Date.now();
+		if (now - lastTempSweepAt >= 24 * 60 * 60 * 1000) {
+			lastTempSweepAt = now;
+			sweepStaleTempDirs({ now });
+		}
 		await probe(ctx).catch(() => {
 			build = undefined;
 		});
@@ -982,7 +1168,7 @@ export default function (pi: ExtensionAPI) {
 		// to rewrite. Only the tail is checked (last two lines, ~24 chars each): a merge
 		// deep inside a script the model authored is left alone, and the honest tail
 		// case can declare itself with `# pitime-safe`.
-		if (guardEnabled()) {
+		if (effectiveGuardEnabled()) {
 			// `guardVerdict` folds in the search-pipeline exemptions: a merge the model then
 			// pipes or redirects is looking at output, not reading it as a view.
 			// A pi tool's name typed as a program: `busybox_job action=start …` in bash is
@@ -1032,7 +1218,7 @@ export default function (pi: ExtensionAPI) {
 		"tool_result",
 		guardHook("tool_result", async (event, ctx) => {
 		if (!isBashToolResult(event)) return;
-		const wrap = readWrapSettings(process.env, verbosityOverride);
+		const wrap = effectiveWrapSettings();
 		const command = String((event as { input?: { command?: unknown } }).input?.command ?? "");
 		let text = event.content
 			.map((part) => (part.type === "text" ? part.text : ""))
@@ -1082,6 +1268,12 @@ export default function (pi: ExtensionAPI) {
 			const hint = truncationHint(text, { stderrTotal });
 			if (hint) extra.push(hint);
 		}
+		if ((header?.truncated || cutByPi) && text.length >= 40_000 && !seenNotes.has("truncation-brief")) {
+			seenNotes.add("truncation-brief");
+			extra.push(
+				'Tip: large outputs can be reduced with `brief -s -t 15` (collapses digit-varying repeats) or `managed_tools` with `{"action":"verbosity","verbosity":"brief"}`.',
+			);
+		}
 		// How it ended, when that was not the command's own exit, goes FIRST: a timeout
 		// used to open with `exit_code=-1`, then up to 48 KB of output, and only then say
 		// that nothing had failed.
@@ -1126,8 +1318,8 @@ export default function (pi: ExtensionAPI) {
 		}
 		// A `command not found` or known portability/cache error this package can answer in one line.
 		if (header) {
-			const hints = missingCommandNotes(text);
-			if (hints.length > 0 && /: command not found/.test(text)) noteLedger("missing-command");
+			const hints = missingCommandNotes(text, { exitCode: header.exitCode });
+			if (hints.length > 0 && header.exitCode !== 0 && /: command not found/.test(text)) noteLedger("missing-command");
 			extra.push(...hints);
 		}
 		// What the command hid from its own result — or, where the run reported it, what
@@ -1151,7 +1343,8 @@ export default function (pi: ExtensionAPI) {
 		// line: minimising there removes the prefix almost entirely instead of shortening it.
 		const minimal = header && compactStampsEnabled() ? minimalStamps(text) : { text, applied: false };
 		const body = minimal.applied ? minimal.text : header && compactStampsEnabled() ? compactStamps(text) : text;
-		if (before.length === 0 && extra.length === 0 && body === text && !header) return;
+		const wrapperBroken = broken !== undefined;
+		if (before.length === 0 && extra.length === 0 && body === text && !header && !wrapperBroken) return;
 		// What the header says, as data: a renderer or another extension need not parse text.
 		const piTime = header
 			? {
@@ -1173,12 +1366,20 @@ export default function (pi: ExtensionAPI) {
 			{ type: "text" as const, text: body },
 			...(extra.length > 0 ? [{ type: "text" as const, text: extra.join("\n") }] : []),
 		];
+		const extraDetails =
+			piTime || wrapperBroken
+				? {
+						...(event.details ?? {}),
+						...(piTime ? { piTime } : {}),
+						...(wrapperBroken ? { wrapperBroken: true } : {}),
+					}
+				: undefined;
 		// pi types a patch per tool; this one adds a field beside pi's own, hence the cast.
 		return {
 			content,
-			...(piTime ? { details: { ...(event.details ?? {}), piTime } } : {}),
+			...(extraDetails ? { details: extraDetails } : {}),
 			// Replacing `content` alone would drop pi's structured result; keep it, with ours beside it.
-			...(structured ? { structuredContent: { ...structured, ...(piTime ? { pi_time: piTime } : {}) } } : {}),
+			...(structured ? { structuredContent: { ...structured, ...(piTime ? { pi_time: piTime } : {}), ...(wrapperBroken ? { wrapper_broken: true } : {}) } } : {}),
 		} as never;
 		}),
 	);
@@ -1217,7 +1418,7 @@ export default function (pi: ExtensionAPI) {
 	 */
 	pi.on("user_bash", (event, ctx) => {
 		if (!readUserWrapEnabled()) return;
-		const wrap = readWrapSettings(process.env, verbosityOverride);
+		const wrap = effectiveWrapSettings();
 		if (!wrap.enabled || !busyboxAvailable(BIN_DIR)) return;
 		if (build && !build.ok) return;
 		const wrapUser = (command: string, live?: LiveTarget) =>
@@ -1290,7 +1491,9 @@ export default function (pi: ExtensionAPI) {
 			"'status' shows installed and latest versions, which binary pi uses, and any binary that is present but cannot run; " +
 			"'update' verifies and installs the latest release in place; " +
 			"'reinstall' forces a fresh download of one named tool, or of every damaged binary when no tool is given; " +
-			"'verbosity' sets how much of each bash command's timestamped output comes back for this session (quiet, normal, verbose, brief). " +
+			"'verbosity' sets how much of each bash command's timestamped output comes back for this session (quiet, normal, verbose, brief); " +
+			"'on'/'off'/'toggle' enables or pauses wrapping and guards (scope: session, repo, or global); " +
+			"'doctor' checks binary executability, busybox capabilities, PTY availability, PATH precedence, and recent hook errors. " +
 			"Downloads are checked against the sha256 GitHub records for each release asset.",
 		promptSnippet: `Check, update or repair pi's managed binaries (${TOOL_LIST})`,
 		promptGuidelines: [
@@ -1311,7 +1514,16 @@ export default function (pi: ExtensionAPI) {
 				Type.Literal("reinstall"),
 				Type.Literal("verbosity"),
 				Type.Literal("pty"),
+				Type.Literal("on"),
+				Type.Literal("off"),
+				Type.Literal("toggle"),
+				Type.Literal("doctor"),
 			]),
+			scope: Type.Optional(
+				Type.Union([Type.Literal("session"), Type.Literal("repo"), Type.Literal("global")], {
+					description: "For action 'on', 'off' or 'toggle': session (default), repo (.pi/managed-tools.json), or global.",
+				}),
+			),
 			pty: Type.Optional(
 				Type.String({
 					description:
@@ -1342,6 +1554,22 @@ export default function (pi: ExtensionAPI) {
 				signal,
 				userAgent: USER_AGENT,
 			};
+			if (params.action === "on" || params.action === "off" || params.action === "toggle") {
+				const scope = params.scope ?? "session";
+				const message = setToggle(params.action, scope, _ctx?.cwd);
+				rememberSwitches();
+				return {
+					content: [{ type: "text", text: message }],
+					details: { enabled: effectiveWrapSettings().enabled, scope },
+				};
+			}
+			if (params.action === "doctor") {
+				const report = await inspectTools({ ...options, checkLatest: false });
+				return {
+					content: [{ type: "text", text: await formatDoctorReport(report) }],
+					details: undefined,
+				};
+			}
 			if (params.action === "pty") {
 				const message = setPty(params.pty ?? "");
 				rememberSwitches();
@@ -1441,6 +1669,23 @@ export default function (pi: ExtensionAPI) {
 		description: `Show, update, or reinstall pi's managed binaries (${TOOL_LIST})`,
 		handler: async (args, ctx) => {
 			const [verb = "status", ...rest] = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+			if (verb === "on" || verb === "off" || verb === "toggle") {
+				const scope = rest.includes("--global") ? "global" : rest.includes("--repo") ? "repo" : "session";
+				const message = setToggle(verb, scope, ctx.cwd);
+				rememberSwitches();
+				ctx.ui.notify(message, "info");
+				return;
+			}
+			if (verb === "doctor") {
+				try {
+					const report = await inspectTools({ binDir: BIN_DIR, userAgent: USER_AGENT, checkLatest: false });
+					const damaged = report.tools.filter((tool) => tool.damaged);
+					ctx.ui.notify(await formatDoctorReport(report), damaged.length > 0 ? "warning" : "info");
+				} catch (error) {
+					ctx.ui.notify(`managed tools: ${errorMessage(error)}`, "error");
+				}
+				return;
+			}
 			if (verb === "pty") {
 				ctx.ui.notify(setPty(rest[0] ?? ""), "info");
 				rememberSwitches();

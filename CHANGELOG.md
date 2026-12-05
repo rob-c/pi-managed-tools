@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-05
+
+**Subagent/nesting correctness, headless (`!ctx.hasUI`) efficiency, structured `details`, and operational ergonomics.**
+
+- **Nested runs & external long-runners (`src/wrap.ts`, `src/jobs.ts`, `src/agentops.ts`)**: scrubbed inherited `BUSYBOX_RUN_DIR` across `wrapCommand()` (`unset BUSYBOX_RUN_DIR; ...`), `startJob()`, and `runApplet()` via `scrubRunEnv()`; added nested agent CLIs (`pi-run task|fan|repair|follow|check|scout`, `pi|claude|agy -p|--print|--mode json`) to `EXTERNAL_WORK` and `LONG_RUNNER` (600s baseline, local-CPU `IDLE` watchdog disarmed); expanded `LONG_RUNNER` with `dotnet publish|restore`, `./build.sh`/`./build-all.sh`, and `uv sync|run`.
+- **Headless (`!ctx.hasUI`) efficiency (`src/extension.ts`, `src/wrap.ts`)**: compact headless `managed_tools_environment` (>40% fewer tokens); `PI_MANAGED_TOOLS_HEADLESS_VERBOSITY` / `managedTools.headlessVerbosity` defaulting to `brief` when `timeline-brief` is supported; skips background GitHub update checks in headless sessions unless a managed binary is missing.
+- **Standardized structured `details` (`src/agenttools.ts`, `src/jobs.ts`, `src/extension.ts`)**: `details.paths` across `busybox_peek`, `busybox_replace`, `busybox_writefile`, `busybox_run`, and `busybox_job`; `details.changed` on `busybox_replace` and `busybox_writefile`; `details.wrapperBroken` on `tool_result` when the wrapper fails to execute.
+- **Eliminated `exit_code=0` `missingCommandNotes()` false positives (`src/guard.ts`, `src/extension.ts`)**: when `exitCode === 0`, only stderr-tagged timeline lines are scanned for `command not found`, BSD `cat` illegal option, and `[bat error]` (while keeping `\x81` checks on both streams), and `noteLedger("missing-command")` never fires on `exit_code=0`.
+- **Instant toggle, `/managed-tools doctor`, persistent hook telemetry, stale temp GC, & `brief` tip (`src/extension.ts`, `src/agentops.ts`)**: added `/managed-tools off|on|toggle [--global|--repo]` and matching `managed_tools` tool actions (`off`/`on`/`toggle`/`doctor`); persisted hook failures to `<binDir>/.hook-errors.jsonl` with 128 KB rotation; added daily opportunistic cleanup of orphaned `pi-job-*` / `pi-time-live-*` temp directories older than 24h (`sweepStaleTempDirs()`); added a one-time-per-session `brief` tip on 40 KB+ truncated outputs.
+
 ## [0.26.0] - 2026-12-04
 
 **BusyBox 0.8.0 (311 applets, 64 `--caps` features, patches `0001`–`0045`), 5-day transcript fixes, and built-in Lua skill.**

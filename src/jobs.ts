@@ -858,6 +858,7 @@ function startJob(options: {
 	const ctlPath = options.runCtl ? join(root, "ctl") : undefined;
 	const interactive = options.interactive === true && ctlPath !== undefined;
 	const env: NodeJS.ProcessEnv = { ...process.env };
+	delete env.BUSYBOX_RUN_DIR;
 	// The same quiet, unbuffered environment a bash call gets: under the pty a dev server
 	// would otherwise colour its log, and the view would be escape codes.
 	for (const [name, value] of UNBUFFERED_ENV) env[name] = value;
@@ -1208,6 +1209,7 @@ function report(job: Job, options: { maxBytes: number; since: string; wait?: str
 	return {
 		content: [{ type: "text", text: lines.join("\n") }],
 		details: {
+			paths: [],
 			job: job.id,
 			state: hasEnded ? "ended" : "running",
 			...(job.ending ? { ending: job.ending.kind } : {}),

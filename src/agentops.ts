@@ -37,6 +37,7 @@ import { join, resolve } from "node:path";
 import { stripLivePrelude } from "./live.ts";
 import { platform } from "node:os";
 import { describeCancellation, describeTimeout } from "./timing.ts";
+import { scrubRunEnv } from "./wrap.ts";
 
 export interface AppletRaw {
 	/** Null when the process never started or was killed. */
@@ -115,6 +116,7 @@ export function runApplet(options: {
 
 		const child = spawn(binary, [options.applet, ...options.args], {
 			cwd: options.cwd,
+			env: scrubRunEnv(),
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});
@@ -997,6 +999,42 @@ export function sweepRunArtifacts(options: { root?: string; keep?: number; minAg
 			removed++;
 		} catch {
 			// Best effort: a run the user is currently reading stays.
+		}
+	}
+	return { scanned, removed };
+}
+
+/**
+ * Opportunistic cleanup of orphaned `pi-job-*` and `pi-time-live-*` temp directories left
+ * behind by crashed or SIGKILLed sessions (older than `minAgeMs`, default 24 h).
+ * Only plain directories matching those exact prefixes are ever touched; symlinks are skipped.
+ */
+export function sweepStaleTempDirs(options: { root?: string; minAgeMs?: number; now?: number } = {}): { scanned: number; removed: number } {
+	const root = options.root ?? tmpdir();
+	const minAgeMs = options.minAgeMs ?? 24 * 60 * 60 * 1000;
+	const now = options.now ?? Date.now();
+	if (!existsSync(root)) return { scanned: 0, removed: 0 };
+
+	let scanned = 0;
+	let removed = 0;
+	let entries;
+	try {
+		entries = readdirSync(root, { withFileTypes: true });
+	} catch {
+		return { scanned: 0, removed: 0 };
+	}
+	for (const entry of entries) {
+		scanned++;
+		if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+		if (!/^(?:pi-job-|pi-time-live-)/.test(entry.name)) continue;
+		const fullPath = join(root, entry.name);
+		try {
+			const mtime = statSync(fullPath).mtimeMs;
+			if (now - mtime < minAgeMs) continue;
+			rmSync(fullPath, { recursive: true, force: true });
+			removed++;
+		} catch {
+			// Best effort: skip directories currently in use or gone.
 		}
 	}
 	return { scanned, removed };

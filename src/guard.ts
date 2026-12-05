@@ -265,16 +265,30 @@ export function toolCommandReason(hit: ToolAsCommandHit): string {
 	return lines.join("\n");
 }
 
+/** Extract the payload of stderr-tagged lines from a timeline view. */
+function stderrLinesOnly(text: string): string {
+	const out: string[] = [];
+	for (const line of text.split("\n")) {
+		const stamped = /^(?:\[\+?\d+(?:\.\d+)?s\]\s+)?(?:\[\s*(?:\d+\.\d+|=)\s+err\]|\[err\]|err\|)\s?(.*)$/.exec(line);
+		if (stamped) out.push(stamped[1] as string);
+	}
+	return out.join("\n");
+}
+
 /**
  * A `command not found` that this package can name the answer to.
  *
  * Measured over 24 h: `python: command not found` 13 times, `setsid: command not found`
  * once (from a script run with a stripped `PATH`, not from this shell), and pi tool names
  * six times across three sessions. A hint costs one line and saves the retry.
+ *
+ * When `exitCode === 0`, only stderr-tagged timeline lines are scanned for command/flag/bat
+ * errors so scripts that print transcript or test strings on stdout do not trigger false hints.
  */
-export function missingCommandNotes(text: string): string[] {
+export function missingCommandNotes(text: string, options: { exitCode?: number } = {}): string[] {
+	const surface = options.exitCode === 0 ? stderrLinesOnly(text) : text;
 	const missing = new Set<string>();
-	for (const match of text.matchAll(/(?:^|\n|: )(?:bash: |sh: )?([A-Za-z][A-Za-z0-9_.-]*): command not found/g)) {
+	for (const match of surface.matchAll(/(?:^|\n|: )(?:bash: |sh: )?([A-Za-z][A-Za-z0-9_.-]*): command not found/g)) {
 		missing.add(match[1] as string);
 	}
 	const notes: string[] = [];
@@ -303,12 +317,13 @@ export function missingCommandNotes(text: string): string[] {
 			}
 		}
 	}
-	if (/\bcat: illegal option -- [A-Za-z]/.test(text)) {
+	if (/\bcat: illegal option -- [A-Za-z]/.test(surface)) {
 		notes.push("macOS BSD `cat` lacks GNU flags like `-A`: use `busybox cat -A`, `bat -A`, or `cat -vet`.");
 	}
-	if (/\[bat error\]: The binary caches\b[^\n]*not compatible/i.test(text)) {
+	if (/\[bat error\]: The binary caches\b[^\n]*not compatible/i.test(surface)) {
 		notes.push("`bat`'s user syntax/theme cache is incompatible with the upgraded binary: run `bat cache --build` (or `bat cache --clear`).");
 	}
+	// Check both streams for `\x81` heredoc corruption: a corrupted file can appear on stdout too.
 	if (/Non-UTF-8 code starting with '\\x81'|import \uFFFD\{|\uFFFD[,}]/.test(text)) {
 		notes.push("`busybox sh` currently injects `\\x81` before `{`, `,`, `}` inside quoted heredocs: run heredocs directly in bash (drop the `busybox sh -c` wrapper) or write files with `write`/`busybox_writefile`.");
 	}

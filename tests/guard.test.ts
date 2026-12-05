@@ -191,6 +191,26 @@ describe("the tail-zone merge guard", () => {
 		);
 		assert.match(missingCommandNotes("SyntaxError: Non-UTF-8 code starting with '\\x81' in file <stdin>")[0] ?? "", /busybox sh/);
 		assert.deepEqual(missingCommandNotes("mypy: command not found"), [], "unknown names get no prose");
+		// On exit_code=0, stdout data mentioning errors must NOT trigger hints, while stderr lines still do.
+		assert.deepEqual(
+			missingCommandNotes(
+				"run=R1 exit_code=0 timed_out=false cancelled=false duration_ms=12\n--- timeline ---\n[0.01s] [out] busybox_job: command not found\n[out] cat: illegal option -- A\n[0.012000000 out] [bat error]: The binary caches are not compatible",
+				{ exitCode: 0 },
+			),
+			[],
+		);
+		assert.match(
+			missingCommandNotes(
+				"run=R2 exit_code=0 timed_out=false cancelled=false duration_ms=12\n--- timeline ---\n[0.01s] [err] python: command not found\nerr| cat: illegal option -- A",
+				{ exitCode: 0 },
+			).join("\n"),
+			/use `python3`[\s\S]*busybox cat -A/,
+		);
+		// \x81 heredoc corruption is checked on both streams even when exit_code=0.
+		assert.match(
+			missingCommandNotes("run=R3 exit_code=0\n--- timeline ---\n[0.01s] [out] import \uFFFD{ a\uFFFD, b \uFFFD}", { exitCode: 0 })[0] ?? "",
+			/busybox sh/,
+		);
 		// gh run watch is caught as an unbounded wait unless bounded or overridden.
 		assert.ok(detectEndless("gh run watch 12345 --exit-status"));
 		assert.equal(detectEndless("timeout 300 gh run watch 12345"), undefined);

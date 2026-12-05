@@ -336,6 +336,8 @@ describe("end-to-end against real upcoming busybox binary", { skip: !hasNextBin 
 			mkdir: true,
 		});
 		assert.equal(created.isError, false);
+		assert.deepEqual(created.details?.paths, [file]);
+		assert.equal(created.details?.changed, true);
 		assert.equal(readFileSync(file, "utf8"), "hello v1\n");
 		const ver = String((created.details?.writefile as { version?: string })?.version ?? "");
 		assert.match(ver, /^sha256:[0-9a-f]{64}$/);
@@ -346,6 +348,8 @@ describe("end-to-end against real upcoming busybox binary", { skip: !hasNextBin 
 
 		const stale = await tools.busybox_writefile.execute("c3", { path: file, content: "stale", sha256: "000000000000" });
 		assert.equal(stale.isError, true);
+		assert.deepEqual(stale.details?.paths, [file]);
+		assert.equal(stale.details?.changed, false);
 		assert.match(stale.content[0].text, /STALE_INPUT/);
 
 		const shortPrefix = ver.replace(/^sha256:/, "").slice(0, 12);
@@ -358,6 +362,7 @@ describe("end-to-end against real upcoming busybox binary", { skip: !hasNextBin 
 		const file = join(workDir, "tx.txt");
 		writeFileSync(file, "one\ntwo\nthree\n");
 		const peeked = await tools.busybox_peek.execute("p1", { path: file });
+		assert.deepEqual(peeked.details?.paths, [file]);
 		const sha = String(((peeked.details?.peek as { results?: Array<{ version?: string }> })?.results?.[0]?.version ?? "")).slice(7, 19);
 
 		// Failing second edit rolls back the entire transaction; file stays untouched.
@@ -370,6 +375,8 @@ describe("end-to-end against real upcoming busybox binary", { skip: !hasNextBin 
 			],
 		});
 		assert.equal(fail.isError, true);
+		assert.deepEqual(fail.details?.paths, [file]);
+		assert.equal(fail.details?.changed, false);
 		assert.equal(fail.details?.atomic, true);
 		assert.equal(readFileSync(file, "utf8"), "one\ntwo\nthree\n");
 
