@@ -189,7 +189,7 @@ describe("registration", () => {
 			// integration is a small advertised surface over the binary contract.
 			// bash is re-registered so the timeline can be hidden from the human while the
 			// model still reads it; the rest is one tool per agent-facing verb.
-			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_writefile", "busybox_run", "busybox_job", "bash"],
+			tools: ["managed_tools", "busybox_peek", "busybox_replace", "busybox_writefile", "busybox_run", "busybox_lua", "busybox_job", "bash"],
 			commands: ["managed-tools"],
 			hasParameters: true,
 			description: "Show, update, or reinstall pi's managed binaries (fd, ripgrep, bat, prek, just, gron, shellcheck, ast-grep, ninja, jq, yq, fzf, uv, gh, bd, agent-browser, ruff, mise, scc, duckdb, miller, sd, difftastic, busybox)",

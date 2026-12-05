@@ -12,7 +12,7 @@ fd 10.5.2 · rg 16.0.0 · bat 0.27.0 · just 1.59.0 · gron 0.7.1 ·
 shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.12
 jq 1.8.2 · yq 4.54.3 · fzf 0.75.0 · uv 0.13.10 · gh 2.106.0 · bd 1.3.4
 agent-browser 0.45.0 · ruff 0.17.6 · mise 2026.11.14
-scc 4.1.0 · duckdb 2.0.1 · miller 6.23.1 · sd 1.1.0 · difftastic 0.72.0 · busybox 1.39.0 (311 applets, release 0.8.0)
+scc 4.1.0 · duckdb 2.0.1 · miller 6.23.1 · sd 1.1.0 · difftastic 0.72.0 · busybox 1.39.0 (311 applets, release 0.8.2)
 
 ## Policy
 

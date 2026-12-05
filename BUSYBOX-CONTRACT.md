@@ -5,7 +5,7 @@ this plugin actually executes and parses, captured from a real build rather than
 from the design notes. If a change to the binary breaks one of these, the plugin
 breaks silently — most of these fields are read with a default when missing.
 
-- **Build this was verified against:** `busybox-static` **v0.8.0** (commit `643e1e2`, patches `0001`–`0045`), busybox
+- **Build this was verified against:** `busybox-static` **v0.8.2** (commit `bdafd1a`, patches `0001`–`0047`), busybox
   `1.39.0.git`, asset `busybox-static-1.39.0-aac079e-darwin-universal`, **311 applets**,
   `--caps` features `gnu-long-opts,peek,replace,waitfor,run,log,doctor,json,brief,timeline,pty,brief-json,error-ids,stamp-ns,idle-timeout,idle-cpu,log-query,mark,outline,patchapply,why,check,snapshot,patchcheck,bench,column,files,checkpoint,plan,file,search,csv,diffstat,writefile,zip,http,ports,toml,dotenv,codec,semver,run-ready,log-follow,waitfor-https,tree-flags,lua,sqlite,zstd,pcre2,treesitter-outline,ast,index,yaml,cert,tls-verify,job,run-ctl,timeline-brief,json-gron,xml,fswatch,codestat,procinfo,tar-zstd`
   (verified 2026-12-04; backward-compatible with v0.7.0's 286 applets / 33 features via `BuildProbe`; patch `0045` also fixed `check` stdin on macOS).

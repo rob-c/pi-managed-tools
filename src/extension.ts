@@ -131,7 +131,7 @@ const BIN_DIR = join(getAgentDir(), "bin");
  */
 const APPLET_DIR = join(getAgentDir(), APPLET_DIRNAME);
 const STATUS_KEY = "pi-managed-tools";
-const USER_AGENT = `@rob-c/pi-managed-tools/0.27.0 (pi ${VERSION})`;
+const USER_AGENT = `@rob-c/pi-managed-tools/0.28.0 (pi ${VERSION})`;
 const TOOL_LIST = MANAGED_TOOL_IDS.map((id) => MANAGED_TOOLS[id].name).join(", ");
 
 /**
@@ -162,6 +162,10 @@ const GUIDELINE_MARK = "busybox sh -c";
 /** `PI_MANAGED_TOOLS_COMPACT_STAMPS=off` prints the full offset on every line again. */
 function compactStampsEnabled(): boolean {
 	return readSwitch(process.env.PI_MANAGED_TOOLS_COMPACT_STAMPS, true);
+}
+
+function compactHeaderEnabled(): boolean {
+	return readSwitch(process.env.PI_MANAGED_TOOLS_COMPACT_HEADER, isHeadless);
 }
 
 /** `PI_MANAGED_TOOLS_AGE_OUT=off` keeps every old result's offsets after a compaction. */
@@ -542,6 +546,7 @@ function wrapBashCommand(command: string, timeoutSeconds: unknown, livePrelude?:
 					})
 				: undefined,
 		stampNs: build ? build.stampNs : true,
+		compactHeader: build?.compactHeader === true && compactHeaderEnabled(),
 		reportShell: true,
 		livePrelude,
 		readyFile,
@@ -751,7 +756,7 @@ function environmentSection(): string {
 			wrap.enabled && busyboxAvailable(BIN_DIR) && build?.ok !== false
 				? ` Bash calls run in \`busybox run --timestamps\` (${describeVerbosity(wrap.verbosity, build?.timelineBrief === true)}): lines carry "${exampleStamp(shape, "out")}"/"${exampleStamp(shape, "err", true)}" offsets; inner pipes/redirects see raw bytes; \`truncated=true\` keeps head+tail and names the \`busybox log\` range.`
 				: "";
-		const applets = appletNames.length > 0 ? ` ${APPLET_DIR} exposes ${appletNames.length} busybox applets by bare name; \`busybox lua\` embeds Lua 5.4 with \`bb.*\` helpers.` : "";
+		const applets = appletNames.length > 0 ? ` ${APPLET_DIR} exposes ${appletNames.length} busybox applets by bare name; \`busybox_lua\` (or \`busybox lua\`) runs multi-stage Lua 5.4 + \`bb.*\` scripts.` : "";
 		cachedEnvSection = `PATH starts with ${BIN_DIR}${versions ? ` (${versions})` : ""}.${applets}${tl} Invoke managed tools by bare name; run heredocs and python3/node scripts directly in bash.`;
 		return cachedEnvSection;
 	}
@@ -780,7 +785,7 @@ function environmentSection(): string {
 			? ` Then ${APPLET_DIR}, where ${appletNames.length} busybox applet names (xxd, hexdump, sha256sum,`
 				+ " unzip, timeout, nproc, peek, waitfor, ...) are symlinks to the packaged busybox. `sed`, `grep`, `find`, `awk`,"
 				+ " `tar` and `sh` are deliberately not shadowed: write `busybox sed ...` when busybox is wanted."
-				+ " `busybox lua` provides built-in Lua 5.4 scripting with `bb.*` helpers (JSON, PCRE2, SQLite, tree-sitter, Zstd, SHA-256, glob, atomic file I/O — see the `busybox-lua` skill)."
+				+ " `busybox_lua` (tool) and `busybox lua` (CLI) provide built-in Lua 5.4 scripting with `bb.*` helpers to collapse multi-stage tasks into one call (JSON, PCRE2, SQLite, tree-sitter, Zstd, SHA-256, glob, atomic file I/O — see the `busybox-lua` skill)."
 			: "";
 	cachedEnvSection = [
 		`Commands run under pi's own shell, with ${BIN_DIR} first on PATH, so the packaged`,
@@ -1357,6 +1362,10 @@ export default function (pi: ExtensionAPI) {
 					lines_total: header.linesTotal,
 					lines_shown: header.linesShown,
 					truncated: header.truncated,
+					...(header.idleCpuResets !== undefined ? { idle_cpu_resets: header.idleCpuResets } : {}),
+					...(header.childExitMs !== undefined ? { child_exit_ms: header.childExitMs } : {}),
+					...(header.children !== undefined ? { children: header.children } : {}),
+					...(header.idleWait !== undefined ? { idle_wait: header.idleWait } : {}),
 					...(facts?.pipestatus ? { pipestatus: facts.pipestatus } : {}),
 					...(facts?.cwdFinal ? { cwd_final: facts.cwdFinal } : {}),
 				}

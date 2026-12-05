@@ -268,6 +268,13 @@ export interface ReplaceResult {
 	candidates?: number[];
 	/** Native candidate line snippets emitted by newer builds on AMBIGUOUS_MATCH. */
 	candidate_lines?: ReplaceCandidateLine[];
+	/** 0.8.1+/0.8.2+ near-match / whitespace / CRLF / multiline divergence diagnostics on NOT_FOUND. */
+	nearest_lines?: number[];
+	nearest_line_texts?: ReplaceCandidateLine[];
+	mismatch_hint?: string;
+	first_diff_line?: number;
+	expected_line?: string;
+	actual_line?: string;
 }
 
 export interface WritefilePayload {
@@ -314,6 +321,10 @@ export interface RunPayload {
 	idle_cpu_resets?: number;
 	/** Elapsed ms when the child itself exited, distinct from when inherited stream fds closed. */
 	child_exit_ms?: number;
+	/** Live PGID child process count snapshotted before SIGTERM on IDLE/TIMEOUT (0.8.2+). */
+	children?: number;
+	/** Socket/wait endpoint snapshotted before SIGTERM on IDLE/TIMEOUT (0.8.2+). */
+	idle_wait?: string;
 	cpu_user_ms?: number;
 	cpu_sys_ms?: number;
 	max_rss_kb?: number;
@@ -424,7 +435,24 @@ export function formatReplace(payload: ReplacePayload, options: { dryRun?: boole
 				const total = result.candidates?.length ?? result.candidate_lines.length;
 				block +=
 					`\nThe candidates, so you can widen \`old\` without a search:\n${shown.join("\n")}` +
-					`\nPass \`expect: ${total}\` to replace all of them, or include more context to pick one.`;
+					`\nPass \`expect: ${total}\` (or \`all: true\`) to replace all of them, or include more context to pick one.`;
+			}
+			if (result.code === "NOT_FOUND") {
+				const diag: string[] = [];
+				if (result.mismatch_hint === "crlf_vs_lf") diag.push("Mismatch hint: line endings differ (CRLF vs LF).");
+				else if (result.mismatch_hint === "whitespace") diag.push("Mismatch hint: whitespace or indentation differs.");
+				if (result.first_diff_line !== undefined && (result.expected_line !== undefined || result.actual_line !== undefined)) {
+					diag.push(
+						`First divergence at line ${result.first_diff_line}: expected ${JSON.stringify(result.expected_line ?? "")}, actual ${JSON.stringify(result.actual_line ?? "")}.`,
+					);
+				}
+				if (Array.isArray(result.nearest_line_texts) && result.nearest_line_texts.length > 0) {
+					const nearest = result.nearest_line_texts
+						.slice(0, 5)
+						.map((entry) => `  ${entry.n}: ${entry.text.trim().slice(0, 120)}`);
+					diag.push(`Nearest lines:\n${nearest.join("\n")}`);
+				}
+				if (diag.length > 0) block += `\n${diag.join("\n")}`;
 			}
 			blocks.push(block);
 			continue;
@@ -520,6 +548,8 @@ export function formatRun(payload: RunPayload, options: { idleSeconds?: number; 
 	if (payload.max_rss_kb !== undefined) facts.push(`rss=${payload.max_rss_kb}KB`);
 	if (payload.idle === true) facts.push("idle");
 	if (payload.idle_cpu_resets && payload.idle_cpu_resets > 0) facts.push(`idle_cpu_resets=${payload.idle_cpu_resets}`);
+	if (payload.children !== undefined) facts.push(`children=${payload.children}`);
+	if (payload.idle_wait) facts.push(`idle_wait=${payload.idle_wait}`);
 	if (payload.binary === true) facts.push("binary output - the view is a lossy rendering; read the artifacts");
 	if (payload.dropped_bytes) facts.push(`dropped=${payload.dropped_bytes} capture bytes`);
 	if (payload.final_newline === false) facts.push("no trailing newline");
@@ -536,7 +566,9 @@ export function formatRun(payload: RunPayload, options: { idleSeconds?: number; 
 		);
 	}
 	// A timed-out run must not read as a failed command: the exit code here is the kill.
-	if (payload.timed_out === true) sections.push(describeTimeout({ runId: payload.run, param: "timeout_s" }));
+	if (payload.timed_out === true) {
+		sections.push(describeTimeout({ runId: payload.run, param: "timeout_s", children: payload.children, idleWait: payload.idle_wait }));
+	}
 	else if (payload.cancelled === true) sections.push(describeCancellation(payload.run));
 	for (const [name, view] of [
 		["stdout", payload.stdout_view],
@@ -633,6 +665,8 @@ export function peekArgs(params: {
 	lines?: string;
 	around?: string;
 	context?: number;
+	before?: number;
+	after?: number;
 	regex?: boolean;
 	from_byte?: number;
 	max_bytes?: number;
@@ -643,6 +677,8 @@ export function peekArgs(params: {
 			["--lines", params.lines],
 			["--around", params.around],
 			["--context", params.context],
+			["--before", params.before],
+			["--after", params.after],
 			["--regex", params.regex === true],
 			["--from-byte", params.from_byte],
 			["--max-bytes", params.max_bytes],
@@ -656,6 +692,16 @@ export interface ReplaceEdit {
 	old: string;
 	new: string;
 	expect?: number;
+	/** Replace all occurrences (requires >= 1 match; passes --all / expect: -1). */
+	all?: boolean;
+	/** Treat `old` as a POSIX extended regex (`new` expands `\1`–`\9` / `$1`–`$9` on 0.8.2+). */
+	regex?: boolean;
+}
+
+export interface ReplaceFileBatch {
+	path: string;
+	sha256?: string;
+	edits: ReplaceEdit[];
 }
 
 /** One edit: the only form where the applet checks the hash under its own lock. */
@@ -672,7 +718,10 @@ export function replaceOneArgs(params: {
 		...args([
 			["--old", params.edit.old],
 			["--new", params.edit.new],
-			["--expect", params.edit.expect],
+			["--regex", params.edit.regex === true],
+			...(params.edit.all === true
+				? ([["--all", true]] as Array<[string, boolean]>)
+				: ([["--expect", params.edit.expect]] as Array<[string, number | undefined]>)),
 			["--sha256", params.sha256],
 			["--dry-run", params.dry_run === true],
 			["--follow", params.follow === true],
@@ -697,7 +746,8 @@ export function replaceRequestBody(path: string, edits: ReplaceEdit[]): string {
 			path,
 			old: edit.old,
 			new: edit.new,
-			expect: edit.expect ?? 1,
+			expect: edit.all === true ? -1 : (edit.expect ?? 1),
+			...(edit.regex === true ? { regex: true } : {}),
 		})),
 	});
 }
@@ -714,7 +764,27 @@ export function replaceAtomicRequestBody(path: string, edits: ReplaceEdit[], sha
 		edits: edits.map((edit) => ({
 			old: edit.old,
 			new: edit.new,
-			expect: edit.expect ?? 1,
+			expect: edit.all === true ? -1 : (edit.expect ?? 1),
+			...(edit.regex === true ? { regex: true } : {}),
+		})),
+	});
+}
+
+/**
+ * Multi-file preflight-all-then-commit `--request` payload (0.8.2+): validates every file's
+ * `sha256` and edits before committing any write.
+ */
+export function replaceFilesRequestBody(files: ReplaceFileBatch[]): string {
+	return JSON.stringify({
+		files: files.map((file) => ({
+			path: file.path,
+			...(file.sha256 ? { sha256: file.sha256 } : {}),
+			edits: file.edits.map((edit) => ({
+				old: edit.old,
+				new: edit.new,
+				expect: edit.all === true ? -1 : (edit.expect ?? 1),
+				...(edit.regex === true ? { regex: true } : {}),
+			})),
 		})),
 	});
 }

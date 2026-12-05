@@ -173,6 +173,7 @@ export const PI_TOOL_NAMES = [
 	"busybox_peek",
 	"busybox_replace",
 	"busybox_writefile",
+	"busybox_lua",
 	"managed_tools",
 	"docs_record",
 	"docs_lookup",
@@ -205,6 +206,8 @@ function toolCallShape(name: string): string | undefined {
 			return '{"path":"src/a.ts","edits":[{"old":"…","new":"…"}]}';
 		case "busybox_writefile":
 			return '{"path":"src/new.ts","content":"…","must_not_exist":true}';
+		case "busybox_lua":
+			return '{"code":"local files = bb.glob(\'src/*.ts\'); print(#files)","effects":true} (or in bash: `busybox lua -e \'...\'`)';
 		case "managed_tools":
 			return '{"action":"status"}';
 		default:
@@ -269,7 +272,7 @@ export function toolCommandReason(hit: ToolAsCommandHit): string {
 function stderrLinesOnly(text: string): string {
 	const out: string[] = [];
 	for (const line of text.split("\n")) {
-		const stamped = /^(?:\[\+?\d+(?:\.\d+)?s\]\s+)?(?:\[\s*(?:\d+\.\d+|=)\s+err\]|\[err\]|err\|)\s?(.*)$/.exec(line);
+		const stamped = /^(?:\[\+?\d+(?:\.\d+)?s\]\s+)?(?:\[\s*(?:\d+\.\d+s?|=)\s+err\]|\[err\]|err\|)\s?(.*)$/.exec(line);
 		if (stamped) out.push(stamped[1] as string);
 	}
 	return out.join("\n");
@@ -323,9 +326,9 @@ export function missingCommandNotes(text: string, options: { exitCode?: number }
 	if (/\[bat error\]: The binary caches\b[^\n]*not compatible/i.test(surface)) {
 		notes.push("`bat`'s user syntax/theme cache is incompatible with the upgraded binary: run `bat cache --build` (or `bat cache --clear`).");
 	}
-	// Check both streams for `\x81` heredoc corruption: a corrupted file can appear on stdout too.
+	// Check both streams for `\x81` heredoc corruption (fixed in busybox-static 0.8.1+).
 	if (/Non-UTF-8 code starting with '\\x81'|import \uFFFD\{|\uFFFD[,}]/.test(text)) {
-		notes.push("`busybox sh` currently injects `\\x81` before `{`, `,`, `}` inside quoted heredocs: run heredocs directly in bash (drop the `busybox sh -c` wrapper) or write files with `write`/`busybox_writefile`.");
+		notes.push("`busybox sh` on <0.8.1 injected `\\x81` inside quoted heredocs: update busybox to 0.8.1+, run heredocs directly in bash, or write files with `write`/`busybox_writefile`.");
 	}
 	return notes;
 }

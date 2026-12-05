@@ -1,12 +1,12 @@
 ---
 name: busybox-applets
-description: "All 311 Darwin BusyBox 0.8.0 applets with a read-only vs mutating classification, plus agent applets (ast, index, sqlite, lua, json/yaml/toml/dotenv/xml, writefile, job, fswatch, http, cert, codec, semver, ports, procinfo, brief, waitfor). Load before running unfamiliar applets or checking write flags."
+description: "All 311 Darwin BusyBox 0.8.2 applets with a read-only vs mutating classification, plus agent applets (ast, index, sqlite, lua, json/yaml/toml/dotenv/xml, writefile, job, fswatch, http, cert, codec, semver, ports, procinfo, brief, waitfor). Load before running unfamiliar applets or checking write flags."
 ---
 
 # BusyBox applets
 
 `busybox <applet> [args]` — 311 applets in the Darwin build inside one static binary
-(v1.39.0.git, project release 0.8.0; older 0.7.0 builds have 286 applets).
+(v1.39.0.git, project release 0.8.2; older 0.7.0 builds have 286 applets).
 BusyBox dispatches on **argv[0]**, so the installed file must stay named `busybox`;
 if you copy or rename it, `busybox` no longer works and the new name is treated as
 the applet name.
@@ -104,12 +104,12 @@ Error codes appear inside the payload and decide the message: `INVALID_ARGUMENT`
 
 | applet | does | does not |
 |---|---|---|
-| `peek FILE -l A:B` or `-a STR` | numbered lines *and* the file's `sha256` version, taken from the bytes it printed; continues at `--from-byte N` when truncated; flags binary input instead of dumping it | invent line numbers, skip content when truncating, match a regex unless `-r` |
-| `replace FILE --old S --new S` | literal replacement validated against the whole file first; `--expect N` (default 1), `--sha256` precondition, atomic write, `--dry-run` diff; transactional `--request -` (`"atomic":true`), `candidate_lines` in JSON, `--lines A:B`, `--delete-lines`, `--insert-before`/`--insert-after` | edit through a symlink without `--follow`, or coordinate with an editor that ignores `flock` |
+| `peek FILE -l A:B` or `-a STR` | numbered lines *and* the file's `sha256` version, taken from the bytes it printed; relative spans `-l A:+N`, repeatable `-l`, asymmetric context `-b`/`-A`/`-c B:A`; continues at `--from-byte N` when truncated; flags binary input instead of dumping it | invent line numbers, skip content when truncating, match a regex unless `-r` |
+| `replace FILE --old S --new S` | literal replacement validated against the whole file first; `--expect N` (default 1), `--all`/`-x all`/`-x -1` (>=1), `--sha256` precondition, atomic write, `--dry-run` diff; transactional `--request -` (`"atomic":true`, multi-file `"files": [...]`), `candidate_lines` on `AMBIGUOUS_MATCH`, near-match/whitespace/CRLF/multiline-diff hints on `NOT_FOUND`, `-r` regex backrefs `\1`–`\9`/`$1`–`$9`, `--old-file`/`--new-file`, `--lines A:B`, `--delete-lines`, `--insert-before`/`--insert-after` | edit through a symlink without `--follow`, or coordinate with an editor that ignores `flock` |
 | `busybox writefile PATH` | atomic create/overwrite from `-c`, `-i FILE`/`-` (stdin) via temp+rename; `-x/--must-not-exist` (`ALREADY_EXISTS`), `-S/--sha256` CAS (`STALE_INPUT`), `-p/--mkdir`, `-m MODE`, `-n/--dry-run` | overwrite a symlink without `-L/--follow`, or silently clobber when `-x`/`-S` is set |
-| `run -- CMD...` | exec argv verbatim (or `--shell` for a shell line), separate stdout/stderr artifacts, bounded head+tail view, own deadline and process-group cleanup; `-x/--effects` (text and JSON), `--ready-file`, `--run-dir`, `--no-stdin`, `--ctl` (0600 control FIFO), `--jsonl-chunks` (with `idle_ms`), `--prune-age`, `-t --brief`, JSON `idle`/`idle_cpu_resets`/`child_exit_ms`/`SPAWN_FAILED` | keep a grandchild that detaches from the process group |
-| `log RUN` | re-read a captured run: `--lines`, `--match` (literal), `--context`, `--stream`, `--meta`, `--follow [--from-byte N] [--wait-for STR] [--timeout SECS]` (on live `stdout`/`stderr`/`timeline`), `--summary`, `--around-gap S`, `--since`/`--until`, `--sample N`, `--marks`, `--diff R1:R2`, `--diff-timeline R1:R2` | read anything the capture quota dropped (`capture_complete=false` says so) |
-| `busybox job` | detached background job supervisor (`start`/`status`/`send`/`stop`/`list`, `-D ROOT`) backed by `run --ctl` and captured streams | reap grandchildren that escape `run`'s process group (use the `busybox_job` pi tool inside pi) |
+| `run -- CMD...` | exec argv verbatim (or `--shell` for a shell line), separate stdout/stderr artifacts, bounded head+tail view, own deadline and process-group cleanup; `-x/--effects` (text and JSON), `--ready-file`, `--run-dir`, `--no-stdin`, `--ctl` (0600 control FIFO), `--jsonl-chunks` (with `idle_ms`), `--prune-age` (quiet when 0 pruned), `-t --brief`, `--stamp us\|ns\|ms\|compact`/`--compact-stamps`/`--compact-header`, `idle`/`idle_cpu_resets`/`child_exit_ms`/`children`/`idle_wait`/`SPAWN_FAILED` | keep a grandchild that detaches from the process group |
+| `log RUN` | re-read a captured run: `--lines`, `--match` (literal), `--context`, `--stream`, `--meta`, `--follow [--stream both] [--from-byte N] [--wait-for STR] [--timeout SECS]` (on live `stdout`/`stderr`/`both`/`timeline`; `--follow --wait-for` defaults to both streams), `--summary`, `--around-gap S`, `--since`/`--until`, `--sample N`, `--marks`, `--diff R1:R2`, `--diff-timeline R1:R2` | read anything the capture quota dropped (`capture_complete=false` says so) |
+| `busybox job` | detached background job supervisor (`start -s/--shell`/`status`/`send`/`stop`/`list`, `-D ROOT`) backed by `run --ctl`, incremental `--from-byte`/`--from-stderr-byte`, repeatable `--wait-for` & `--wait-regex`, `wait_reason`, and live PGID `cpu_ms` | reap grandchildren that escape `run`'s process group (use the `busybox_job` pi tool inside pi) |
 | `waitfor` | bounded readiness: `--file`, `--tcp`, `--unix`, `--http` (HTTP & HTTPS via in-tree TLS) + `--expect`, `--glob`, `-x CMD`, `--file-match PATH --literal STR` | prove *application* readiness from a TCP connect alone |
 | `doctor` | cwd, argv[0] resolution, shell, writable temp storage, `--deps a,b` paths, `--project` manifest detection, `--build` | dump the environment or a variable's value |
 | `brief` | reduce a log to its shape: `-s` masks digits so repeats collapse, `-o`/`-x` select, `-R` makes a record span lines (`-E/--regex` enables POSIX ERE), `--strip-ansi`, `--head-tail`, `-k` keeps records verbatim; the `[brief]` marker says what was merged and dropped | cut a record in half (the budget drops records), or treat `-B 0` as unlimited |
@@ -120,7 +120,7 @@ Error codes appear inside the payload and decide the message: `INVALID_ARGUMENT`
 | `busybox xml` | XML & HTML (`--html`) DOM queries via XPath or CSS `-s SELECTOR`, `--attr NAME`, `--text`, `-c`, `-F json` | execute JavaScript |
 | `busybox mark NAME` | name this moment in the current run's timeline (`<run>/marks`, read with `busybox log <R> --marks`); outside a run it prints | replace timestamps the model needs to compute itself |
 | `busybox outline FILE` | tree-sitter AST definitions across C/C++/Java/TS/JS/Python/Go/Rust/Bash/etc. (`--no-ast` for line heuristic) with `line`, `end_line`, `end_byte`, version (`-f json`), `-k KIND`, `-q NAME`, `-I/--imports` | read the whole file to find where a symbol lives |
-| `busybox ast` | tree-sitter structural analysis across 14 languages: `def FILE SYMBOL` (exact body + `sha256` version), `query SEXP`, `diff OLD NEW`, `dump FILE`, `langs` | rewrite files in place (use `ast-grep` or `busybox_replace`) |
+| `busybox ast` | tree-sitter structural analysis across 14 languages: `def FILE SYMBOL` (preserves indentation & enclosing decorators/exports/attributes, supports `Class.method`/`Class::method`, returns `suggestions` on miss + `sha256` version), `query SEXP`, `diff OLD NEW`, `dump FILE`, `langs` | rewrite files in place (use `ast-grep` or `busybox_replace`) |
 | `busybox index` | incremental SQLite FTS5 + tree-sitter workspace symbol index (`.bb-index.sqlite`): `build [DIR]`, `sym NAME`, `search QUERY`, `stats` | replace an LSP typechecker |
 | `busybox patchapply` | apply a unified diff (file or piped stdin) with every hunk verified first; `-p N`, `-R/--reverse`, `-c PATH=HASH` refuses on drift, `-n` previews, multi-file JSON, temp+rename | apply a patch whose hunks were never checked (`patch`) |
 | `busybox snapshot` | hash a tree in one pass (`<sha256> <bytes> <path>` per file, respects `.gitignore` unless `--no-ignore`), `-o FILE` to save, `--diff A B` | tell you *what* changed inside a file — it compares content hashes |
@@ -141,7 +141,7 @@ Error codes appear inside the payload and decide the message: `INVALID_ARGUMENT`
 | `codec` | `url-encode`/`url-decode`/`url-parse`, `b64url-encode`/`b64url-decode`, `jwt`, `jwt-verify --secret S`, `hmac -a sha256 -k KEY` | encrypt/decrypt payloads |
 | `semver` | `parse`, `compare`, `sort`, `satisfies VER RANGE` (`^`, `~`, `\|\|`, comparators) | resolve package lockfiles |
 | `ports` | list listening TCP/UDP sockets with PID/process (`-a`, `-p PORT`, `--pid PID`, `-F json`) | capture packet traffic |
-| `procinfo` | inspect processes (`--tree`, `--fds`, `-F json`, `[PID...]`) | modify or kill processes |
+| `procinfo` | inspect processes (`--tree`, `--fds` with live `AF_UNIX`/`AF_INET`/`AF_INET6` socket endpoints, `-F json`, `[PID...]`) | modify or kill processes |
 | `codestat` | language/LOC/comment/blank statistics respecting `.gitignore` (`--no-ignore`, `-F json`) | compute COCOMO or complexity like `scc` |
 | `busybox fswatch` | watch files/dirs via kqueue/inotify (`-r`, `--once`, `--no-ignore`, `-T SECS`, `-F json`) — always bound with `--once` or `-T` | run forever in a normal bash call (use `--once -T` or `busybox_job`) |
 | `busybox sqlite` | embedded SQLite 3 (JSON1 + FTS5) with `-r/--readonly`, `--tables`, `--schema`, `--import TBL=FILE` (CSV/NDJSON), `--max-rows N`, `-B BYTES`, `-F json` | query remote servers or Parquet (`duckdb`) |
@@ -300,8 +300,9 @@ Before reaching for an applet that shadows a GNU tool, remember the flag gaps:
 `grep` has no `-P`, `find` has no `-printf`, `sed -i` exists but `sed` lacks many
 GNU extensions, `tar` has no `--exclude-from` in the same form, `xxd` accepts one
 FILE, `ls` has no `--color=auto` nuance. Conversely, `busybox cat -A` works on macOS
-where BSD `cat -A` fails (`illegal option -- A`). Do **not** wrap quoted heredocs
-(`<<'EOF'` / `<<"EOF"`) inside `busybox sh -c '...'` — `ash` currently injects `\x81`
-before `{`, `,`, `}` in quoted heredocs; run heredocs directly in plain bash. When a
+where BSD `cat -A` fails (`illegal option -- A`). Avoid wrapping quoted heredocs
+(`<<'EOF'` / `<<"EOF"`) inside `busybox sh -c '...'` — nested quoting is fragile (and
+older `<0.8.1` `ash` builds injected `\x81` before `{`, `,`, `}` in quoted heredocs;
+fixed in `0.8.1+`); run heredocs directly in plain bash. When a
 GNU-compatible dedicated tool exists in this package (`rg`, `fd`, `bat`, `jq`, `scc`,
 `difft`), use it instead.

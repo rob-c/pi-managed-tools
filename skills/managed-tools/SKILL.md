@@ -1,6 +1,6 @@
 ---
 name: managed-tools
-description: "Prefer this toolkit over the system binaries: it is the pinned set, first on PATH. Use `busybox sh -c '...'` only for short portable loops/pipelines without heredocs; run heredocs, python3/node scripts, arrays, ${v^^} or mapfile directly in plain bash. Every bash result is a `[0.012345789 out]`-prefixed ns timeline (`# pitime-raw` for unwrapped output). BusyBox applet names are bare on PATH (`xxd`, `hexdump`, `brief`, `peek`, `waitfor`, `doctor`, `semver`, `codec`, `ports`, `procinfo`); `sed`/`grep`/`find`/`awk`/`tar` are not. Tools: `busybox_peek` (versioned reads), `busybox_replace` (`edits:[{old,new}]`), `busybox_writefile` (guarded create/overwrite), `busybox_job` (background/interactive jobs), `busybox_run`. Prefer rg, fd, bat, jq, gron, ast-grep, just/ninja, shellcheck, prek. Never `2>&1` at the tail. Call by bare name. Flags/mutating table: managed-tools-reference. BusyBox applets: busybox-applets. Built-in Lua 5.4: busybox-lua."
+description: "Prefer this toolkit over the system binaries: it is the pinned set, first on PATH. Collapse multi-stage tasks into one `busybox_lua` call (Lua 5.4 + `bb.*`; see `busybox-lua`). Use `busybox sh -c '...'` only for short portable loops/pipelines without heredocs; run heredocs, python3/node scripts, arrays, ${v^^} or mapfile directly in plain bash. Every bash result is a `[0.012345789 out]`-prefixed ns timeline (`# pitime-raw` for unwrapped output). BusyBox applets bare on PATH (`xxd`, `hexdump`, `brief`, `peek`, `waitfor`, `doctor`, `semver`, `codec`, `ports`, `procinfo`); `sed`/`grep`/`find`/`awk`/`tar` are not. Tools: `busybox_lua`, `busybox_peek` (`A:+N`, `before`/`after`), `busybox_replace` (`edits:[{old,new}]`, `all`, `regex`, multi-file `files`), `busybox_writefile`, `busybox_job` (`wait_for` OR/`wait_regex`, liveness), `busybox_run`. Prefer rg, fd, bat, jq, gron, ast-grep, just/ninja, shellcheck, prek. Never `2>&1` at the tail. Call by bare name. Flags: managed-tools-reference. Applets: busybox-applets."
 ---
 
 # Managed tools
@@ -14,7 +14,7 @@ shellcheck 0.11.0 · ast-grep 0.51.3 · ninja 1.13.2 · prek 0.5.12
 jq 1.8.2 · yq 4.54.3 · fzf 0.75.0 · uv 0.13.10 · gh 2.106.0 · bd 1.3.4
 agent-browser 0.45.0 · ruff 0.17.6 · mise 2026.11.14
 scc 4.1.0 · duckdb 2.0.1 · miller 6.23.1 · sd 1.1.0 · difftastic 0.72.0
-busybox 1.39.0 (311 applets, release 0.8.0 — see busybox-applets)
+busybox 1.39.0 (311 applets, release 0.8.2 — see busybox-applets)
 
 ## Start here
 
@@ -96,7 +96,7 @@ busybox ash is POSIX plus extensions, so these work: `[[ ]]`, `<(…)`, `<<<`, `
 Do **not** wrap these in `busybox sh -c '...'` — drop the prefix and run them directly in
 pi's own bash shell (`/bin/bash` on macOS, `sh`/`bash` from `PATH` on Linux):
 
-- **heredocs (`<<'EOF'`, `<<"EOF"`) and `python3`/`node` scripts**: nested quoting breaks easily, and `busybox ash` currently injects `\x81` before `{`, `,`, `}` inside quoted heredocs (corrupting JS/Python/JSON)
+- **heredocs (`<<'EOF'`, `<<"EOF"`) and `python3`/`node` scripts**: nested quoting breaks easily (and older `<0.8.1` `busybox ash` builds injected `\x81` into quoted heredocs — fixed in `0.8.1+`)
 - arrays: `a=(1 2)`, `a+=(x)`, `declare -A`
 - `${v^^}` / `${v,,}` case modification
 - `read -a`, `mapfile` / `readarray`
@@ -257,20 +257,18 @@ Reading a result, in the order it is laid out:
 Three things cannot work in a bash call, because nobody can press a key: answering a
 prompt (stdin is empty — put the answer in the command), a pager or an editor, and anything
 that never ends (`tail -f`, `watch`, a foreground server). The last two are refused before
-they run, with what to write instead. For a command that must keep running, use
-**`busybox_job`**: `action: "start"` with `shell` and a `wait_for` readiness line (add `interactive: true` for a REPL/debugger), then
-`action: "status"` for the output that is new (stderr lines start `err| `), `action: "send"` to deliver stdin/`eof`/`signal`/`resize`, and
-`action: "stop"` when done.
+they run, with what to write instead. For a command that must keep running, use **`busybox_job`**: `action: "start"` with `shell` and a `wait_for` literal (or array of literals for OR matching) / `wait_regex` (add `interactive: true` for a REPL/debugger), then `action: "status"` for new output (stderr lines start `err| `; silent running polls report live process count, CPU delta, and open sockets via `procinfo`), `action: "send"` to deliver stdin/`eof`/`signal`/`resize`, and `action: "stop"` when done.
 
-## Guarded reads, edits, writes and runs
+## Guarded reads, edits, writes, runs, and multi-stage Lua
 
-Four tools wrap the packaged busybox agent applets. Each exists because the built-in
+Five tools wrap the packaged busybox agent applets. Each exists because the built-in
 it resembles cannot do one thing:
 
 | need | tool | why not the built-in |
 |---|---|---|
-| read a file you are about to edit | `busybox_peek` | returns the file sha256 with the lines, so a later edit can be refused if the file moved |
-| edit with a version guard | `busybox_replace` | a stale sha256 is `STALE_INPUT` and the file stays byte-identical; `dry_run` prints the diff; multi-edit batches run atomically under one lock (`atomic: true`) |
+| collapse a multi-stage task into one call | `busybox_lua` | embedded Lua 5.4 + 12 native C `bb.*` helpers (JSON, PCRE2, SQLite 3, tree-sitter, Zstd, SHA-256, glob, atomic `bb.writefile`) + managed-PATH `io.popen`, ~10ms startup, `effects: true` audit (see `busybox-lua`) |
+| read a file you are about to edit | `busybox_peek` | returns the file sha256 with the lines; supports relative spans (`lines: "700:+45"`), asymmetric `before`/`after` around matches, and byte budgets |
+| edit with a version guard | `busybox_replace` | a stale sha256 is `STALE_INPUT` and the file stays byte-identical; supports `all: true`, `regex: true` (`$1`/`\1` backrefs), multi-file atomic `files: [{path, edits}]`, `dry_run` diff, and multiline `NOT_FOUND` diff hints |
 | create or overwrite a file safely | `busybox_writefile` | `must_not_exist: true` refuses clobbering (`ALREADY_EXISTS`); `sha256` guards full overwrites (`STALE_INPUT`); atomic temp+rename and `dry_run` |
 | run something whose output you may need twice | `busybox_run` | stdout and stderr go to artifacts, so `run_id` retrieves lines the bounded view left out; a nonzero `exit_code` is the command status, not a tool failure |
 

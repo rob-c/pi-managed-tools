@@ -598,4 +598,255 @@ describe("end-to-end against real upcoming busybox binary", { skip: !hasNextBin 
 			assert.ok(appletsSkill.includes(feature) || refSkill.includes(feature), `skills missing feature ${feature}`);
 		}
 	});
+
+	test("busybox 0.8.1+ sh quoted heredocs preserve braces and commas without 0x81 CTLESC bytes", () => {
+		const bb = join(binDir, "busybox");
+		const dq = execFileSync(bb, ["sh", "-c", 'cat <<"EOF"\nimport { a, b } from "c";\nEOF']);
+		assert.equal(dq.includes(0x81), false, "no CTLESC byte in double-quoted heredoc");
+		assert.equal(dq.toString("utf8"), 'import { a, b } from "c";\n');
+
+		const sq = execFileSync(bb, ["sh", "-c", "cat <<'EOF'\n{ a, b }\nEOF"]);
+		assert.equal(sq.includes(0x81), false, "no CTLESC byte in single-quoted heredoc");
+		assert.equal(sq.toString("utf8"), "{ a, b }\n");
+	});
+
+	test("busybox 0.8.1+/0.8.2+ replace renders NOT_FOUND multiline diff hints and supports all: true", async () => {
+		const file = join(workDir, "r082.txt");
+		writeFileSync(file, "alpha\n  beta\ngamma\nalpha\n");
+
+		// NOT_FOUND multiline divergence renders first_diff_line + expected/actual + nearest lines.
+		const miss = await tools.busybox_replace.execute("m1", {
+			path: file,
+			edits: [{ old: "alpha\n  BETA\ngamma", new: "x" }],
+		});
+		assert.equal(miss.isError, true);
+		assert.match(miss.content[0].text, /NOT_FOUND/);
+		assert.match(miss.content[0].text, /First divergence at line 2/);
+		assert.match(miss.content[0].text, /Nearest lines:/);
+
+		// Single-edit all: true replaces every occurrence via --all.
+		const allOne = await tools.busybox_replace.execute("a1", {
+			path: file,
+			edits: [{ old: "alpha", new: "ALPHA", all: true }],
+		});
+		assert.equal(allOne.isError, false);
+		assert.equal(allOne.details?.changed, true);
+		assert.equal(readFileSync(file, "utf8"), "ALPHA\n  beta\ngamma\nALPHA\n");
+
+		// Multi-edit transactional all: true (expect: -1) replaces all occurrences atomically.
+		const allTx = await tools.busybox_replace.execute("a2", {
+			path: file,
+			edits: [
+				{ old: "ALPHA", new: "omega", all: true },
+				{ old: "gamma", new: "GAMMA" },
+			],
+		});
+		assert.equal(allTx.isError, false);
+		assert.equal(allTx.details?.atomic, true);
+		assert.equal(readFileSync(file, "utf8"), "omega\n  beta\nGAMMA\nomega\n");
+	});
+
+	test("busybox 0.8.2 peek supports A:+N relative spans and asymmetric before/after context", async () => {
+		const file = join(workDir, "p082.txt");
+		writeFileSync(file, "L1\nL2\nTARGET\nL4\nL5\nL6\n");
+
+		const rel = await tools.busybox_peek.execute("p1", { path: file, lines: "2:+2" });
+		assert.equal(rel.isError, false);
+		assert.match(rel.content[0].text, /2 \| L2/);
+		assert.match(rel.content[0].text, /3 \| TARGET/);
+		assert.match(rel.content[0].text, /4 \| L4/);
+		assert.doesNotMatch(rel.content[0].text, /5 \| L5/);
+
+		const asym = await tools.busybox_peek.execute("p2", { path: file, around: "TARGET", before: 1, after: 2 });
+		assert.equal(asym.isError, false);
+		assert.match(asym.content[0].text, /2 \| L2/);
+		assert.match(asym.content[0].text, /3 \| TARGET/);
+		assert.match(asym.content[0].text, /5 \| L5/);
+		assert.doesNotMatch(asym.content[0].text, /1 \| L1/);
+		assert.doesNotMatch(asym.content[0].text, /6 \| L6/);
+	});
+
+	test("busybox 0.8.2 run prune hygiene, compact stamps, ast def indentation/suggestions, and IDLE diagnostics", async () => {
+		const bb = join(binDir, "busybox");
+		const { parseHeader, parseDurationMs, parseTimeline, outcomeNotice } = await import("../src/timing.ts");
+		const { hasTimeline, stripTimeline } = await import("../src/display.ts");
+		const { isExternalWorkCommand } = await import("../src/wrap.ts");
+
+		// Quiet --prune (no pruned=0 keep=N line) + --compact-stamps + --compact-header parsed & stripped cleanly.
+		const runDir = join(workDir, "runs-082");
+		const compact = execFileSync(
+			bb,
+			["run", "--dir", runDir, "-t", "--compact-header", "--compact-stamps", "--prune", "200", "--prune-age", "7200", "--", "/bin/sh", "-c", "echo one; echo two >&2"],
+			{ encoding: "utf8" },
+		);
+		assert.doesNotMatch(compact, /pruned=0 keep=/);
+		const ch = parseHeader(compact);
+		assert.equal(ch?.exitCode, 0);
+		assert.equal(ch?.linesTotal, 2);
+		assert.equal(ch?.truncated, false);
+		assert.equal(parseDurationMs(compact), ch?.durationMs);
+		assert.equal(hasTimeline(compact), true);
+		const samples = parseTimeline(compact);
+		assert.equal(samples.length, 2);
+		assert.equal(samples[0]?.stream, "out");
+		assert.equal(samples[1]?.stream, "err");
+		assert.equal(stripTimeline(compact), "one\ntwo");
+
+		// wrapCommand emits --compact-header / --stamp compact and classifies docker exec as external work.
+		const wrappedCompact = wrapCommand("echo hi", {
+			busybox: bb,
+			shell: "/bin/bash",
+			verbosity: "normal",
+			compactHeader: true,
+			compactStamps: true,
+			noEnv: true,
+		});
+		assert.match(wrappedCompact ?? "", /--stamp compact --compact-header/);
+		assert.equal(isExternalWorkCommand("docker exec dirac-client bash -lc 'python3 run.py'"), true);
+
+		// IDLE text header (both classic and compact) carries idle_cpu_resets and children; outcomeNotice surfaces them.
+		let idleOut = "";
+		try {
+			execFileSync(bb, ["run", "--dir", runDir, "-t", "--compact-header", "-W", "1", "--", "/bin/sh", "-c", "sleep 3"], { encoding: "utf8" });
+		} catch (error) {
+			idleOut = String((error as { stdout?: string }).stdout ?? "");
+		}
+		const hdr = parseHeader(idleOut);
+		assert.equal(hdr?.idle, true);
+		assert.equal(hdr?.idleCpuResets, 0);
+		assert.ok((hdr?.children ?? 0) >= 1, `expected children>=1 in header: ${idleOut}`);
+		const notice = outcomeNotice(idleOut, 120, 1, { isCpuAware: true }) ?? "";
+		assert.match(notice, /Pre-kill snapshot: \d+ live child process/);
+
+		// ast def preserves leading indentation & decorators and returns suggestions on miss.
+		const py = join(workDir, "sample.py");
+		writeFileSync(py, "class Box:\n    @staticmethod\n    def compute(x):\n        return x + 1\n");
+		const defOut = JSON.parse(execFileSync(bb, ["ast", "def", py, "Box.compute", "-F", "json"], { encoding: "utf8" })) as {
+			matches?: Array<{ scope?: string; text?: string }>;
+		};
+		assert.equal(defOut.matches?.[0]?.scope, "Box");
+		assert.match(defOut.matches?.[0]?.text ?? "", /^    @staticmethod\n    def compute\(x\):/);
+		let missOut = "";
+		try {
+			execFileSync(bb, ["ast", "def", py, "Box.comput", "-F", "json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+		} catch (error) {
+			missOut = String((error as { stdout?: string }).stdout ?? "");
+		}
+		assert.match(missOut, /suggestions/);
+	});
+
+	test("busybox_lua runs multi-stage bb.* scripts with args, stdin, effects, file mode, and guard detection", async () => {
+		const luaHit = detectToolAsCommand("busybox_lua -e 'print(1)'");
+		assert.equal(luaHit?.name, "busybox_lua");
+		assert.match(toolCommandReason(luaHit!), /busybox_lua/);
+
+		const luaDir = join(workDir, "lua-stage");
+		mkdirSync(luaDir, { recursive: true });
+		writeFileSync(join(luaDir, "a.json"), JSON.stringify({ name: "alpha", score: 10 }));
+		writeFileSync(join(luaDir, "b.json"), JSON.stringify({ name: "beta", score: 25 }));
+
+		const res = await tools.busybox_lua.execute("l1", {
+			cwd: luaDir,
+			args: ["summary.json"],
+			stdin: "from-stdin",
+			effects: true,
+			code: [
+				"local stmts = { 'CREATE TABLE items(name TEXT, score INT);' }",
+				"for _, p in ipairs(bb.glob('*.json')) do",
+				"  local obj = assert(bb.json_decode(assert(bb.readfile(p))))",
+				"  stmts[#stmts + 1] = string.format(\"INSERT INTO items VALUES ('%s', %d);\", obj.name, obj.score)",
+				"end",
+				"stmts[#stmts + 1] = 'SELECT name, score FROM items ORDER BY score DESC;'",
+				"local rows = assert(bb.sqlite_query(':memory:', table.concat(stmts, '\\n')))",
+				"local payload = bb.json_encode({ stdin = io.read('*a'), top = rows[1].name, count = #rows })",
+				"assert(bb.writefile(arg[1], payload))",
+				"print(payload)",
+			].join("\n"),
+		});
+		assert.equal(res.isError, false, res.content[0].text);
+		assert.match(res.content[0].text, /"top":"beta"/);
+		assert.match(res.content[0].text, /"stdin":"from-stdin"/);
+		assert.match(res.content[0].text, /summary\.json/);
+		assert.deepEqual(res.details?.paths, ["summary.json"]);
+
+		const failFile = join(luaDir, "fail.lua");
+		writeFileSync(failFile, "error('lua-boom')\n");
+		const failRes = await tools.busybox_lua.execute("l2", { file: failFile, cwd: luaDir });
+		assert.equal(failRes.isError, true);
+		assert.match(failRes.content[0].text, /lua-boom/);
+	});
+
+	test("busybox_replace supports 0.8.2 regex backreferences ($1/\\1) and atomic multi-file files batches", async () => {
+		const f1 = join(workDir, "mf1.txt");
+		const f2 = join(workDir, "mf2.txt");
+		writeFileSync(f1, "val=10\nval=20\n");
+		writeFileSync(f2, "hello world\n");
+
+		// Regex capture expansion with all: true
+		const rx = await tools.busybox_replace.execute("r1", {
+			path: f1,
+			edits: [{ old: "val=([0-9]+)", new: "v:$1", regex: true, all: true }],
+		});
+		assert.equal(rx.isError, false, rx.content[0].text);
+		assert.equal(readFileSync(f1, "utf8"), "v:10\nv:20\n");
+
+		// Multi-file atomic batch rollback when file 2 fails -> file 1 stays unchanged!
+		const rollback = await tools.busybox_replace.execute("r2", {
+			files: [
+				{ path: f1, edits: [{ old: "v:10", new: "CHANGED" }] },
+				{ path: f2, edits: [{ old: "NO_SUCH_TEXT", new: "x" }] },
+			],
+		});
+		assert.equal(rollback.isError, true);
+		assert.equal(readFileSync(f1, "utf8"), "v:10\nv:20\n");
+
+		// Multi-file atomic batch success across both files
+		const okBatch = await tools.busybox_replace.execute("r3", {
+			files: [
+				{ path: f1, edits: [{ old: "v:10", new: "V10" }] },
+				{ path: f2, edits: [{ old: "world", new: "WORLD" }] },
+			],
+		});
+		assert.equal(okBatch.isError, false, okBatch.content[0].text);
+		assert.deepEqual(okBatch.details?.paths, [f1, f2]);
+		assert.equal(readFileSync(f1, "utf8"), "V10\nv:20\n");
+		assert.equal(readFileSync(f2, "utf8"), "hello WORLD\n");
+	});
+
+	test("busybox_job supports multi-literal wait_for OR, wait_regex, and procinfo liveness on silent polls", async () => {
+		// Multi-literal OR match: second branch triggers immediately
+		const orStart = await tools.busybox_job.execute("j_or", {
+			action: "start",
+			shell: "sleep 0.1; echo FATAL_BOOT",
+			wait_for: ["READY", "FATAL_BOOT"],
+			wait_s: 3,
+		});
+		assert.equal(orStart.isError, false, orStart.content[0].text);
+		assert.match(orStart.content[0].text, /wait_for: `FATAL_BOOT` appeared/);
+
+		// Regex wait_regex + live procinfo liveness on silent running status poll
+		const rxStart = await tools.busybox_job.execute("j_rx", {
+			action: "start",
+			shell: "sleep 1.2; echo 'executeCommand(ok)'; sleep 2",
+			wait_s: 0.2,
+		});
+		const jid = String(rxStart.details?.job ?? "");
+		assert.ok(jid);
+		try {
+			// Silent running poll should emit liveness line from procinfo
+			const silent = await tools.busybox_job.execute("j_live", { action: "status", job: jid, wait_s: 0.1 });
+			assert.match(silent.content[0].text, /liveness: \d+ process/);
+
+			// Regex wait catches executeCommand(
+			const matched = await tools.busybox_job.execute("j_wait", {
+				action: "status",
+				job: jid,
+				wait_regex: "executeCommand\\(|never authorized",
+				wait_s: 3,
+			});
+			assert.match(matched.content[0].text, /wait_regex: `executeCommand\(` appeared/);
+		} finally {
+			await tools.busybox_job.execute("j_stop", { action: "stop", job: jid });
+		}
+	});
 });

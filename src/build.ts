@@ -70,6 +70,12 @@ export interface BuildProbe {
 	job: boolean;
 	/** Includes the guarded atomic `writefile` applet. */
 	writefile: boolean;
+	/** Includes the embedded Lua 5.4 (`lua`) applet with `bb.*` helpers. */
+	lua: boolean;
+	/** Includes `procinfo` (`--tree`, `--fds` with socket endpoints in 0.8.2+). */
+	procinfo: boolean;
+	/** Supports 0.8.2+ `run --compact-header` and `--stamp compact`. */
+	compactHeader: boolean;
 	/** `tree` supports standard flags (`-L`, `-a`, `-d`, `-I`, `-J`, `--gitignore`, `--noreport`). */
 	treeFlags: boolean;
 	/** False when a pseudo-terminal was wanted and refused: commands run on plain pipes. */
@@ -116,6 +122,14 @@ export async function probeBuild(options: { binDir: string; wantPty: boolean; si
 	const features = Array.isArray(caps.json?.features) ? caps.json.features.filter((item): item is string => typeof item === "string") : [];
 	const stampNs = features.includes("stamp-ns");
 	const idleTimeout = features.includes("idle-timeout");
+	const runHelp = await runApplet({
+		binDir: options.binDir,
+		applet: "run",
+		args: ["--help"],
+		timeoutMs: 5_000,
+		signal: options.signal,
+	});
+	const compactHeader = `${runHelp.stdout}\n${runHelp.stderr}`.includes("--compact-header");
 	const base = {
 		features,
 		stampNs,
@@ -128,6 +142,9 @@ export async function probeBuild(options: { binDir: string; wantPty: boolean; si
 		logFollow: features.includes("log-follow"),
 		job: features.includes("job"),
 		writefile: features.includes("writefile"),
+		lua: features.includes("lua"),
+		procinfo: features.includes("procinfo"),
+		compactHeader,
 		treeFlags: features.includes("tree-flags"),
 	};
 

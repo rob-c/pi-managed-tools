@@ -21,7 +21,8 @@
  * session start machinery. Every guarantee they expose belongs to the binary; this
  * module only builds argv, parses JSON and renders text.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { blockReason, guardEnabled, guardVerdict, toolCommandReason, toolCommandVerdict, waitReason, waitVerdict } from "./guard.ts";
@@ -41,11 +42,13 @@ import {
 	peekArgs,
 	type PeekPayload,
 	replaceAtomicRequestBody,
+	replaceFilesRequestBody,
 	replaceOneArgs,
 	replaceRequestBody,
 	replaceRequestArgs,
 	replaceResults,
 	type ReplaceEdit,
+	type ReplaceFileBatch,
 	type ReplacePayload,
 	resolveVersion,
 	runAppletJson,
@@ -91,6 +94,7 @@ interface CachedCaps {
 	runReady: boolean;
 	writefile: boolean;
 	logFollow: boolean;
+	lua: boolean;
 }
 
 export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
@@ -109,9 +113,10 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 							runReady: list.includes("run-ready"),
 							writefile: list.includes("writefile"),
 							logFollow: list.includes("log-follow"),
+							lua: list.includes("lua"),
 						};
 					},
-					() => ({ idleCpu: false, runReady: false, writefile: false, logFollow: false }),
+					() => ({ idleCpu: false, runReady: false, writefile: false, logFollow: false, lua: false }),
 				),
 			};
 		}
@@ -123,7 +128,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 		description:
 			"Read a file through the packaged `busybox peek`: numbered lines, an explicit byte budget, and the file's sha256 version " +
 			"taken from the same bytes that were printed. " +
-			"'lines' takes a 1-based inclusive range (120:180, 7, :40); 'around' takes a literal string (or a regex with regex=true) and merges overlapping windows; " +
+			"'lines' takes a 1-based inclusive range (120:180, 120:+40 relative span, 7, :40); 'around' takes a literal string (or a regex with regex=true) with optional 'context' or asymmetric 'before'/'after' and merges overlapping windows; " +
 			"'max_bytes' caps the returned bytes and a truncated answer carries a 'next' byte offset to continue from, so nothing is skipped. " +
 			"Binary files are reported, not dumped. Use it instead of read when the version must guard a later busybox_replace, or when the answer must fit a byte budget.",
 		promptSnippet: "Read a file with a version hash, line range and byte budget (busybox peek)",
@@ -132,9 +137,11 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "File to read." }),
-			lines: Type.Optional(Type.String({ description: "1-based inclusive range: 'A:B', 'A' or ':B'." })),
+			lines: Type.Optional(Type.String({ description: "1-based range: 'A:B', 'A:+N' (relative span), 'A' or ':B'." })),
 			around: Type.Optional(Type.String({ description: "Show windows around each match of this literal string." })),
-			context: Type.Optional(Type.Number({ description: "Context lines for around (default 10)." })),
+			context: Type.Optional(Type.Number({ description: "Symmetric context lines for around (default 10)." })),
+			before: Type.Optional(Type.Number({ description: "Lines before each around match (overrides context before)." })),
+			after: Type.Optional(Type.Number({ description: "Lines after each around match (overrides context after)." })),
 			regex: Type.Optional(Type.Boolean({ description: "Treat 'around' as a POSIX extended regex." })),
 			from_byte: Type.Optional(
 				Type.Number({ description: "Continue at this byte offset (the 'next' value of a truncated read)." }),
@@ -172,24 +179,46 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 		name: "busybox_replace",
 		label: "BusyBox Replace",
 		description:
-			"Replace exact text in one file through `busybox replace`: each write is atomic, and several edits are applied together transactionally (or preflighted as a dry run on older builds), so an edit that would not apply leaves the file untouched. " +
+			"Replace exact text (or POSIX ERE regex with `regex: true` and `\\1`–`\\9`/`$1`–`$9` capture-group expansion on 0.8.2+) in one file — or across several files atomically with `files` — through `busybox replace`: each write is atomic, and several edits are applied together transactionally so an edit that would not apply leaves files untouched. " +
 			"A mismatched 'sha256' (from busybox_peek: the full hash or the short prefix it printed) is refused as STALE_INPUT rather than applied. " +
-			"Each item in 'edits' uses keys `old` and `new` (NOT `oldText`/`newText`) and an optional `expect` match count (default 1); fewer or more matches leaves the file byte-identical and reports the candidate lines. " +
-			"Literal matching only. 'dry_run' prints a bounded diff and writes nothing. " +
-			"Use it over edit when you have a version hash to guard against, or when several edits must succeed or fail together.",
-		promptSnippet: "Guarded, transactional literal replacement with edits:[{old,new}] (busybox replace)",
+			"Each item in 'edits' uses keys `old` and `new` (NOT `oldText`/`newText`), optional `expect` (default 1) or `all: true` (>= 1 match), and optional `regex: true`. " +
+			"'dry_run' prints a bounded diff and writes nothing. " +
+			"Use it over edit when you have a version hash to guard against, when applying regex/all/multi-file edits atomically, or when several edits must succeed or fail together.",
+		promptSnippet: "Guarded, transactional literal/regex replacement across one or multiple files (busybox replace)",
 		promptGuidelines: [
-			"Prefer busybox_replace over edit when a sha256 version from busybox_peek is available or when applying multiple edits atomically: pass edits:[{old, new}] (not oldText/newText); dry_run gives a diff without writing.",
+			"Prefer busybox_replace over edit (or python3 scripts) when a sha256 version from busybox_peek is available, when using all:true or regex:true ($1/\\1 backrefs), or when applying multiple edits atomically across one file (path+edits) or several files (files:[{path,edits}]): pass edits:[{old, new}] (not oldText/newText); dry_run gives a diff without writing.",
 		],
 		parameters: Type.Object({
-			path: Type.String({ description: "File to edit." }),
-			edits: Type.Array(
-				Type.Object({
-					old: Type.String({ description: "Exact text to replace (key is 'old', not 'oldText')." }),
-					new: Type.String({ description: "Replacement text (key is 'new', not 'newText'; empty deletes)." }),
-					expect: Type.Optional(Type.Number({ description: "Required match count (default 1)." })),
-				}),
-				{ description: "Edits validated against the file before any write; each item has keys `old` and `new`." },
+			path: Type.Optional(Type.String({ description: "File to edit (single-file form; mutually exclusive with 'files')." })),
+			edits: Type.Optional(
+				Type.Array(
+					Type.Object({
+						old: Type.String({ description: "Exact text to replace, or POSIX ERE regex when regex=true (key is 'old', not 'oldText')." }),
+						new: Type.String({ description: "Replacement text (key is 'new', not 'newText'; supports \\1–\\9 and $1–$9 when regex=true; empty deletes)." }),
+						expect: Type.Optional(Type.Number({ description: "Required match count (default 1; -1 replaces all)." })),
+						all: Type.Optional(Type.Boolean({ description: "Replace all occurrences (requires >= 1 match)." })),
+						regex: Type.Optional(Type.Boolean({ description: "Treat 'old' as a POSIX extended regex and expand \\1–\\9 / $1–$9 in 'new'." })),
+					}),
+					{ description: "Edits validated against the file before any write; each item has keys `old` and `new`." },
+				),
+			),
+			files: Type.Optional(
+				Type.Array(
+					Type.Object({
+						path: Type.String({ description: "File path in this multi-file atomic batch." }),
+						sha256: Type.Optional(Type.String({ description: "Optional per-file content version from busybox_peek (full or short prefix)." })),
+						edits: Type.Array(
+							Type.Object({
+								old: Type.String({ description: "Text or POSIX ERE regex (when regex=true) to replace." }),
+								new: Type.String({ description: "Replacement text (supports \\1–\\9 / $1–$9 when regex=true)." }),
+								expect: Type.Optional(Type.Number({ description: "Required match count (default 1; -1 replaces all)." })),
+								all: Type.Optional(Type.Boolean({ description: "Replace all occurrences (requires >= 1 match)." })),
+								regex: Type.Optional(Type.Boolean({ description: "Treat 'old' as a POSIX extended regex." })),
+							}),
+						),
+					}),
+					{ description: "Multi-file preflight-all-then-commit batch (0.8.2+; mutually exclusive with top-level 'path'/'edits')." },
+				),
 			),
 			sha256: Type.Optional(
 				Type.String({
@@ -202,6 +231,63 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			max_diff_bytes: Type.Optional(Type.Number({ description: "Cap the printed diff (default 4096)." })),
 		}),
 		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			// Multi-file atomic batch form (busybox 0.8.2+ `{"files":[...]}`).
+			if (params.files !== undefined) {
+				if (params.path !== undefined || params.edits !== undefined) {
+					return { content: [{ type: "text", text: "give either 'files' (multi-file batch) or 'path' + 'edits' (single file), not both" }], details: undefined, isError: true };
+				}
+				if (params.files.length === 0 || params.files.some((f) => f.edits.length === 0)) {
+					return { content: [{ type: "text", text: "files batch requires at least one file and at least one edit per file" }], details: undefined, isError: true };
+				}
+				const resolvedFiles: ReplaceFileBatch[] = [];
+				const allPaths = params.files.map((f) => f.path);
+				for (const entry of params.files) {
+					let wanted = entry.sha256?.replace(/^sha256:/, "");
+					if (wanted && wanted.length < 64) {
+						const current = await contentVersion({ binDir, path: entry.path, signal });
+						if (current.error) {
+							return { content: [{ type: "text", text: `${entry.path}: ${current.error}\nNo files changed.` }], details: { paths: allPaths, changed: false }, isError: true };
+						}
+						const resolved = resolveVersion(wanted, current.version);
+						if (!resolved.ok) {
+							return {
+								content: [
+									{
+										type: "text",
+										text: `${entry.path}: STALE_INPUT: content version is ${current.version ?? "unknown"}\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.`,
+									},
+								],
+								details: { paths: allPaths, changed: false, currentVersion: current.version },
+								isError: true,
+							};
+						}
+						wanted = resolved.full;
+					}
+					resolvedFiles.push({ path: entry.path, ...(wanted ? { sha256: wanted } : {}), edits: entry.edits as ReplaceEdit[] });
+				}
+				const result = await runAppletJson<ReplacePayload>({
+					binDir,
+					applet: "replace",
+					args: replaceRequestArgs({ dry_run: params.dry_run, follow: params.follow, max_diff_bytes: params.max_diff_bytes, requestPath: "-" }),
+					stdin: replaceFilesRequestBody(resolvedFiles),
+					signal,
+					timeoutMs: 60_000,
+				});
+				const failure = describeAppletFailure(result);
+				const payload = result.json;
+				const isError = failure !== undefined || (result.status ?? 0) !== 0 || payload?.error !== undefined;
+				const changed = !isError && params.dry_run !== true && replaceResults(payload ?? { schema: 1 }).some((r) => r.changed !== false && r.status === "ok");
+				return {
+					content: [{ type: "text", text: failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true, atomic: true }) : "replace printed no result") }],
+					details: { paths: allPaths, changed, atomic: true, replace: payload ?? undefined, exit: result.status },
+					isError,
+				};
+			}
+
+			if (!params.path) {
+				return { content: [{ type: "text", text: "replace needs 'path' + 'edits' (or 'files')" }], details: undefined, isError: true };
+			}
+			const targetPath = params.path;
 			const edits = params.edits ?? [];
 			if (edits.length === 0) {
 				return { content: [{ type: "text", text: "replace needs at least one edit" }], details: undefined, isError: true };
@@ -211,10 +297,10 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			// resolved against the file as it stands now, and the applet then compares the
 			// full value under its own lock.
 			if (wanted && wanted.length < 64) {
-				const current = await contentVersion({ binDir, path: params.path, signal });
+				const current = await contentVersion({ binDir, path: targetPath, signal });
 				if (current.error) {
 					return {
-						content: [{ type: "text", text: `${params.path}: ${current.error}\nNo files changed.` }],
+						content: [{ type: "text", text: `${targetPath}: ${current.error}\nNo files changed.` }],
 						details: undefined,
 						isError: true,
 					};
@@ -226,11 +312,11 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 							{
 								type: "text",
 								text:
-									`${params.path}: STALE_INPUT: content version is ${current.version ?? "unknown"}` +
+									`${targetPath}: STALE_INPUT: content version is ${current.version ?? "unknown"}` +
 									"\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.",
 							},
 						],
-						details: { paths: [params.path], changed: false, currentVersion: current.version },
+						details: { paths: [targetPath], changed: false, currentVersion: current.version },
 						isError: true,
 					};
 				}
@@ -242,23 +328,23 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 			try {
 				let argsOut: string[];
 				if (edits.length === 1) {
-					argsOut = replaceOneArgs({ ...params, path: params.path, edit: edits[0] as ReplaceEdit, sha256: wanted });
+					argsOut = replaceOneArgs({ ...params, path: targetPath, edit: edits[0] as ReplaceEdit, sha256: wanted });
 				} else {
 					const caps = await getCaps();
 					if (caps.runReady) {
 						// Native transactional multi-edit: checks `sha256` and every edit under one
 						// `flock`, rolling back completely if any edit fails — one spawn, no temp file.
 						atomicTx = true;
-						requestStdin = replaceAtomicRequestBody(params.path, edits as ReplaceEdit[], wanted);
+						requestStdin = replaceAtomicRequestBody(targetPath, edits as ReplaceEdit[], wanted);
 						argsOut = replaceRequestArgs({ ...params, requestPath: "-" });
 					} else {
 						// Older build (<= 0.7.0): several edits go through a temp --request file,
 						// which re-reads the file per edit; check sha256 and dry-run first.
 						if (wanted) {
-							const current = await contentVersion({ binDir, path: params.path, signal });
+							const current = await contentVersion({ binDir, path: targetPath, signal });
 							if (current.error) {
 								return {
-									content: [{ type: "text", text: `${params.path}: ${current.error}\nNo files changed.` }],
+									content: [{ type: "text", text: `${targetPath}: ${current.error}\nNo files changed.` }],
 									details: undefined,
 									isError: true,
 								};
@@ -269,16 +355,16 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 										{
 											type: "text",
 											text:
-												`${params.path}: STALE_INPUT: content version is ${current.version}` +
+												`${targetPath}: STALE_INPUT: content version is ${current.version}` +
 												"\nNo files changed. Re-read it with busybox_peek (not read/sed) to refresh sha256, or omit sha256 if you already verified the target lines.",
 										},
 									],
-									details: { paths: [params.path], changed: false, currentVersion: current.version },
+									details: { paths: [targetPath], changed: false, currentVersion: current.version },
 									isError: true,
 								};
 							}
 						}
-						request = writeRequestFile(replaceRequestBody(params.path, edits));
+						request = writeRequestFile(replaceRequestBody(targetPath, edits as ReplaceEdit[]));
 						argsOut = replaceRequestArgs({ ...params, requestPath: request.path });
 						if (params.dry_run !== true) {
 							// The applet applies a batch one edit at a time. Checked first as a dry run: if any
@@ -295,7 +381,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 							const wouldFail = check.json ? replaceResults(check.json).some((each) => each.status !== "ok") : false;
 							if (checkFailure !== undefined || check.json?.error !== undefined || wouldFail) {
 								const rendered = checkFailure ?? (check.json ? formatReplace(check.json, { dryRun: true }) : "replace printed no result");
-								const suffix = rendered.includes("The candidates, so you can widen") ? "" : ambiguousContexts(rendered, params.path);
+								const suffix = rendered.includes("The candidates, so you can widen") ? "" : ambiguousContexts(rendered, targetPath);
 								return {
 									content: [
 										{
@@ -303,7 +389,7 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 											text: `${rendered}${suffix}\nNo files changed: the edits were checked together before any was written.`,
 										},
 									],
-									details: { paths: [params.path], changed: false, replace: check.json ?? undefined, exit: check.status, preflight: true },
+									details: { paths: [targetPath], changed: false, replace: check.json ?? undefined, exit: check.status, preflight: true },
 									isError: true,
 								};
 							}
@@ -326,9 +412,9 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 					content: [{ type: "text", text: (() => {
 						const shown = failure ?? (payload ? formatReplace(payload, { dryRun: params.dry_run === true, atomic: atomicTx }) : "replace printed no result");
 						// Newer builds embed `candidate_lines` in JSON, already rendered by formatReplace().
-						return shown.includes("The candidates, so you can widen") ? shown : shown + ambiguousContexts(shown, params.path);
+						return shown.includes("The candidates, so you can widen") ? shown : shown + ambiguousContexts(shown, targetPath);
 					})() }],
-					details: { paths: [params.path], changed, replace: payload ?? undefined, exit: result.status, ...(atomicTx ? { atomic: true } : {}) },
+					details: { paths: [targetPath], changed, replace: payload ?? undefined, exit: result.status, ...(atomicTx ? { atomic: true } : {}) },
 					isError,
 				};
 			} finally {
@@ -599,6 +685,8 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 					effects: params.effects === true,
 					...(live?.readyFile ? { ready_file: live.readyFile } : {}),
 				}),
+				// Forward cwd to the spawned `run` process too so `-x/--effects` scans the target cwd.
+				...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
 				// `run` passes its own stdin on to the child, through the pty or not, and ends
 				// it with end-of-file; with nothing given the child reads end-of-file at once.
 				...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
@@ -630,6 +718,104 @@ export function registerAgentTools(pi: ExtensionAPI, binDir: string): void {
 				details: { paths: touchedPaths, run: payload ?? undefined, exit: result.status, salvaged: result.json === undefined && payload !== undefined },
 				isError: wrapperFailed,
 			};
+		},
+	});
+
+	pi.registerTool({
+		name: "busybox_lua",
+		label: "BusyBox Lua",
+		description:
+			"Run an embedded Lua 5.4 script (with 12 native C `bb.*` helpers) to collapse multi-stage tasks into a single ~10ms call instead of chaining multiple tool calls or ad-hoc python3/node scripts. " +
+			"Built-in `bb` table: `bb.glob(pat)`, `bb.readfile(path)`, `bb.writefile(path, str)` (atomic temp+rename), `bb.sha256(str)`, `bb.json_decode(s)`, `bb.json_encode(v)`, `bb.pcre_match(pat, s [, icase])`, `bb.pcre_gsub(pat, s, repl [, icase])`, `bb.sqlite_query(db, sql)`, `bb.treesitter_sexp(lang, code)` (14 languages), `bb.zstd_compress(s [, lvl])`, `bb.zstd_decompress(s)`. " +
+			"Standard `io.popen` / `os.execute` inherit the managed PATH (`rg`, `fd`, `jq`, `yq`, `busybox`, etc.). " +
+			"Executes inside `busybox run` so stdout/stderr stay separate, oversized output is retrievable via `busybox_run` `run_id`, and `effects: true` reports all files created/changed/removed under `cwd`.",
+		promptSnippet: "Run multi-stage Lua 5.4 scripts with native bb.* JSON/PCRE2/SQLite/tree-sitter/zstd/atomic-write helpers",
+		promptGuidelines: [
+			"Use busybox_lua to collapse 2+ stage tasks (glob/scan -> read -> parse JSON/PCRE2/SQLite/tree-sitter -> transform/aggregate -> atomic bb.writefile or io.popen orchestration) into one fast call instead of chaining multiple tool calls or ad-hoc python3/node scripts (load the busybox-lua skill for bb.* recipes).",
+		],
+		parameters: Type.Object({
+			code: Type.Optional(Type.String({ description: "Inline Lua 5.4 source to execute (mutually exclusive with 'file'). No shell escaping required." })),
+			file: Type.Optional(Type.String({ description: "Path to a .lua script file to execute (mutually exclusive with 'code')." })),
+			args: Type.Optional(Type.Array(Type.String(), { description: "Positional arguments exposed to Lua as `arg[1..N]`." })),
+			stdin: Type.Optional(Type.String({ description: "Optional text piped into Lua's stdin (`io.read('*a')`)." })),
+			cwd: Type.Optional(Type.String({ description: "Working directory for the script." })),
+			timeout_s: Type.Optional(Type.Number({ description: "Wall-clock timeout in seconds (default 30, max 300)." })),
+			max_bytes: Type.Optional(Type.Number({ description: "Byte budget for the returned view (default 16384); full capture stays retrievable via busybox_run run_id." })),
+			effects: Type.Optional(Type.Boolean({ description: "Report files created, changed, or removed under `cwd` (default false)." })),
+		}),
+		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
+			if (params.code !== undefined && params.file !== undefined) {
+				return { content: [{ type: "text", text: "give either 'code' or 'file', not both" }], details: undefined, isError: true };
+			}
+			if (params.code === undefined && params.file === undefined) {
+				return { content: [{ type: "text", text: "busybox_lua requires 'code' (inline Lua source) or 'file' (path to a .lua script)" }], details: undefined, isError: true };
+			}
+			if (params.code !== undefined && params.code.trim().length === 0) {
+				return { content: [{ type: "text", text: "'code' is empty" }], details: undefined, isError: true };
+			}
+			const caps = await getCaps();
+			if (!caps.lua) {
+				return {
+					content: [{ type: "text", text: "installed busybox does not include `lua` - run managed_tools with action 'update'" }],
+					details: undefined,
+					isError: true,
+				};
+			}
+			const scriptArgs = Array.isArray(params.args) ? params.args.map(String) : [];
+			const requestedTimeout = typeof params.timeout_s === "number" && Number.isFinite(params.timeout_s) && params.timeout_s > 0 ? params.timeout_s : 30;
+			const timeoutS = Math.min(300, Math.max(1, Math.ceil(requestedTimeout)));
+			const maxBytes = typeof params.max_bytes === "number" && Number.isFinite(params.max_bytes) && params.max_bytes > 0 ? Math.floor(params.max_bytes) : 16_384;
+			const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
+			const idle = idleSecondsFor({
+				idleSeconds: readIdleTimeout(),
+				askedSeconds: timeoutS,
+				isCpuAware: caps.idleCpu,
+			});
+
+			let tempDir: string | undefined;
+			try {
+				let scriptPath = params.file as string;
+				if (params.code !== undefined) {
+					tempDir = mkdtempSync(join(tmpdir(), "pi-lua-"));
+					scriptPath = join(tempDir, "script.lua");
+					writeFileSync(scriptPath, params.code, { encoding: "utf-8", mode: 0o600 });
+				}
+				const result = await runAppletJson<RunPayload>({
+					binDir,
+					applet: "run",
+					args: runArgs({
+						argv: [busyboxBinaryPath(binDir), "lua", scriptPath, ...scriptArgs],
+						cwd,
+						timeout_s: timeoutS,
+						idle_s: idle,
+						max_bytes: maxBytes,
+						effects: params.effects === true,
+					}),
+					...(cwd !== undefined ? { cwd } : {}),
+					...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
+					signal,
+					timeoutMs: (timeoutS + 15) * 1000,
+				});
+				const payload = result.json ?? salvageRunPayload(result.stdout);
+				const failure = payload ? undefined : describeAppletFailure(result);
+				const failed =
+					failure !== undefined ||
+					payload?.status === "error" ||
+					payload?.timed_out === true ||
+					payload?.cancelled === true ||
+					payload?.error !== undefined ||
+					(payload?.exit_code !== undefined && payload.exit_code !== 0);
+				const touchedPaths = Array.isArray(payload?.effects)
+					? payload.effects.map((entry) => entry.path).filter((p): p is string => typeof p === "string")
+					: [];
+				return {
+					content: [{ type: "text", text: failure ?? (payload ? formatRun(payload, { idleSeconds: idle, cwd }) : "lua printed no result") }],
+					details: { paths: touchedPaths, run: payload ?? undefined, exit: result.status, salvaged: result.json === undefined && payload !== undefined },
+					isError: failed,
+				};
+			} finally {
+				if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+			}
 		},
 	});
 }

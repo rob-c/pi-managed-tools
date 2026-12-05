@@ -52,7 +52,7 @@ const WRAPPER_LINE = new RegExp(
  * `[00000.005868042 out] `), unpadded (`[0.005868042 out] `, `[1.225 out] `, 0.6.1 on),
  * and `[= out] ` for a line at the same offset as the one above (compactStamps).
  */
-const TIMELINE_PREFIX = /^(?:\[\+?\d+\.\d{3}s\] )?\[(?:\s*\d+\.\d{1,9}|=) (?:out|err)\] /;
+const TIMELINE_PREFIX = /^(?:\[\+?\d+\.\d{3}s\] )?\[(?:\s*\d+\.\d{1,9}s?|=) (?:out|err)\] /;
 /** The minimal form: `[0.012s] [out] line`, `[+0.512s] [err] line`, `[out] line`. */
 const MINIMAL_PREFIX = /^(?:\[\+?\d+\.\d{3}s\] )?\[(?:out|err)\] /;
 
@@ -62,6 +62,7 @@ export function hasTimeline(text: string): boolean {
 		TIMELINE_PREFIX.test(text) ||
 		MINIMAL_PREFIX.test(text) ||
 		/^timeline_lines=/m.test(text) ||
+		/^run=R\d+ exit=-?\d+ \d+ms lines=\d+/m.test(text) ||
 		/^--- timeline ---$/m.test(text)
 	);
 }

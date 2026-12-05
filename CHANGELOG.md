@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-05
+
+**BusyBox `0.8.1`/`0.8.2` integration, new `busybox_lua` tool, multi-file/regex `busybox_replace`, `busybox_job` OR/regex waiting + live `procinfo` liveness, and compact headless timeline framing.**
+
+- **New `busybox_lua` model tool (`src/agenttools.ts`, `src/build.ts`, `src/guard.ts`, `src/ledger.ts`, `skills/busybox-lua/SKILL.md`)**: runs inline `code` or a `.lua` `file` under `busybox lua` wrapped by `busybox run` (~10ms startup, 12 native C `bb.*` helpers, managed `PATH` inherited by `io.popen`, `args[]`, `stdin`, `cwd`, `effects: true` file auditing, and `busybox_run` `run_id` retrieval on oversized output); added `busybox_lua` to `PI_TOOL_NAMES`, `toolCallShape()`, and the `blocked-tool-command` guard.
+- **Upgraded `busybox_replace` (`src/agenttools.ts`, `src/agentops.ts`)**: added `all: true` (`--all` / `expect: -1` requiring >= 1 match), `regex: true` (POSIX ERE with `\1`–`\9` / `$1`–`$9` backreferences), multi-file preflight-all-then-commit `files: [{path, sha256?, edits}]`, and `0.8.1+`/`0.8.2+` `NOT_FOUND` diagnostics (`mismatch_hint` for CRLF/whitespace, `first_diff_line`/`expected_line`/`actual_line`, and `nearest_line_texts`).
+- **Upgraded `busybox_peek` (`src/agenttools.ts`, `src/agentops.ts`)**: added asymmetric `before`/`after` context around matches alongside relative spans (`lines: "700:+45"`).
+- **Upgraded `busybox_job` (`src/jobs.ts`)**: extended `wait_for` to accept a string or array of literals (OR semantics) and added `wait_regex`, reporting `matchedBy` when triggered; silent running `status` polls now attach live child process count, CPU time delta, and open socket endpoints via `busybox procinfo --tree --fds -F json`.
+- **Rich `0.8.2` `run` diagnostics & compact timeline mode (`src/timing.ts`, `src/display.ts`, `src/wrap.ts`, `src/extension.ts`, `src/build.ts`)**: parsed and rendered `idle_cpu_resets`, `child_exit_ms`, `children`, and `idle_wait` in both wrapped bash headers and `busybox_run` output; added `compactHeader` probing (`--compact-header` + `--stamp compact`, controlled via `PI_MANAGED_TOOLS_COMPACT_HEADER` / `managedTools.compactHeader`, defaulting ON in headless `!ctx.hasUI` sessions); supported `--compact-stamps` (`[0.024s out]`) in `timing.ts`; added `docker exec` and `podman exec` to `EXTERNAL_WORK`; forwarded `cwd` to spawned `busybox run` so `-x/--effects` scans the target directory.
+- **Docs, skills, & tests (`README.md`, `BUSYBOX-CONTRACT.md`, `skills/*`, `tests/*`)**: updated all skills, contract, and README references to BusyBox `0.8.2` and the five model tools + `busybox_job`; expanded live and unit tests in `tests/busybox-next.test.ts`, `tests/extension.test.ts`, and `tests/timing.test.ts`.
+
 ## [0.27.0] - 2026-12-05
 
 **Subagent/nesting correctness, headless (`!ctx.hasUI`) efficiency, structured `details`, and operational ergonomics.**

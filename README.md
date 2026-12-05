@@ -130,7 +130,7 @@ tools:
 | `miller` | [johnkerl/miller](https://github.com/johnkerl/miller) | `bash` only | `<agent dir>/bin/mlr` |
 | `sd` | [chmln/sd](https://github.com/chmln/sd) | `bash` only | `<agent dir>/bin/sd` |
 | `difftastic` | [Wilfred/difftastic](https://github.com/Wilfred/difftastic) | `bash` only | `<agent dir>/bin/difft` |
-| `busybox` | [rob-c/busybox-static](https://github.com/rob-c/busybox-static) | **every `bash` call**, plus four model tools + `busybox_job` | `<agent dir>/bin/busybox` (release 0.8.0: 311 applets on Darwin, 75 exposed by name in `<agent dir>/busybox-applets`) |
+| `busybox` | [rob-c/busybox-static](https://github.com/rob-c/busybox-static) | **every `bash` call**, plus five model tools + `busybox_job` | `<agent dir>/bin/busybox` (release 0.8.2: 311 applets on Darwin, 75 exposed by name in `<agent dir>/busybox-applets`) |
 
 That download logic lives in `dist/utils/tools-manager.js` of
 `@earendil-works/pi-coding-agent`: `ensureTool()` downloads the latest release
@@ -263,7 +263,7 @@ Four surfaces, in order of how reliably they reach the model:
    not do for one-liners.
 
 `/managed-tools status` reports how many absolute paths were rewritten this session,
-how many applet names are linked (75 with the default policy on 0.8.0), and what the installed
+how many applet names are linked (75 with the default policy on 0.8.2), and what the installed
 build says about itself (`busybox --caps`: version, applet count, features) — which is
 the only honest answer when a binary was installed by hand ahead of a release.
 
@@ -596,9 +596,9 @@ live stdin (`input`/`raw`/`eof` when started with `interactive: true`), signals 
 or PTY `resize` over `run --ctl`, and `stop` ends the whole process group. Jobs are stopped
 when the session ends; at most eight run at once.
 
-### Agent-facing applets and the four tools
+### Agent-facing applets and the five tools
 
-The packaged 0.8.0 build carries 44 agent-facing applets (plus embedded Lua 5.4, SQLite 3
+The packaged 0.8.2 build carries 44 agent-facing applets (plus embedded Lua 5.4, SQLite 3
 with JSON1/FTS5, zstd, PCRE2, libyaml, Mbed TLS 3.6, and 14 tree-sitter grammars), and they
 share one contract: text by default, `--format json` with `"schema":1` on request, explicit
 byte budgets, `shown_bytes`/`truncated` always reported, and exit codes that never use 124
@@ -621,14 +621,20 @@ or 128+N.
 | `plan` / `checkpoint` | task state under `.busybox-agent/plan.tsv` (`add`, `next`, `done`, `status`, atomic under a lock) and content-addressed file snapshots (`save`, `diff`, `restore --dry-run`) |
 | `check` / `diffstat` / `csv` / `column` / `file` | a `name\|command\|expected` case table, `+added -removed` + `--hunks` per file, CSV to TSV/NDJSON, column alignment, and magic-byte identification |
 
-Four of them are wrapped as model tools (alongside `busybox_job`), because the built-ins they
+Five of them are wrapped as model tools (alongside `busybox_job`), because the built-ins they
 resemble lack one concrete guarantee each:
 
+- **`busybox_lua`** — embedded Lua 5.4.7 with 12 native C `bb.*` helpers (JSON, PCRE2,
+  SQLite 3, tree-sitter AST across 14 languages, atomic `bb.writefile`, `bb.sha256`,
+  `bb.glob`, Zstd) and managed-PATH `io.popen` to collapse multi-stage tasks into one
+  ~10ms call with optional `effects: true` file-change auditing.
 - **`busybox_peek`** — a read that returns the file version, so the next edit can be
-  refused if the file moved underneath it. `read` is still the default for reading.
+  refused if the file moved underneath it; supports relative spans (`lines: "700:+45"`)
+  and asymmetric `before`/`after` context. `read` is still the default for reading.
 - **`busybox_replace`** — `edit` with a `sha256` precondition: a stale hash is
-  `STALE_INPUT` and the file stays byte-identical, `dry_run` returns the diff, and
-  multi-edit batches run atomically under one `flock` with rollback on failure. `edit` stays the default.
+  `STALE_INPUT` and the file stays byte-identical, `dry_run` returns the diff, supports
+  `all: true`, `regex: true` (`\1`–`\9`/`$1`–`$9` backrefs), multi-file atomic
+  `files: [{path, sha256?, edits}]`, and multiline `NOT_FOUND` diff diagnostics. `edit` stays the default.
 - **`busybox_writefile`** — `write` with `must_not_exist` (`ALREADY_EXISTS`) and `sha256`
   CAS (`STALE_INPUT`) preconditions, atomic temp+rename, and `dry_run`. `write` stays the default.
 - **`busybox_run`** — `bash` with retrievable evidence: the capture is complete even

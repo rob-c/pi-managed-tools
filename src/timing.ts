@@ -48,10 +48,10 @@ export interface TimelineSample {
  * return, which `.` does not match without it, and such a line would drop out of the
  * digest.
  */
-const TIMELINE_LINE = /^\[(?:\s*(\d+)\.(\d{1,9})|(=)) (out|err)\] (.*)$/s;
+const TIMELINE_LINE = /^\[(?:\s*(\d+)\.(\d{1,9})s?|(=)) (out|err)\] (.*)$/s;
 
-/** The wrapper's own summary line: `run=R12 exit_code=0 … duration_ms=328`. */
-const RUN_HEADER = /^run=R\d+ .*duration_ms=(\d+)/;
+/** The wrapper's own summary line: classic `duration_ms=328` or 0.8.2 compact `run=R12 exit=0 328ms lines=3`. */
+const RUN_HEADER = /^run=R\d+ (?:.*duration_ms=(\d+)|exit=-?\d+ (\d+)ms\b)/;
 
 /** Parse the text-mode timeline the bash wrapper produces. */
 export function parseTimeline(text: string): TimelineSample[] {
@@ -73,7 +73,7 @@ export function parseTimeline(text: string): TimelineSample[] {
 }
 
 /** A full stamp at the start of a line, and the offset inside it. */
-const FULL_STAMP = /^\[(\s*\d+\.\d{1,9}) (out|err)\] /;
+const FULL_STAMP = /^\[(\s*\d+\.\d{1,9}s?) (out|err)\] /;
 
 /**
  * Print an offset once per burst: a line that arrived at the same offset as the line
@@ -167,6 +167,14 @@ export interface RunHeader {
 	cancelled: boolean;
 	idle: boolean;
 	durationMs?: number;
+	/** Times CPU activity reset the idle watchdog (0.8.1+). */
+	idleCpuResets?: number;
+	/** Elapsed ms when the child exited, when different from durationMs (0.8.1+). */
+	childExitMs?: number;
+	/** Live child process count snapshotted before SIGTERM on IDLE/TIMEOUT (0.8.2+). */
+	children?: number;
+	/** Pre-kill socket/wait endpoint snapshotted on IDLE/TIMEOUT (0.8.2+). */
+	idleWait?: string;
 	/** Lines the command printed in all, and how many of them the view shows. */
 	linesTotal?: number;
 	linesShown?: number;
@@ -184,10 +192,36 @@ export function parseHeader(text: string): RunHeader | undefined {
 	// The first line, and only there: `run` prints it before anything of the command's. A
 	// command that prints such a line itself (a saved result, a note quoting one) used to be
 	// taken for a run, and got that old run's TIMEOUT notice and truncation hint.
-	const header = /^run=(R\d+) exit_code=[^\n]*/.exec(text);
+	const classic = /^run=(R\d+) exit_code=[^\n]*/.exec(text);
+	const compact = !classic ? /^run=(R\d+) exit=(-?\d+) (\d+)ms lines=(\d+)[^\n]*/.exec(text) : null;
+	const header = classic ?? compact;
 	if (!header) return undefined;
 	const field = (name: string) => new RegExp(` ${name}=(\\S+)`).exec(header[0])?.[1];
 	const number = (value: string | undefined) => (value !== undefined && /^-?\d+$/.test(value) ? Number(value) : undefined);
+	const idleCpuResets = number(field("idle_cpu_resets"));
+	const childExitMs = number(field("child_exit_ms"));
+	const children = number(field("children"));
+	const idleWait = field("idle_wait");
+	if (compact) {
+		const total = Number(compact[4]);
+		const truncated = field("truncated") === "true";
+		const shownMatch = truncated ? /^\.\.\. \[timeline truncated: (\d+) of \d+ lines shown/m.exec(text) : null;
+		return {
+			runId: compact[1] as string,
+			exitCode: Number(compact[2]),
+			timedOut: field("timed_out") === "true",
+			cancelled: field("cancelled") === "true",
+			idle: field("idle") === "true",
+			durationMs: Number(compact[3]),
+			...(idleCpuResets !== undefined ? { idleCpuResets } : {}),
+			...(childExitMs !== undefined ? { childExitMs } : {}),
+			...(children !== undefined ? { children } : {}),
+			...(idleWait !== undefined ? { idleWait } : {}),
+			linesTotal: total,
+			linesShown: shownMatch ? Number(shownMatch[1]) : total,
+			truncated,
+		};
+	}
 	// The counts are the second line, when the view is a timeline; a later line that
 	// merely looks like them is the command's own output.
 	const counts = /^timeline_lines=(\d+) shown=(\d+) truncated=(true|false)/.exec(text.slice(header[0].length + 1));
@@ -199,6 +233,10 @@ export function parseHeader(text: string): RunHeader | undefined {
 		cancelled: field("cancelled") === "true",
 		idle: field("idle") === "true",
 		durationMs: number(field("duration_ms")),
+		...(idleCpuResets !== undefined ? { idleCpuResets } : {}),
+		...(childExitMs !== undefined ? { childExitMs } : {}),
+		...(children !== undefined ? { children } : {}),
+		...(idleWait !== undefined ? { idleWait } : {}),
 		linesTotal: counts ? Number(counts[1]) : undefined,
 		linesShown: counts ? Number(counts[2]) : undefined,
 		truncated: hasCounts ? counts[3] === "true" : /^(?:captured_bytes=[^\n]*view_truncated=true)/.test(text.slice(header[0].length + 1)),
@@ -209,7 +247,7 @@ export function parseHeader(text: string): RunHeader | undefined {
 export function parseDurationMs(text: string): number | undefined {
 	for (const line of text.split("\n")) {
 		const match = RUN_HEADER.exec(line);
-		if (match) return Number(match[1]);
+		if (match) return Number(match[1] ?? match[2]);
 	}
 	return undefined;
 }
@@ -341,12 +379,21 @@ const OMISSION_MARKER = /^\.\.\. \[timeline truncated: \d+ of \d+ lines shown \(
  * narrow the command. So the result says plainly what happened, what the statuses mean, and
  * what to do next — including that the kill was deliberate.
  */
-export function describeTimeout(options: { seconds?: number; runId?: string; param?: string } = {}): string {
+export function describeTimeout(
+	options: { seconds?: number; runId?: string; param?: string; children?: number; idleWait?: string } = {},
+): string {
 	const budget = options.seconds ? `the ${options.seconds}s deadline` : "its deadline";
 	const lines = [
 		`TIMEOUT — not a failure of the command: it was still running when ${budget} fired, so it was killed.`,
 		'`exit_code=-1` above and pi\'s "Command exited with code 3" are the kill status, not the command\'s own exit code.',
 	];
+	if (options.children !== undefined || options.idleWait) {
+		const parts = [
+			options.children !== undefined ? `${options.children} live child process${options.children === 1 ? "" : "es"}` : undefined,
+			options.idleWait ? `waiting on ${options.idleWait}` : undefined,
+		].filter(Boolean);
+		if (parts.length > 0) lines.push(`Pre-kill snapshot: ${parts.join(", ")}.`);
+	}
 	if (options.runId) {
 		lines.push(
 			`Everything it printed before the kill is above and the capture is complete: busybox log ${options.runId} --lines 1:40 reads it again.`,
@@ -360,7 +407,16 @@ export function describeTimeout(options: { seconds?: number; runId?: string; par
 
 /** The sentence for an idle kill: a hang, not slow work, and not a timeout either. */
 export function describeIdle(
-	options: { seconds?: number; runId?: string; linesTotal?: number; isCpuAware?: boolean; command?: string } = {},
+	options: {
+		seconds?: number;
+		runId?: string;
+		linesTotal?: number;
+		isCpuAware?: boolean;
+		command?: string;
+		idleCpuResets?: number;
+		children?: number;
+		idleWait?: string;
+	} = {},
 ): string {
 	const budget = options.seconds ? `the ${options.seconds}s silence watchdog` : "the silence watchdog";
 	// "No output at all … a hang" is only true of a run that printed nothing. After
@@ -376,6 +432,18 @@ export function describeIdle(
 		`IDLE — not a failure of the command and not a timeout: ${budget} ${what}`,
 		"It was not waiting on stdin: stdin is empty here and a read returns end-of-file at once. Check what else it waited on: a socket, a lock, a child process that never exits.",
 	];
+	if (options.idleCpuResets !== undefined && options.idleCpuResets > 0) {
+		lines.push(
+			`Earlier CPU activity reset the watchdog ${options.idleCpuResets}× before stalling (idle_cpu_resets=${options.idleCpuResets}).`,
+		);
+	}
+	if (options.children !== undefined || options.idleWait) {
+		const parts = [
+			options.children !== undefined ? `${options.children} live child process${options.children === 1 ? "" : "es"}` : undefined,
+			options.idleWait ? `waiting on ${options.idleWait}` : undefined,
+		].filter(Boolean);
+		if (parts.length > 0) lines.push(`Pre-kill snapshot: ${parts.join(", ")}.`);
+	}
 	if (options.command) {
 		if (/\|\s*(?:busybox\s+)?(?:tail|sort|head|rg|grep)\b|(?<![2&])>\s*\S+/.test(options.command)) {
 			lines.push(
@@ -421,7 +489,12 @@ export function outcomeNotice(
 		// fired. A caller-supplied timeout beats the default, and a notice naming "the 120s
 		// deadline" on a 599s kill would be a lie the model might act on.
 		const budget = parseBudgetFromDuration(text, seconds);
-		return describeTimeout({ seconds: budget, runId: header.runId });
+		return describeTimeout({
+			seconds: budget,
+			runId: header.runId,
+			children: header.children,
+			idleWait: header.idleWait,
+		});
 	}
 	if (header.idle) {
 		// The hang signature: no output at all until the silence watchdog fired. Same
@@ -433,6 +506,9 @@ export function outcomeNotice(
 			linesTotal: header.linesTotal,
 			isCpuAware: options.isCpuAware,
 			command: options.command,
+			idleCpuResets: header.idleCpuResets,
+			children: header.children,
+			idleWait: header.idleWait,
 		});
 	}
 	if (header.cancelled) return describeCancellation(header.runId);

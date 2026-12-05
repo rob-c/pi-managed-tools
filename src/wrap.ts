@@ -248,6 +248,7 @@ export const SETTINGS_KEYS: Readonly<Record<string, string>> = {
 	userStdin: "PI_MANAGED_TOOLS_USER_STDIN",
 	stdinTimeout: "PI_MANAGED_TOOLS_STDIN_TIMEOUT",
 	compactStamps: "PI_MANAGED_TOOLS_COMPACT_STAMPS",
+	compactHeader: "PI_MANAGED_TOOLS_COMPACT_HEADER",
 	ageOut: "PI_MANAGED_TOOLS_AGE_OUT",
 	live: "PI_MANAGED_TOOLS_LIVE",
 	rewrite: "PI_MANAGED_TOOLS_REWRITE",
@@ -558,6 +559,10 @@ export interface WrapOptions {
 	 */
 	pruneKeep?: number;
 	pruneAgeSeconds?: number;
+	/** Use 0.8.2+ `run --compact-header` (single-line summary header). */
+	compactHeader?: boolean;
+	/** Use 0.8.2+ `run --stamp compact` (native C burst collapse to `[= out]` / `[= err]`). */
+	compactStamps?: boolean;
 }
 
 /**
@@ -580,7 +585,12 @@ export function wrapCommand(command: string, options: WrapOptions): string | und
 		// ns stamps: 0.5.0-era us stamps could not tell two events in the same microsecond
 		// apart, and the clock is ns anyway. Old captures (us) stay parsable everywhere.
 		const useTimeline = ladder.timestamps || (options.verbosity === "brief" && options.timelineBrief === true);
-		if (useTimeline) parts.push("--timestamps", ...(options.stampNs === false ? [] : ["--stamp-ns"]));
+		if (useTimeline) {
+			parts.push("--timestamps");
+			if (options.compactStamps === true) parts.push("--stamp", "compact");
+			else if (options.stampNs !== false) parts.push("--stamp-ns");
+			if (options.compactHeader === true) parts.push("--compact-header");
+		}
 		parts.push(...ladder.flags);
 	}
 	// The terminal goes after the view flags: it changes how the child buffers, not what
@@ -784,7 +794,7 @@ export function idleSecondsFor(options: {
 }
 
 const EXTERNAL_WORK =
-	/(?:^|[\s;&|("'])(?:docker\s+(?:compose\s+)?(?:build|pull|push)|podman\s+(?:build|pull|push)|gh\s+run\s+watch|pi-run\s+(?:task|fan|repair|follow|check|scout)\b|(?:pi|claude|agy)\s+(?:-p|--print|--mode\s+json)\b)(?:[\s;&|)]|$)/;
+	/(?:^|[\s;&|("'])(?:docker\s+(?:compose\s+)?(?:build|pull|push|exec)|podman\s+(?:build|pull|push|exec)|gh\s+run\s+watch|pi-run\s+(?:task|fan|repair|follow|check|scout)\b|(?:pi|claude|agy)\s+(?:-p|--print|--mode\s+json)\b)(?:[\s;&|)]|$)/;
 
 /** True when a command delegates work outside the local process group (Docker daemon, CI watch, nested agent CLIs). */
 export function isExternalWorkCommand(command: string): boolean {

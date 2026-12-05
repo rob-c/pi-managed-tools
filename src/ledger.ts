@@ -51,7 +51,7 @@ export function ledgerLines(options: { deadlineSeconds?: number } = {}): string[
 
 	add("blocked-wait", (n) => `${n}× refused for waiting: never \`sleep\` to wait. Call the \`busybox_job\` tool with {"action":"start","shell":"<command>"}, then {"action":"status","job":"J1","wait_for":"<a line it prints>"}.`);
 	add("blocked-merge", (n) => `${n}× refused for \`2>&1\`: keep the streams apart — send one to /dev/null, or read the \`[err]\` lines.`);
-	add("blocked-tool-command", (n) => `${n}× a pi tool was typed as a shell command: \`busybox_job\`, \`busybox_run\`, \`busybox_peek\`, \`busybox_replace\` are tools, never bash words.`);
+	add("blocked-tool-command", (n) => `${n}× a pi tool was typed as a shell command: \`busybox_job\`, \`busybox_run\`, \`busybox_peek\`, \`busybox_replace\`, \`busybox_writefile\`, \`busybox_lua\` are tools, never bash words.`);
 	add("timeout", (n) => {
 		const budget = options.deadlineSeconds ? ` (currently ${options.deadlineSeconds}s)` : "";
 		return `${n}× killed by the deadline${budget}: for work longer than that, start it with the \`busybox_job\` tool instead of a blocking bash call.`;

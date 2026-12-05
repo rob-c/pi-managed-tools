@@ -340,5 +340,16 @@ describe("timeout and cancellation notices", () => {
 		assert.match(piped, /piping into `tail`/);
 		const docker = outcomeNotice(idleHeader, 600, 120, { isCpuAware: true, command: "docker build -t x ." }) ?? "";
 		assert.match(docker, /external daemon or remote host/);
+		// 0.8.1/0.8.2 header diagnostics: idle_cpu_resets, child_exit_ms, children, idle_wait.
+		const richIdle =
+			"run=R10 exit_code=-1 timed_out=false cancelled=false idle=true idle_cpu_resets=3 duration_ms=360000 child_exit_ms=359900 children=2 idle_wait=unix:/tmp/sock\ntimeline_lines=0 shown=0 truncated=false";
+		const parsed = parseHeader(richIdle);
+		assert.equal(parsed?.idleCpuResets, 3);
+		assert.equal(parsed?.childExitMs, 359900);
+		assert.equal(parsed?.children, 2);
+		assert.equal(parsed?.idleWait, "unix:/tmp/sock");
+		const richNotice = outcomeNotice(richIdle, 600, 120, { isCpuAware: true }) ?? "";
+		assert.match(richNotice, /reset the watchdog 3×/);
+		assert.match(richNotice, /2 live child processes, waiting on unix:\/tmp\/sock/);
 	});
 });

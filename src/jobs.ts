@@ -232,9 +232,10 @@ export function renderView(segments: readonly Segment[], maxBytes: number = DEFA
 }
 
 export interface LiteralWatch {
-	/** Feed the next piece of a stream; true once the literal has been seen. */
+	/** Feed the next piece of a stream; true once the literal or pattern has been seen. */
 	feed(stream: StreamName, text: string): boolean;
 	readonly seen: boolean;
+	readonly matchedBy?: string;
 }
 
 /**
@@ -263,6 +264,68 @@ export function watchLiteral(literal: string, seed: Partial<Record<StreamName, s
 		},
 		get seen() {
 			return isSeen;
+		},
+	};
+}
+
+/**
+ * Watch for any of several literals (OR semantics) and/or a regex across both streams.
+ *
+ * Keeps a bounded rolling overlap per stream so a literal or line-level regex split across
+ * chunks or across tool-call boundaries still matches once new bytes arrive.
+ */
+export function watchPatterns(
+	options: { literals?: readonly string[]; regex?: RegExp },
+	seed: Partial<Record<StreamName, string>> = {},
+): LiteralWatch {
+	const literals = (options.literals ?? []).filter((s) => s.length > 0);
+	const regex = options.regex;
+	const maxLit = literals.reduce((best, s) => Math.max(best, s.length), 0);
+	const keepLen = regex ? Math.max(maxLit > 1 ? maxLit - 1 : 0, 2048) : maxLit > 1 ? maxLit - 1 : 0;
+	const keep = (text: string) => (keepLen > 0 ? text.slice(-keepLen) : "");
+	const litKeep = (text: string) => (maxLit > 1 ? text.slice(-(maxLit - 1)) : "");
+	// Seed only the tail for literals (exact length-1 overlap) or last partial line for regex
+	// so already-returned output cannot re-trigger a match until new bytes complete it.
+	const seedRegex = (text: string) => {
+		const nl = text.lastIndexOf("\n");
+		return (nl >= 0 ? text.slice(nl + 1) : text).slice(-512);
+	};
+	const litCarry: Record<StreamName, string> = { out: litKeep(seed.out ?? ""), err: litKeep(seed.err ?? "") };
+	const rxCarry: Record<StreamName, string> = { out: seedRegex(seed.out ?? ""), err: seedRegex(seed.err ?? "") };
+	let isSeen = false;
+	let matched: string | undefined;
+	return {
+		feed(stream, text) {
+			if (isSeen || text === "" || (literals.length === 0 && !regex)) return isSeen;
+			if (literals.length > 0) {
+				const hay = litCarry[stream] + text;
+				for (const lit of literals) {
+					if (hay.includes(lit)) {
+						isSeen = true;
+						matched = lit;
+						return true;
+					}
+				}
+				litCarry[stream] = litKeep(hay);
+			}
+			if (regex) {
+				const hay = rxCarry[stream] + text;
+				regex.lastIndex = 0;
+				const hit = regex.exec(hay);
+				if (hit) {
+					isSeen = true;
+					matched = hit[0];
+					return true;
+				}
+				rxCarry[stream] = keep(hay);
+			}
+			return isSeen;
+		},
+		get seen() {
+			return isSeen;
+		},
+		get matchedBy() {
+			return matched;
 		},
 	};
 }
@@ -582,40 +645,119 @@ export function oneLine(command: string, limit = 120): string {
 }
 
 /** Why a wait ended. */
+export interface JobLiveness {
+	processes: number;
+	cpuMs: number;
+	cpuDeltaMs?: number;
+	sockets: string[];
+}
+
+/**
+ * Snapshot a running job's child process tree via `busybox procinfo --tree --fds -F json`.
+ * Best-effort (1s cap): returns undefined if procinfo is unavailable or the process exited.
+ */
+export function sampleJobLiveness(binary: string, rootPid: number | undefined, prevCpuMs?: number): JobLiveness | undefined {
+	if (rootPid === undefined || rootPid <= 1) return undefined;
+	try {
+		const raw = execFileSync(binary, ["procinfo", "--tree", "--fds", "-F", "json", String(rootPid)], {
+			encoding: "utf8",
+			timeout: 1_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		const parsed = JSON.parse(raw) as {
+			processes?: Array<{ pid?: number; cpu_ms?: number; fds?: string[] }>;
+		};
+		const all = Array.isArray(parsed.processes) ? parsed.processes : [];
+		if (all.length === 0) return undefined;
+		// Exclude the `busybox run` supervisor itself when children exist so CPU/sockets reflect the workload.
+		const children = all.filter((p) => p.pid !== rootPid);
+		const target = children.length > 0 ? children : all;
+		let cpuMs = 0;
+		const sockets: string[] = [];
+		const seenSock = new Set<string>();
+		for (const proc of target) {
+			if (typeof proc.cpu_ms === "number" && Number.isFinite(proc.cpu_ms)) cpuMs += proc.cpu_ms;
+			if (!Array.isArray(proc.fds)) continue;
+			for (const fd of proc.fds) {
+				const m = /^\d+:((?:unix|tcp|udp):.+)$/.exec(fd);
+				if (m && m[1] && !seenSock.has(m[1]) && sockets.length < 4) {
+					seenSock.add(m[1]);
+					sockets.push(m[1]);
+				}
+			}
+		}
+		const cpuDeltaMs = prevCpuMs !== undefined ? Math.max(0, cpuMs - prevCpuMs) : undefined;
+		return { processes: target.length, cpuMs, ...(cpuDeltaMs !== undefined ? { cpuDeltaMs } : {}), sockets };
+	} catch {
+		return undefined;
+	}
+}
+
+export function formatJobLiveness(liveness: JobLiveness): string {
+	const procLabel = `${liveness.processes} process${liveness.processes === 1 ? "" : "es"}`;
+	const cpuPart =
+		liveness.cpuDeltaMs !== undefined
+			? liveness.cpuDeltaMs > 0
+				? `cpu=${liveness.cpuMs}ms (+${liveness.cpuDeltaMs}ms since last poll)`
+				: `cpu=${liveness.cpuMs}ms (unchanged since last poll)`
+			: `cpu=${liveness.cpuMs}ms`;
+	const sockPart = liveness.sockets.length > 0 ? `, sockets: ${liveness.sockets.join(", ")}` : "";
+	return `liveness: ${procLabel}, ${cpuPart}${sockPart}`;
+}
+
 export type WaitKind = "matched" | "exited" | "elapsed" | "cancelled";
 
 export interface WaitOutcome {
 	kind: WaitKind;
 	/** How long the call waited, in ms. */
 	ms: number;
+	/** Which literal or regex substring matched when kind === "matched". */
+	matchedBy?: string;
 }
 
 /**
  * The sentence for how a wait ended, or undefined when there is nothing to add.
  *
- * With `wait_for` it always says one of four things plainly — appeared, not seen in time,
- * the job exited first, the call was cancelled — because "no match" alone would leave the
- * model guessing which.
+ * With `wait_for` or `wait_regex` it always says one of four things plainly — appeared, not
+ * seen in time, the job exited first, the call was cancelled — because "no match" alone would
+ * leave the model guessing which.
  */
-export function describeWaitOutcome(outcome: WaitOutcome, options: { literal?: string; waitS: number }): string | undefined {
+export function describeWaitOutcome(
+	outcome: WaitOutcome,
+	options: { literal?: string; literals?: readonly string[]; regex?: string; waitS: number },
+): string | undefined {
 	const took = `${(outcome.ms / 1000).toFixed(1)}s`;
-	if (options.literal === undefined) {
+	const literals = options.literals && options.literals.length > 0 ? options.literals : options.literal !== undefined ? [options.literal] : [];
+	const hasRegex = options.regex !== undefined;
+	if (literals.length === 0 && !hasRegex) {
 		if (outcome.kind === "cancelled") return `this call was cancelled after ${took}; the job is still running.`;
 		if (outcome.kind === "elapsed" && options.waitS > 0) return `waited ${options.waitS}s; the job is still running.`;
 		return undefined;
 	}
-	const quoted = `\`${oneLine(options.literal, 80)}\``;
+	const label =
+		literals.length > 0 && !hasRegex
+			? "wait_for"
+			: hasRegex && literals.length === 0
+				? "wait_regex"
+				: "wait";
+	const quoted =
+		outcome.kind === "matched" && outcome.matchedBy !== undefined
+			? `\`${oneLine(outcome.matchedBy, 80)}\``
+			: [
+					...literals.map((lit) => `\`${oneLine(lit, 80)}\``),
+					...(hasRegex ? [`/${oneLine(options.regex as string, 80)}/`] : []),
+				].join(" or ");
 	switch (outcome.kind) {
 		case "matched":
-			return `wait_for: ${quoted} appeared after ${took}.`;
+			return `${label}: ${quoted} appeared after ${took}.`;
 		case "exited":
-			return `wait_for: ${quoted} not seen: the job exited before it appeared.`;
+			return `${label}: ${quoted} not seen: the job exited before it appeared.`;
 		case "cancelled":
-			return `wait_for: ${quoted} not seen: this call was cancelled after ${took}; the job is still running.`;
+			return `${label}: ${quoted} not seen: this call was cancelled after ${took}; the job is still running.`;
 		default:
 			return options.waitS > 0
-				? `wait_for: ${quoted} not seen after ${options.waitS}s; the job is still running.`
-				: `wait_for: ${quoted} is not in the new output, and this call did not wait (wait_s=0); the job is still running.`;
+				? `${label}: ${quoted} not seen after ${options.waitS}s; the job is still running.`
+				: `${label}: ${quoted} is not in the new output, and this call did not wait (wait_s=0); the job is still running.`;
 	}
 }
 
@@ -762,6 +904,8 @@ interface Job {
 	hasUndecodable: boolean;
 	/** Consecutive status polls that returned zero new bytes while running. */
 	emptyPolls: number;
+	/** Last observed cumulative child CPU ms (for delta reporting on silent polls). */
+	lastCpuMs?: number;
 }
 
 /** Every job of this process, by id. Ended ones stay until they are forgotten. */
@@ -959,9 +1103,13 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
  * Wait on a job: for the literal, for its exit, for the time to pass or for the call to
  * be cancelled — whichever is first, and the answer says which.
  */
-async function waitOnJob(job: Job, options: { literal?: string; waitMs: number; signal?: AbortSignal }): Promise<WaitOutcome> {
+async function waitOnJob(
+	job: Job,
+	options: { literals?: readonly string[]; regex?: RegExp; waitMs: number; signal?: AbortSignal },
+): Promise<WaitOutcome> {
 	const from = Date.now();
-	const watch = options.literal !== undefined ? watchLiteral(options.literal, job.returnedTail) : undefined;
+	const hasPat = (options.literals && options.literals.length > 0) || options.regex !== undefined;
+	const watch = hasPat ? watchPatterns({ literals: options.literals, regex: options.regex }, job.returnedTail) : undefined;
 	if (watch) {
 		// What has arrived and not been returned yet counts: it is new to the model.
 		for (const segment of job.unread.peek()) watch.feed(segment.stream, segment.text);
@@ -971,7 +1119,7 @@ async function waitOnJob(job: Job, options: { literal?: string; waitMs: number; 
 		for (;;) {
 			pollJob(job);
 			const ms = Date.now() - from;
-			if (watch?.seen) return { kind: "matched", ms };
+			if (watch?.seen) return { kind: "matched", ms, matchedBy: watch.matchedBy };
 			if (job.ending !== undefined) return { kind: "exited", ms };
 			if (options.signal?.aborted) return { kind: "cancelled", ms };
 			if (ms >= options.waitMs) return { kind: "elapsed", ms };
@@ -1169,7 +1317,10 @@ export function headline(job: { id: string; command: string; startedAt: number; 
  * view was cut, in which case the files are the only place the rest can be read and they
  * stay until `stop` or the end of the session.
  */
-function report(job: Job, options: { maxBytes: number; since: string; wait?: string; removing?: boolean; hint?: string }): ToolOutcome {
+function report(
+	job: Job,
+	options: { maxBytes: number; since: string; wait?: string; removing?: boolean; hint?: string; liveness?: JobLiveness },
+): ToolOutcome {
 	pollJob(job);
 	const wasReported = job.isReported;
 	const taken = job.unread.take();
@@ -1202,6 +1353,7 @@ function report(job: Job, options: { maxBytes: number; since: string; wait?: str
 	// A second question about an ended job gets the same answer, marked as not news.
 	if (hasEnded && wasReported) lines.push("(this ending and the job's last output were reported before)");
 	if (options.wait) lines.push(options.wait);
+	if (options.liveness) lines.push(formatJobLiveness(options.liveness));
 	lines.push(formatOutput({ view, maxBytes: options.maxBytes, since: options.since, captureNote }));
 	if (options.hint) lines.push(options.hint);
 	if (hasEnded) job.isReported = true;
@@ -1214,6 +1366,7 @@ function report(job: Job, options: { maxBytes: number; since: string; wait?: str
 			state: hasEnded ? "ended" : "running",
 			...(job.ending ? { ending: job.ending.kind } : {}),
 			...(job.ending?.exitCode !== undefined ? { exit_code: job.ending.exitCode } : {}),
+			...(options.liveness ? { liveness: options.liveness } : {}),
 			new_bytes: view.shownBytes,
 			dropped_bytes: view.droppedBytes,
 		},
@@ -1242,7 +1395,8 @@ export const JOB_TOOL_DESCRIPTION =
 	"'status' returns only the output that is new since the last start/status call for that job, and whether it is still running or how it ended (exit code, runtime limit, stopped); " +
 	"'send' delivers stdin (`input`, `raw`, `eof`), a signal (`signal`, e.g. INT/HUP), or a PTY `resize` (`COLSxROWS`) to a running job (pass `interactive: true` on start to keep stdin open); " +
 	"'stop' ends the job and its whole process group and returns the last output; 'list' shows every job. " +
-	"'wait_for' (a literal string) with 'wait_s' returns as soon as that text appears, and the result says whether it appeared, the time ran out, or the job exited first. " +
+	"'wait_for' (a literal string, or an array of literals for OR matching) and/or 'wait_regex' (regex pattern) with 'wait_s' returns as soon as any pattern appears, and the result says which pattern matched, whether time ran out, or the job exited first. " +
+	"On silent running polls, `status` reports live child process count, CPU time delta, and open socket endpoints via `busybox procinfo` so you can tell active work from a hang. " +
 	"stdout lines come back bare, stderr lines start with `err| `. By default the job's stdin is empty unless `interactive: true` is set. " +
 	`A job is killed at 'max_runtime_s' (default ${DEFAULT_MAX_RUNTIME_SECONDS}); at most ${JOB_LIMIT} run at once. ` +
 	"A command that finishes on its own belongs in a normal bash call.";
@@ -1294,7 +1448,16 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 			signal: Type.Optional(Type.String({ description: "send: signal name or number to deliver to the job's process group (e.g. INT, HUP, USR1)." })),
 			resize: Type.Optional(Type.String({ description: "send: resize the job's PTY to COLSxROWS (e.g. 120x40)." })),
 			wait_for: Type.Optional(
-				Type.String({ description: "start/status/send: a literal string; the call returns as soon as it appears in output not returned before." }),
+				Type.Union(
+					[
+						Type.String({ description: "Literal string to wait for in unread output." }),
+						Type.Array(Type.String(), { description: "Array of literal strings (OR semantics): returns as soon as any one appears." }),
+					],
+					{ description: "start/status/send: literal string or array of literals (OR match); returns as soon as any appears in unread output." },
+				),
+			),
+			wait_regex: Type.Optional(
+				Type.String({ description: "start/status/send: regular expression pattern; returns as soon as unread output matches." }),
 			),
 			wait_s: Type.Optional(
 				Type.Number({
@@ -1310,7 +1473,27 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 		}),
 		async execute(_toolCallId, params, signal): Promise<ToolOutcome> {
 			const maxBytes = Math.floor(clamp(params.max_bytes, DEFAULT_VIEW_BYTES, MIN_VIEW_BYTES, MAX_VIEW_BYTES));
-			if (params.wait_for !== undefined && params.wait_for === "") return refuse("wait_for is empty: give the literal text to wait for, or leave it out");
+			const waitLiterals: string[] = [];
+			if (typeof params.wait_for === "string") {
+				if (params.wait_for === "") return refuse("wait_for is empty: give the literal text to wait for, or leave it out");
+				waitLiterals.push(params.wait_for);
+			} else if (Array.isArray(params.wait_for)) {
+				if (params.wait_for.length === 0 || params.wait_for.some((s) => typeof s !== "string" || s === "")) {
+					return refuse("wait_for array must contain non-empty strings");
+				}
+				waitLiterals.push(...params.wait_for);
+			}
+			let waitRegex: RegExp | undefined;
+			const waitRegexSource = params.wait_regex;
+			if (waitRegexSource !== undefined) {
+				if (waitRegexSource === "") return refuse("wait_regex is empty: give a regex pattern, or leave it out");
+				try {
+					waitRegex = new RegExp(waitRegexSource);
+				} catch (error) {
+					return refuse(`invalid wait_regex "${waitRegexSource}": ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+			const hasWaitPattern = waitLiterals.length > 0 || waitRegex !== undefined;
 
 			if (params.action === "list") {
 				for (const job of jobs.values()) pollJob(job);
@@ -1349,11 +1532,11 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 				} catch (error) {
 					return refuse(`the job could not be started: ${error instanceof Error ? error.message : String(error)}`);
 				}
-				const outcome = await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal });
+				const outcome = await waitOnJob(job, { literals: waitLiterals, regex: waitRegex, waitMs: waitS * 1000, signal });
 				return report(job, {
 					maxBytes,
 					since: "so far",
-					wait: describeWaitOutcome(outcome, { literal: params.wait_for, waitS }),
+					wait: describeWaitOutcome(outcome, { literals: waitLiterals, regex: waitRegexSource, waitS }),
 					...(job.ending === undefined
 						? {
 								hint: `Next (call the \`busybox_job\` tool, not bash): {"action":"status","job":"${job.id}","wait_for":"<literal>","wait_s":60}${job.interactive ? `, {"action":"send","job":"${job.id}","input":"…"}` : ""}, or {"action":"stop","job":"${job.id}"} when done.`,
@@ -1392,14 +1575,14 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 				if (ended !== undefined) return refuse(`${job.id} ended before the command could be sent (${ended.text})`);
 				const delivered = sendControl(job.ctlPath, formatted.lines);
 				if (!delivered.ok) return refuse(`could not send to ${job.id}: ${delivered.error}`);
-				const waitS = clamp(params.wait_s, params.wait_for !== undefined ? DEFAULT_START_WAIT_SECONDS : 0, 0, MAX_WAIT_SECONDS);
-				const outcome = waitS > 0 || params.wait_for !== undefined
-					? await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal })
+				const waitS = clamp(params.wait_s, hasWaitPattern ? DEFAULT_START_WAIT_SECONDS : 0, 0, MAX_WAIT_SECONDS);
+				const outcome = waitS > 0 || hasWaitPattern
+					? await waitOnJob(job, { literals: waitLiterals, regex: waitRegex, waitMs: waitS * 1000, signal })
 					: undefined;
 				return report(job, {
 					maxBytes,
 					since: "since the last call",
-					wait: outcome ? describeWaitOutcome(outcome, { literal: params.wait_for, waitS }) : `sent to ${job.id}.`,
+					wait: outcome ? describeWaitOutcome(outcome, { literals: waitLiterals, regex: waitRegexSource, waitS }) : `sent to ${job.id}.`,
 				});
 			}
 
@@ -1415,18 +1598,23 @@ export function registerJobTool(pi: ExtensionAPI, binDir: string): void {
 			}
 
 			const waitS = clamp(params.wait_s, 0, 0, MAX_WAIT_SECONDS);
-			const outcome = await waitOnJob(job, { literal: params.wait_for, waitMs: waitS * 1000, signal });
+			const outcome = await waitOnJob(job, { literals: waitLiterals, regex: waitRegex, waitMs: waitS * 1000, signal });
 			const isSilentRunning = job.ending === undefined && job.unread.peek().length === 0;
 			job.emptyPolls = isSilentRunning ? job.emptyPolls + 1 : 0;
+			const liveness = isSilentRunning && busyboxAvailable(binDir)
+				? sampleJobLiveness(busyboxBinaryPath(binDir), job.child.pid, job.lastCpuMs)
+				: undefined;
+			if (liveness) job.lastCpuMs = liveness.cpuMs;
 			const pollHint =
 				isSilentRunning && job.emptyPolls >= 2 && waitS < 60
-					? `Tip: this job had no new output on ${job.emptyPolls} consecutive polls — pass wait_s: 60–110 (and wait_for if waiting for a specific line) instead of rapid polling.`
+					? `Tip: this job had no new output on ${job.emptyPolls} consecutive polls — pass wait_s: 60–110 (and wait_for/wait_regex if waiting for a specific line) instead of rapid polling.`
 					: undefined;
 			return report(job, {
 				maxBytes,
 				since: "since the last call",
 				// On a job that had ended before this call there was nothing to wait for.
-				wait: job.isReported ? undefined : describeWaitOutcome(outcome, { literal: params.wait_for, waitS }),
+				wait: job.isReported ? undefined : describeWaitOutcome(outcome, { literals: waitLiterals, regex: waitRegexSource, waitS }),
+				...(liveness ? { liveness } : {}),
 				...(pollHint ? { hint: pollHint } : {}),
 			});
 		},

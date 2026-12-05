@@ -1,28 +1,45 @@
 ---
 name: busybox-lua
-description: "Built-in Lua 5.4.7 scripting inside `busybox lua` with zero-dependency `bb.*` helpers: JSON (`bb.json_decode`/`bb.json_encode`), PCRE2 regex (`bb.pcre_match`/`bb.pcre_gsub`), embedded SQLite 3 (`bb.sqlite_query`), tree-sitter AST across 14 languages (`bb.treesitter_sexp`), atomic file I/O (`bb.readfile`/`bb.writefile`), `bb.sha256`, `bb.glob`, and Zstd (`bb.zstd_compress`/`bb.zstd_decompress`). Load when writing fast one-shot data transforms, JSON/NDJSON/log scripts, regex extractions, SQLite queries, or AST inspections without host Python/Node dependencies."
+description: "Built-in Lua 5.4.7 scripting via the `busybox_lua` tool (or `busybox lua` CLI) with zero-dependency `bb.*` helpers: JSON (`bb.json_decode`/`bb.json_encode`), PCRE2 regex (`bb.pcre_match`/`bb.pcre_gsub`), embedded SQLite 3 (`bb.sqlite_query`), tree-sitter AST across 14 languages (`bb.treesitter_sexp`), atomic file I/O (`bb.readfile`/`bb.writefile`), `bb.sha256`, `bb.glob`, and Zstd (`bb.zstd_compress`/`bb.zstd_decompress`). Load when collapsing multi-stage tasks (scan -> parse -> transform -> aggregate/write) into one ~10ms call instead of chaining multiple tool calls or ad-hoc python3/node scripts."
 ---
 
-# Built-in Lua scripting (`busybox lua`)
+# Built-in Lua scripting (`busybox_lua` / `busybox lua`)
 
-`busybox lua` embeds **Lua 5.4.7** inside the static `busybox` binary, preloaded with a
-global `bb` table for JSON, PCRE2, SQLite 3, tree-sitter, SHA-256, Zstd, globbing, and
-atomic file writes. It starts in milliseconds, needs no virtualenv or `node_modules`, and
-behaves identically on macOS and Linux.
+`busybox_lua` (the registered Pi tool) and `busybox lua` (CLI) embed **Lua 5.4.7** inside
+the static `busybox` binary, preloaded with a global `bb` table for JSON, PCRE2, SQLite 3,
+tree-sitter, SHA-256, Zstd, globbing, and atomic file writes. It starts in ~10ms, needs no
+virtualenv or `node_modules`, and behaves identically on macOS and Linux.
 
-Invoke it as **`busybox lua`** (bare `lua` is not symlinked into `busybox-applets`).
+Prefer the **`busybox_lua` tool** for multi-line / multi-stage scripts (no shell escaping,
+`stdin` stays free for `io.read("*a")`, `args[]` maps to Lua `arg[1..N]`, managed tools
+`rg`/`fd`/`jq`/`busybox` are first on `PATH` inside `io.popen`, and `effects: true` audits
+every file created/changed/removed under `cwd`). In bash, invoke it as **`busybox lua`**
+(bare `lua` is not symlinked into `busybox-applets`).
 
-## When to reach for `busybox lua`
+## When to reach for `busybox_lua` / `busybox lua`
 
-- **Use `busybox lua`** for fast, self-contained data transforms, NDJSON/log parsing,
-  PCRE2 extraction, in-memory SQLite joins/aggregations, tree-sitter parse-tree checks,
-  Zstd/SHA-256 utilities, and multi-file reports — especially when you would otherwise
-  write an ad-hoc `python3 -c` or `node -e` snippet.
-- **Do not use `busybox lua`** to replace a project's own Python/Node test runtime, or to
-  patch source files when `edit`, `busybox_replace` (version-guarded transactional edits),
-  or `busybox_writefile` (precondition-guarded writes) is cleaner and safer.
+- **Use `busybox_lua`** to collapse 2+ stage tasks into a single call instead of chaining
+  multiple tool calls or ad-hoc `python3 -c`/`node -e` scripts: multi-file scan → PCRE2
+  extraction → SQLite aggregation, NDJSON/log reports, tree-sitter AST sweeps, Zstd/SHA-256
+  utilities, or orchestrating managed CLIs via `io.popen(...)`.
+- **Do not use `busybox_lua`** to replace a project's own Python/Node test runtime, or to
+  patch source files when `edit`, `busybox_replace` (version-guarded transactional single/multi-file
+  literal or regex edits), or `busybox_writefile` (precondition-guarded writes) is cleaner and safer.
 
-## CLI invocation
+## Tool & CLI invocation
+
+Tool call (`busybox_lua` — preferred for multi-stage scripts):
+
+```json
+{
+  "code": "local out = {}\nfor _, p in ipairs(bb.glob('src/*.ts')) do\n  local s = assert(bb.readfile(p))\n  out[#out+1] = { path = p, bytes = #s, sha = bb.sha256(s):sub(1,12) }\nend\nprint(bb.json_encode(out))",
+  "cwd": "/path/to/repo",
+  "args": ["--strict"],
+  "effects": true
+}
+```
+
+CLI (`busybox lua` — quick shell one-liners or piped stdin):
 
 ```sh
 busybox lua -v                              # Lua 5.4.7 (busybox)
@@ -33,9 +50,9 @@ print(arg[1], arg[2])
 LUA
 ```
 
-**Heredoc rule:** Run `busybox lua - <<'LUA'` directly in bash — **never** wrap a quoted
-heredoc inside `busybox sh -c '...'` (`busybox ash` currently corrupts `{`, `,`, `}` in
-quoted heredocs).
+**Heredoc rule:** Run `busybox lua - <<'LUA'` directly in bash — do not wrap a quoted
+heredoc inside `busybox sh -c '...'` (nested quoting breaks easily, and `<0.8.1` builds
+of `busybox ash` injected `\x81` inside quoted heredocs).
 
 ## Built-in `bb` helper table
 
